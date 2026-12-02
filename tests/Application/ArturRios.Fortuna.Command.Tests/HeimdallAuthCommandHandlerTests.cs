@@ -395,7 +395,10 @@ public sealed class HeimdallAuthCommandHandlerTests
     [UnitFact]
     public async Task GivenAnyAddress_WhenRegistering_ThenConfiguredScopeIsUsedAndAnsweredGenerically()
     {
-        var gateway = new StubGateway { RegisterResult = new(HeimdallAuthOutcome.Succeeded, new object()) };
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationResult(false))
+        };
         var handler = new RegisterThroughApiCommandHandler(gateway, new(ScopeId))
             .Validated(new RegisterThroughApiCommandValidator());
 
@@ -488,7 +491,10 @@ public sealed class HeimdallAuthCommandHandlerTests
     [UnitFact]
     public async Task GivenANameOfExactly200Characters_WhenRegistering_ThenItIsForwarded()
     {
-        var gateway = new StubGateway { RegisterResult = new(HeimdallAuthOutcome.Succeeded, new object()) };
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationResult(false))
+        };
         var handler = new RegisterThroughApiCommandHandler(gateway, new(ScopeId))
             .Validated(new RegisterThroughApiCommandValidator());
         var name = new string('a', 200);
@@ -507,7 +513,10 @@ public sealed class HeimdallAuthCommandHandlerTests
     [UnitFact]
     public async Task GivenA200CharacterNamePaddedWithSpaces_WhenRegistering_ThenItIsForwardedTrimmed()
     {
-        var gateway = new StubGateway { RegisterResult = new(HeimdallAuthOutcome.Succeeded, new object()) };
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationResult(false))
+        };
         var handler = new RegisterThroughApiCommandHandler(gateway, new(ScopeId))
             .Validated(new RegisterThroughApiCommandValidator());
         var name = new string('a', 200);
@@ -544,7 +553,10 @@ public sealed class HeimdallAuthCommandHandlerTests
     [UnitFact]
     public async Task GivenAnEmailOf256Characters_WhenRegistering_ThenItIsForwarded()
     {
-        var gateway = new StubGateway { RegisterResult = new(HeimdallAuthOutcome.Succeeded, new object()) };
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationResult(false))
+        };
         var handler = new RegisterThroughApiCommandHandler(gateway, new(ScopeId))
             .Validated(new RegisterThroughApiCommandValidator());
         var email = EmailOfLength(256);
@@ -622,12 +634,13 @@ public sealed class HeimdallAuthCommandHandlerTests
             new(HeimdallAuthOutcome.Rejected);
         public string? ResendChallengeToken { get; private set; }
         public int ResendCalls { get; private set; }
-        public HeimdallAuthResult<object> RegisterResult { get; init; } =
+        public HeimdallAuthResult<HeimdallRegistrationResult> RegisterResult { get; init; } =
             new(HeimdallAuthOutcome.Rejected);
         public (string Name, string Email, string Password, Guid ScopeId)? RegisterRequest { get; private set; }
 
-        public Task<HeimdallAuthResult<object>> RegisterAsync(
-            string name, string email, string password, Guid scopeId, CancellationToken cancellationToken)
+        public Task<HeimdallAuthResult<HeimdallRegistrationResult>> RegisterAsync(
+            string name, string email, string password, Guid scopeId, string? invitationCode,
+            CancellationToken cancellationToken)
         {
             RegisterRequest = (name, email, password, scopeId);
 
@@ -652,7 +665,7 @@ public sealed class HeimdallAuthCommandHandlerTests
         }
 
         public Task<HeimdallAuthResult<HeimdallGoogleSignInResult>> GoogleSignInAsync(
-            string idToken, Guid scopeId, CancellationToken cancellationToken)
+            string idToken, Guid scopeId, string? invitationCode, CancellationToken cancellationToken)
         {
             GoogleRequest = (idToken, scopeId);
 
@@ -719,6 +732,16 @@ public sealed class HeimdallAuthCommandHandlerTests
             string? code, string? recoveryCode, string bearerToken,
             CancellationToken cancellationToken) =>
             Task.FromResult(new HeimdallAuthResult<HeimdallRecoveryCodesResult>(
+                HeimdallAuthOutcome.Rejected));
+
+        public Task<HeimdallAuthResult<HeimdallInvitationCheckResult>> CheckInvitationCodeAsync(
+            string code, Guid scopeId, CancellationToken cancellationToken) =>
+            Task.FromResult(new HeimdallAuthResult<HeimdallInvitationCheckResult>(
+                HeimdallAuthOutcome.Rejected));
+
+        public Task<HeimdallAuthResult<HeimdallRegistrationModeResult>> GetRegistrationModeAsync(
+            Guid scopeId, CancellationToken cancellationToken) =>
+            Task.FromResult(new HeimdallAuthResult<HeimdallRegistrationModeResult>(
                 HeimdallAuthOutcome.Rejected));
     }
 }

@@ -768,7 +768,10 @@ public sealed class HeimdallAuthProxyTests
     [FunctionalFact]
     public async Task GivenAnyAddress_WhenRegistering_ThenAcceptedWithTheGenericMessageAndConfiguredScope()
     {
-        var gateway = new StubGateway { RegisterResult = new(HeimdallAuthOutcome.Succeeded, new object()) };
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationResult(false))
+        };
         await using var factory = CreateFactory(gateway);
         using var client = factory.CreateClient();
 
@@ -1036,7 +1039,10 @@ public sealed class HeimdallAuthProxyTests
     [FunctionalFact]
     public async Task GivenElevenRegistrationsInAMinute_WhenRegistering_ThenTheLastIsRateLimited()
     {
-        var gateway = new StubGateway { RegisterResult = new(HeimdallAuthOutcome.Succeeded, new object()) };
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationResult(false))
+        };
         await using var factory = CreateFactory(gateway);
         using var client = factory.CreateClient();
         HttpResponseMessage? response = null;
@@ -1137,7 +1143,7 @@ public sealed class HeimdallAuthProxyTests
         public string? AuthenticatedToken { get; private set; }
         public (string Email, Guid ScopeId)? RecoveryRequest { get; private set; }
         public int RecoveryCalls { get; private set; }
-        public HeimdallAuthResult<object> RegisterResult { get; init; } =
+        public HeimdallAuthResult<HeimdallRegistrationResult> RegisterResult { get; init; } =
             new(HeimdallAuthOutcome.Rejected);
         public (string Name, string Email, Guid ScopeId)? RegisterRequest { get; private set; }
         public int RegisterCalls { get; private set; }
@@ -1146,8 +1152,9 @@ public sealed class HeimdallAuthProxyTests
             new(HeimdallAuthOutcome.Rejected);
         public string? ResendChallengeToken { get; private set; }
 
-        public Task<HeimdallAuthResult<object>> RegisterAsync(
-            string name, string email, string password, Guid scopeId, CancellationToken cancellationToken)
+        public Task<HeimdallAuthResult<HeimdallRegistrationResult>> RegisterAsync(
+            string name, string email, string password, Guid scopeId, string? invitationCode,
+            CancellationToken cancellationToken)
         {
             RegisterCalls++;
             RegisterRequest = (name, email, scopeId);
@@ -1172,7 +1179,7 @@ public sealed class HeimdallAuthProxyTests
         }
 
         public Task<HeimdallAuthResult<HeimdallGoogleSignInResult>> GoogleSignInAsync(
-            string idToken, Guid scopeId, CancellationToken cancellationToken) =>
+            string idToken, Guid scopeId, string? invitationCode, CancellationToken cancellationToken) =>
             Task.FromResult(GoogleResult);
 
         public Task<HeimdallAuthResult<HeimdallTwoFactorVerificationResult>> VerifyTwoFactorAsync(
@@ -1259,6 +1266,16 @@ public sealed class HeimdallAuthProxyTests
 
             return Task.FromResult(RecoveryCodesResult);
         }
+
+        public Task<HeimdallAuthResult<HeimdallInvitationCheckResult>> CheckInvitationCodeAsync(
+            string code, Guid scopeId, CancellationToken cancellationToken) =>
+            Task.FromResult(new HeimdallAuthResult<HeimdallInvitationCheckResult>(
+                HeimdallAuthOutcome.Rejected));
+
+        public Task<HeimdallAuthResult<HeimdallRegistrationModeResult>> GetRegistrationModeAsync(
+            Guid scopeId, CancellationToken cancellationToken) =>
+            Task.FromResult(new HeimdallAuthResult<HeimdallRegistrationModeResult>(
+                HeimdallAuthOutcome.Rejected));
     }
 
     private sealed class StubUserProfileProvisioner : IUserProfileProvisioner

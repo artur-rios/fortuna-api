@@ -376,9 +376,11 @@ public sealed class HeimdallCredentialCommandHandlerTests
 
     private sealed class StubGateway : IHeimdallAuthGateway
     {
-        public Task<HeimdallAuthResult<object>> RegisterAsync(
-            string name, string email, string password, Guid scopeId, CancellationToken cancellationToken) =>
-            Task.FromResult(new HeimdallAuthResult<object>(HeimdallAuthOutcome.Rejected));
+        public Task<HeimdallAuthResult<HeimdallRegistrationResult>> RegisterAsync(
+            string name, string email, string password, Guid scopeId, string? invitationCode,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new HeimdallAuthResult<HeimdallRegistrationResult>(
+                HeimdallAuthOutcome.Rejected));
 
         public HeimdallAuthResult<object> EmptyResult { get; init; } =
             new(HeimdallAuthOutcome.Rejected);
@@ -499,7 +501,7 @@ public sealed class HeimdallCredentialCommandHandlerTests
             Task.FromResult(new HeimdallAuthResult<HeimdallLoginResult>(HeimdallAuthOutcome.Rejected));
 
         public Task<HeimdallAuthResult<HeimdallGoogleSignInResult>> GoogleSignInAsync(
-            string idToken, Guid scopeId, CancellationToken cancellationToken) =>
+            string idToken, Guid scopeId, string? invitationCode, CancellationToken cancellationToken) =>
             Task.FromResult(new HeimdallAuthResult<HeimdallGoogleSignInResult>(HeimdallAuthOutcome.Rejected));
 
         public Task<HeimdallAuthResult<HeimdallTwoFactorVerificationResult>> VerifyTwoFactorAsync(
@@ -510,5 +512,15 @@ public sealed class HeimdallCredentialCommandHandlerTests
 
         public Task<HeimdallAuthResult<object>> GoogleSignOutAsync(
             string bearerToken, CancellationToken cancellationToken) => Task.FromResult(EmptyResult);
+
+        public Task<HeimdallAuthResult<HeimdallInvitationCheckResult>> CheckInvitationCodeAsync(
+            string code, Guid scopeId, CancellationToken cancellationToken) =>
+            Task.FromResult(new HeimdallAuthResult<HeimdallInvitationCheckResult>(
+                HeimdallAuthOutcome.Rejected));
+
+        public Task<HeimdallAuthResult<HeimdallRegistrationModeResult>> GetRegistrationModeAsync(
+            Guid scopeId, CancellationToken cancellationToken) =>
+            Task.FromResult(new HeimdallAuthResult<HeimdallRegistrationModeResult>(
+                HeimdallAuthOutcome.Rejected));
     }
 }

@@ -48,7 +48,8 @@ public sealed class LoginThroughApiCommandHandler(
         where T : class => result.Outcome switch
         {
             HeimdallAuthOutcome.InvalidRequest => DataOutput<T?>.New.WithError(rejected),
-            HeimdallAuthOutcome.Rejected => DataOutput<T?>.New.WithError(rejected),
+            HeimdallAuthOutcome.Rejected or HeimdallAuthOutcome.InvitationRequired =>
+                DataOutput<T?>.New.WithError(rejected),
             HeimdallAuthOutcome.Unavailable => DataOutput<T?>.New.WithError(
                 HeimdallAuthMessages.ServiceUnavailable),
             HeimdallAuthOutcome.NotFound => DataOutput<T?>.New.WithError(notFound ?? rejected),
@@ -85,7 +86,7 @@ public sealed class GoogleSignInThroughApiCommandHandler(
         CancellationToken cancellationToken = default)
     {
         var result = await gateway.GoogleSignInAsync(
-            command.IdToken, options.ScopeId, cancellationToken);
+            command.IdToken, options.ScopeId, null, cancellationToken);
         if (result.Outcome != HeimdallAuthOutcome.Succeeded)
         {
             return LoginThroughApiCommandHandler.Failure<GoogleSignInThroughApiCommandOutput>(
@@ -181,15 +182,18 @@ public sealed class RegisterThroughApiCommandHandler(
         CancellationToken cancellationToken = default)
     {
         var result = await gateway.RegisterAsync(
-            command.Name.Trim(), command.Email.Trim(), command.Password, options.ScopeId, cancellationToken);
+            command.Name.Trim(), command.Email.Trim(), command.Password, options.ScopeId, null,
+            cancellationToken);
 
         return result.Outcome switch
         {
             HeimdallAuthOutcome.Succeeded => DataOutput<RegisterThroughApiCommandOutput?>.New
                 .WithData(new RegisterThroughApiCommandOutput())
                 .WithMessage(HeimdallAuthMessages.RegistrationRequested),
-            HeimdallAuthOutcome.Closed => DataOutput<RegisterThroughApiCommandOutput?>.New
-                .WithError(HeimdallAuthMessages.RegistrationUnavailable),
+            // No code is taken here yet, so an invite-only scope still reads as a closed one.
+            HeimdallAuthOutcome.Closed or HeimdallAuthOutcome.InvitationRequired =>
+                DataOutput<RegisterThroughApiCommandOutput?>.New
+                    .WithError(HeimdallAuthMessages.RegistrationUnavailable),
             _ => LoginThroughApiCommandHandler.Failure<RegisterThroughApiCommandOutput>(
                 result, HeimdallAuthMessages.RequestRejected)
         };
