@@ -2749,18 +2749,23 @@ it.
 | ID | Condition | Outcome |
 | --- | --- | --- |
 | AF-01 | A caller signs up with Google: `POST /api/auth/google` carries the optional `invitationCode` | Fortuna forwards it with the ID token as UC-76 does and answers as UC-76 does; a first sign-in to an `InviteOnly` scope needs the code mailed to the Google account's address (AF-05), and a code that creates the account is spent with it. A Google user who already has an account signs in as before, and a code given then is ignored |
-| AF-02 | A client checks a code: `POST /api/auth/invitations/check` with the code | `200 OK` with `{ valid, expiresAt }`, never an address; an invalid code answers `valid: false` as Heimdall does |
-| AF-03 | A client looks up the mode: `GET /api/auth/registration-mode` | `200 OK` with `{ mode }`, one of `Closed`, `InviteOnly`, `OpenWithInvites` or `OpenWithoutInvites`, for Fortuna's configured scope; the route takes no scope identifier |
+| AF-02 | A client checks a code: `POST /api/auth/invitations/check` with the code | `200 OK` with `{ valid, expiresAt }`, never an address; an invalid code answers `valid: false` as Heimdall does. Heimdall refuses no code it is asked about, so any refusal from it but its rate limit (AF-10) means Fortuna, or a proxy in front of Heimdall, is misconfigured: `503 Service Unavailable` without Heimdall's text. `400` is Fortuna's own answer to a missing, blank or over-64-character code (AF-08) |
+| AF-03 | A client looks up the mode: `GET /api/auth/registration-mode` | `200 OK` with `{ mode }`, one of `Closed`, `InviteOnly`, `OpenWithInvites` or `OpenWithoutInvites`, for Fortuna's configured scope; the route takes no scope identifier. The caller sends nothing to refuse, so any refusal from Heimdall but its rate limit (AF-10), or a mode it names otherwise, is `503 Service Unavailable` |
 | AF-04 | The code is not valid for any cause Heimdall reports: malformed, unknown, used, revoked, expired, exhausted, for another address or scope, or given to a scope that takes no invitations (`OpenWithoutInvites`) | `400 Bad Request` with Heimdall's message: "This invitation code is not valid." One answer for every cause; no address is revealed and nothing is created |
 | AF-05 | The scope is `InviteOnly` and a sign-up carries no code (a Google user who already has an account signs in as before, AF-01) | `403 Forbidden` with Heimdall's message: "This scope accepts registrations by invitation only." |
-| AF-06 | The address already has an account in the scope | `409 Conflict` with Heimdall's message: "This address already has an account. Sign in instead."; the code is not spent |
-| AF-07 | The scope is `Closed` | `403 Forbidden` as UC-81 AF-02; the code is not looked at |
+| AF-06 | The address already has an account in the scope | Password registration: `409 Conflict` with Heimdall's message: "This address already has an account. Sign in instead."; the code is not spent. Google sign-up (AF-01): `409 Conflict` with Heimdall's message "A person with this email already exists.", and the code is not spent either |
+| AF-07 | The scope is `Closed` | Password registration: `403 Forbidden` as UC-81 AF-02; the code is not looked at. Google: a `Closed` scope cannot have Google sign-in on (Heimdall FR-RI-03), so Heimdall answers that Google sign-in is not available, which Fortuna answers `401 Unauthorized` "The supplied authentication credentials are invalid." as UC-76 answers any refused Google sign-in |
 | AF-08 | A request is malformed | `400 Bad Request`, and Heimdall is not called |
 | AF-09 | Heimdall is unreachable or returns a server error | `503 Service Unavailable`; upstream details are not returned |
 | AF-10 | Heimdall's own rate limit is spent | `429 Too Many Requests` as UC-81 AF-08 |
 
-UC-82's routes are anonymous and use the same limit of ten attempts per source address per minute as
-UC-81, and send the trusted-caller headers (FR-ID-49) as every relay does. The invitation code is
+UC-82's routes are anonymous and send the trusted-caller headers (FR-ID-49) as every relay does. They draw on
+the one `AuthAnonymous` budget that every anonymous auth route shares (sign-in, Google, two-factor
+verification and its resend, password recovery and reset, email verification, registration, the local
+account's sign-in and recovery, and these two): ten requests per client address per minute, a fixed window
+with no queue, beyond which Fortuna answers `429` without calling Heimdall. A sign-up page therefore reads
+the mode once and checks a code only on demand (when the field is left or the form is sent), never per
+keystroke, or the checks spend the attempts the sign-up itself needs. The invitation code is
 forwarded to Heimdall trimmed, Heimdall canonicalises it, and Fortuna never logs, echoes or stores it,
 including when the upstream call fails. The native core answers `/api/auth/**` as unavailable offline,
 which already covers these routes.
