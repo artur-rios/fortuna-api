@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.3.0] - 2026-12-02
+
 ### Added
 
 - `GET /api/transactions` and `GET /api/accounts` take an optional `DeletedOnly` query parameter (FR-RL-12). When it
@@ -506,7 +508,8 @@ holders sign in again.
 - A public liveness check that reports the API contract version, an administrator-only detailed health check, and
   Prometheus metrics on a private port.
 
-[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.2.0...HEAD
+[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.3.0...HEAD
+[4.3.0]: https://github.com/artur-rios/fortuna-api/compare/v4.2.0...v4.3.0
 [4.2.0]: https://github.com/artur-rios/fortuna-api/compare/v4.1.0...v4.2.0
 [4.1.0]: https://github.com/artur-rios/fortuna-api/compare/v4.0.1...v4.1.0
 [4.0.1]: https://github.com/artur-rios/fortuna-api/compare/v4.0.0...v4.0.1
