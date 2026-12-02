@@ -40,16 +40,15 @@ public sealed class LoginThroughApiCommandHandler(
     }
 
     // An outcome this helper does not know must not become a 500: every route-specific outcome
-    // (Closed, PasswordRequired) is mapped by its own handler before the helper is called, so
-    // anything else that reaches the default arm is answered as an unavailable identity service.
+    // (Closed, PasswordRequired, InvitationRequired) is mapped by its own handler before the helper is
+    // called, so anything else that reaches the default arm is answered as an unavailable identity service.
     // RateLimited and Conflict are known outcomes on every route and are relayed as Heimdall gave them.
     internal static DataOutput<T?> Failure<T>(
         IHeimdallAuthResult result, string rejected, string? notFound = null)
         where T : class => result.Outcome switch
         {
             HeimdallAuthOutcome.InvalidRequest => DataOutput<T?>.New.WithError(rejected),
-            HeimdallAuthOutcome.Rejected or HeimdallAuthOutcome.InvitationRequired =>
-                DataOutput<T?>.New.WithError(rejected),
+            HeimdallAuthOutcome.Rejected => DataOutput<T?>.New.WithError(rejected),
             HeimdallAuthOutcome.Unavailable => DataOutput<T?>.New.WithError(
                 HeimdallAuthMessages.ServiceUnavailable),
             HeimdallAuthOutcome.NotFound => DataOutput<T?>.New.WithError(notFound ?? rejected),
@@ -76,6 +75,32 @@ public sealed class LoginThroughApiCommandHandler(
     }
 }
 
+/// <summary>
+///     What the two sign-up routes, password registration and Google sign-in, answer of an invitation (UC-82),
+///     apart from every other route: only they send a code, and only they can be asked for one.
+/// </summary>
+internal static class InvitationAnswers
+{
+    /// <summary>An invitation code as it is sent: trimmed, and none when blank.</summary>
+    internal static string? Code(string? code) =>
+        string.IsNullOrWhiteSpace(code) ? null : code.Trim();
+
+    /// <summary>
+    ///     The answer to an invitation outcome, or null for one every route shares. An invite-only scope asks for
+    ///     a code; a code Heimdall refused is answered with Heimdall's message, its one answer whatever the cause.
+    ///     Without a code, a refused request keeps the route's own answer.
+    /// </summary>
+    internal static DataOutput<T?>? Refusal<T>(IHeimdallAuthResult result, string? invitationCode)
+        where T : class => result.Outcome switch
+        {
+            HeimdallAuthOutcome.InvitationRequired => DataOutput<T?>.New.WithError(
+                HeimdallAuthMessages.RegistrationByInvitationOnly),
+            HeimdallAuthOutcome.InvalidRequest when invitationCode is not null => DataOutput<T?>.New.WithError(
+                result.Message ?? HeimdallAuthMessages.InvitationCodeInvalid),
+            _ => null
+        };
+}
+
 public sealed class GoogleSignInThroughApiCommandHandler(
     IHeimdallAuthGateway gateway,
     HeimdallAuthOptions options)
@@ -85,12 +110,17 @@ public sealed class GoogleSignInThroughApiCommandHandler(
         GoogleSignInThroughApiCommand command,
         CancellationToken cancellationToken = default)
     {
+        // Heimdall decides whether the code matters: a sign-up may need it, and a Google user who already has an
+        // account signs in as without one, the code ignored. Either sign-in is answered alike.
+        var invitationCode = InvitationAnswers.Code(command.InvitationCode);
         var result = await gateway.GoogleSignInAsync(
-            command.IdToken, options.ScopeId, null, cancellationToken);
+            command.IdToken, options.ScopeId, invitationCode, cancellationToken);
         if (result.Outcome != HeimdallAuthOutcome.Succeeded)
         {
-            return LoginThroughApiCommandHandler.Failure<GoogleSignInThroughApiCommandOutput>(
-                result, HeimdallAuthMessages.AuthenticationRejected);
+            return InvitationAnswers.Refusal<GoogleSignInThroughApiCommandOutput>(
+                    result, invitationCode) ??
+                LoginThroughApiCommandHandler.Failure<GoogleSignInThroughApiCommandOutput>(
+                    result, HeimdallAuthMessages.AuthenticationRejected);
         }
 
         return DataOutput<GoogleSignInThroughApiCommandOutput?>.New.WithData(new()
@@ -171,6 +201,9 @@ public sealed class RequestPasswordRecoveryThroughApiCommandHandler(
 ///     Forwards a registration to Heimdall with the configured scope (UC-81). Heimdall answers a free
 ///     and a taken address alike, and so does this: the only answers that differ are a closed scope,
 ///     a malformed request and an unreachable Heimdall, none of which says anything about an address.
+///     With an invitation code (UC-82) the caller has shown they hold what was mailed to the address:
+///     Heimdall creates the account at once, which is answered "sign in now" rather than "check your
+///     email", and an address already held is named by Heimdall's conflict.
 /// </summary>
 public sealed class RegisterThroughApiCommandHandler(
     IHeimdallAuthGateway gateway,
@@ -181,21 +214,26 @@ public sealed class RegisterThroughApiCommandHandler(
         RegisterThroughApiCommand command,
         CancellationToken cancellationToken = default)
     {
+        var invitationCode = InvitationAnswers.Code(command.InvitationCode);
         var result = await gateway.RegisterAsync(
-            command.Name.Trim(), command.Email.Trim(), command.Password, options.ScopeId, null,
+            command.Name.Trim(), command.Email.Trim(), command.Password, options.ScopeId, invitationCode,
             cancellationToken);
 
         return result.Outcome switch
         {
+            // The message carries the difference, and the controller's status with it (201 or 202); the
+            // output stays empty, so no person identifier ever reaches the client.
             HeimdallAuthOutcome.Succeeded => DataOutput<RegisterThroughApiCommandOutput?>.New
                 .WithData(new RegisterThroughApiCommandOutput())
-                .WithMessage(HeimdallAuthMessages.RegistrationRequested),
-            // No code is taken here yet, so an invite-only scope still reads as a closed one.
-            HeimdallAuthOutcome.Closed or HeimdallAuthOutcome.InvitationRequired =>
-                DataOutput<RegisterThroughApiCommandOutput?>.New
-                    .WithError(HeimdallAuthMessages.RegistrationUnavailable),
-            _ => LoginThroughApiCommandHandler.Failure<RegisterThroughApiCommandOutput>(
-                result, HeimdallAuthMessages.RequestRejected)
+                .WithMessage(result.Data?.AccountCreated == true
+                    ? HeimdallAuthMessages.AccountCreated
+                    : HeimdallAuthMessages.RegistrationRequested),
+            HeimdallAuthOutcome.Closed => DataOutput<RegisterThroughApiCommandOutput?>.New
+                .WithError(HeimdallAuthMessages.RegistrationUnavailable),
+            _ => InvitationAnswers.Refusal<RegisterThroughApiCommandOutput>(
+                    result, invitationCode) ??
+                LoginThroughApiCommandHandler.Failure<RegisterThroughApiCommandOutput>(
+                    result, HeimdallAuthMessages.RequestRejected)
         };
     }
 }

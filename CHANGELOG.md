@@ -13,6 +13,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   is `true`, only the soft-deleted records are returned, whatever `IncludeDeleted` says, so a client can list what is
   restorable without reading every live record. A transaction is listed when its own record is deleted; the search
   totals stay empty for such a page. The desktop native core honours it on the same two routes.
+- UC-82 (#279): `POST /api/auth/register` and `POST /api/auth/google` take an optional `invitationCode`, the Heimdall
+  invitation mailed to the address. It is sent to Heimdall trimmed, with the configured scope (a blank one is no code),
+  and is never logged, echoed or stored. A code that creates the account answers `201` "Your account is ready. You can
+  sign in now." with no person identifier, so a client tells it from the codeless `202` ("check your email"). A
+  sign-up without a code to an `InviteOnly` scope answers `403` "This scope accepts registrations by invitation only.";
+  a code Heimdall refuses, whatever the cause, answers `400` with Heimdall's message ("This invitation code is not
+  valid."); an address that already has an account answers `409` with Heimdall's message, and the code is not spent.
+  A code over 64 characters is refused with `400` without calling Heimdall. A Google user who already has an account
+  signs in as before. The OpenAPI document lists the new field, `register`'s `201` and `google`'s `403`.
 
 ### Changed
 

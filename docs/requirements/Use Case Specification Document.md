@@ -16,8 +16,9 @@ Alternative flows are numbered `AF-01` upward **within** each use case, restarti
 Three conventions hold across every use case and are therefore not repeated in each one:
 
 - **Authentication.** Every use case except UC-03, UC-04, UC-05, UC-76's explicitly anonymous
-  exchanges, UC-81's and UC-82's registration, and UC-77's recovery, reset and verification exchanges requires a valid token
-  (`FR-ID-01`, `FR-ID-03`). A request without one is refused with `401 Unauthorized`.
+  exchanges, UC-81's and UC-82's registration, and UC-77's recovery, reset and verification
+  exchanges requires a valid token (`FR-ID-01`, `FR-ID-03`). A request without one is refused with
+  `401 Unauthorized`.
 - **Isolation.** Every use case operates on the acting user's own records (`FR-ID-07`). A request
   naming a record owned by somebody else is refused with `404 Not Found` — the same response as for
   a record that does not exist (`FR-ID-08`), so that no response reveals what another user holds.
@@ -2747,11 +2748,11 @@ it.
 
 | ID | Condition | Outcome |
 | --- | --- | --- |
-| AF-01 | A caller signs up with Google: `POST /api/auth/google` carries the optional `invitationCode` | Fortuna forwards it with the ID token as UC-76 does and answers as UC-76 does; a first sign-in to an `InviteOnly` scope needs the code mailed to the Google account's address (AF-05), and a code that creates the account is spent with it |
+| AF-01 | A caller signs up with Google: `POST /api/auth/google` carries the optional `invitationCode` | Fortuna forwards it with the ID token as UC-76 does and answers as UC-76 does; a first sign-in to an `InviteOnly` scope needs the code mailed to the Google account's address (AF-05), and a code that creates the account is spent with it. A Google user who already has an account signs in as before, and a code given then is ignored |
 | AF-02 | A client checks a code: `POST /api/auth/invitations/check` with the code | `200 OK` with `{ valid, expiresAt }`, never an address; an invalid code answers `valid: false` as Heimdall does |
 | AF-03 | A client looks up the mode: `GET /api/auth/registration-mode` | `200 OK` with `{ mode }`, one of `Closed`, `InviteOnly`, `OpenWithInvites` or `OpenWithoutInvites`, for Fortuna's configured scope; the route takes no scope identifier |
-| AF-04 | The code is not valid for any cause Heimdall reports: malformed, unknown, used, revoked, expired, exhausted, for another address or scope | `400 Bad Request` with Heimdall's message: "This invitation code is not valid." One answer for every cause; no address is revealed and nothing is created |
-| AF-05 | The scope is `InviteOnly` and the request carries no code | `403 Forbidden` with Heimdall's message: "This scope accepts registrations by invitation only." |
+| AF-04 | The code is not valid for any cause Heimdall reports: malformed, unknown, used, revoked, expired, exhausted, for another address or scope, or given to a scope that takes no invitations (`OpenWithoutInvites`) | `400 Bad Request` with Heimdall's message: "This invitation code is not valid." One answer for every cause; no address is revealed and nothing is created |
+| AF-05 | The scope is `InviteOnly` and a sign-up carries no code (a Google user who already has an account signs in as before, AF-01) | `403 Forbidden` with Heimdall's message: "This scope accepts registrations by invitation only." |
 | AF-06 | The address already has an account in the scope | `409 Conflict` with Heimdall's message: "This address already has an account. Sign in instead."; the code is not spent |
 | AF-07 | The scope is `Closed` | `403 Forbidden` as UC-81 AF-02; the code is not looked at |
 | AF-08 | A request is malformed | `400 Bad Request`, and Heimdall is not called |

@@ -27,7 +27,10 @@ public sealed class AuthController : FortunaController
             [HeimdallAuthMessages.TooManyAttempts] = StatusCodes.Status429TooManyRequests,
             [HeimdallAuthMessages.IdentityConflict] = StatusCodes.Status409Conflict,
             [HeimdallAuthMessages.RegistrationRequested] = StatusCodes.Status202Accepted,
+            [HeimdallAuthMessages.AccountCreated] = StatusCodes.Status201Created,
             [HeimdallAuthMessages.RegistrationUnavailable] = StatusCodes.Status403Forbidden,
+            [HeimdallAuthMessages.RegistrationByInvitationOnly] = StatusCodes.Status403Forbidden,
+            [HeimdallAuthMessages.InvitationCodeInvalid] = StatusCodes.Status400BadRequest,
             [HeimdallAuthMessages.ConfirmationPasswordRequired] = StatusCodes.Status422UnprocessableEntity,
             [HeimdallAuthMessages.ConfirmationPasswordIncorrect] = StatusCodes.Status401Unauthorized
         });
@@ -131,11 +134,15 @@ public sealed class AuthController : FortunaController
     ///     Registers a connected identity in Fortuna's Heimdall scope (UC-81). Answers 202 alike for a
     ///     free and a taken address; Heimdall holds only a pending registration, and the account exists,
     ///     and can sign in, only after its holder follows the emailed link and confirms with the
-    ///     password chosen at sign-up. The Fortuna profile is created on the first authenticated request.
+    ///     password chosen at sign-up. With a valid invitation code (UC-82) Heimdall creates the account
+    ///     at once and this answers 201: the holder can sign in now. Neither answer names the person.
+    ///     The Fortuna profile is created on the first authenticated request.
     /// </summary>
     [HttpPost("register")]
     [AllowAnonymous]
     [EnableRateLimiting(AnonymousRateLimitPolicy)]
+    [ProducesResponseType(typeof(DataOutput<RegisterThroughApiCommandOutput?>),
+        StatusCodes.Status201Created)]
     [ProducesResponseType(typeof(DataOutput<RegisterThroughApiCommandOutput?>),
         StatusCodes.Status202Accepted)]
     [ProducesResponseType(typeof(DataOutput<RegisterThroughApiCommandOutput?>),

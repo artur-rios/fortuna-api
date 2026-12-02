@@ -12,6 +12,13 @@ public sealed class LoginThroughApiCommand : BaseCommand
 public sealed class GoogleSignInThroughApiCommand : BaseCommand
 {
     public string IdToken { get; set; } = string.Empty;
+
+    /// <summary>
+    ///     Optional: the invitation code mailed to the Google account's address (UC-82 AF-01). Heimdall asks for it
+    ///     only of a sign-up; a Google user who already has an account signs in without it, and one given then is
+    ///     ignored. Sent trimmed, a blank one as none; never logged, echoed or stored.
+    /// </summary>
+    public string? InvitationCode { get; set; }
 }
 
 public sealed class VerifyTwoFactorThroughApiCommand : BaseCommand
@@ -44,14 +51,21 @@ public sealed class RequestPasswordRecoveryThroughApiCommand : BaseCommand
 }
 
 /// <summary>
-///     Intent to register a connected identity through Fortuna (UC-81). Fortuna attaches its configured
-///     Heimdall scope; the caller never names one.
+///     Intent to register a connected identity through Fortuna (UC-81), or with an invitation code to create it at
+///     once (UC-82). Fortuna attaches its configured Heimdall scope; the caller never names one.
 /// </summary>
 public sealed class RegisterThroughApiCommand : BaseCommand
 {
     public string Name { get; set; } = string.Empty;
     public string Email { get; set; } = string.Empty;
     public string Password { get; set; } = string.Empty;
+
+    /// <summary>
+    ///     Optional: the invitation code mailed to <see cref="Email" />, typed or taken from the emailed link
+    ///     (UC-82). With a valid one Heimdall creates the account at once. Sent trimmed, a blank one as none;
+    ///     never logged, echoed or stored.
+    /// </summary>
+    public string? InvitationCode { get; set; }
 }
 
 public sealed class ResetPasswordThroughApiCommand : BaseCommand

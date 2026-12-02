@@ -39,7 +39,8 @@ public sealed class RequestPasswordRecoveryThroughApiCommandOutput : CommandOutp
 
 /// <summary>
 ///     Deliberately empty: any field describing what happened would say whether the address was
-///     already registered (UC-81 AF-01).
+///     already registered (UC-81 AF-01). An account a code created (UC-82) is told by the message
+///     and status alone; Heimdall's person identifier is never passed on.
 /// </summary>
 public sealed class RegisterThroughApiCommandOutput : CommandOutput;
 

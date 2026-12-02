@@ -1064,6 +1064,252 @@ public sealed class HeimdallAuthProxyTests
         }
     }
 
+    [FunctionalFact]
+    public async Task GivenACodeThatCreatesTheAccount_WhenRegistering_ThenCreatedSaysSignInAndNamesNoPerson()
+    {
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationResult(true))
+        };
+        await using var factory = CreateFactory(gateway);
+        using var client = factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "New Person",
+            email = "new@example.test",
+            password = "never-return-this",
+            invitationCode = "  CODE-NEVER-ECHOED "
+        });
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        Assert.Contains("Your account is ready. You can sign in now.", body, StringComparison.Ordinal);
+        Assert.DoesNotContain(HeimdallAuthMessages.RegistrationRequested, body, StringComparison.Ordinal);
+        Assert.DoesNotContain("personId", body, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("CODE-NEVER-ECHOED", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("never-return-this", body, StringComparison.Ordinal);
+        Assert.Equal("CODE-NEVER-ECHOED", gateway.RegisterInvitationCode);
+    }
+
+    [FunctionalFact]
+    public async Task GivenNoCode_WhenRegistering_ThenAcceptedAsBeforeAndNoCodeIsSent()
+    {
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationResult(false))
+        };
+        await using var factory = CreateFactory(gateway);
+        using var client = factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "New Person",
+            email = "new@example.test",
+            password = "a-long-secret",
+            invitationCode = "   "
+        });
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.Contains(HeimdallAuthMessages.RegistrationRequested, body, StringComparison.Ordinal);
+        Assert.Equal(1, gateway.RegisterCalls);
+        Assert.Null(gateway.RegisterInvitationCode);
+    }
+
+    [FunctionalFact]
+    public async Task GivenAnInviteOnlyScope_WhenRegisteringWithoutACode_ThenForbiddenAsksForOne()
+    {
+        var gateway = new StubGateway { RegisterResult = new(HeimdallAuthOutcome.InvitationRequired) };
+        await using var factory = CreateFactory(gateway);
+        using var client = factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "New Person",
+            email = "new@example.test",
+            password = "a-long-secret"
+        });
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Contains("This scope accepts registrations by invitation only.", body, StringComparison.Ordinal);
+        Assert.DoesNotContain(HeimdallAuthMessages.RegistrationUnavailable, body, StringComparison.Ordinal);
+    }
+
+    [FunctionalFact]
+    public async Task GivenAClosedScope_WhenRegisteringWithACode_ThenForbiddenWithTheUnavailableMessage()
+    {
+        var gateway = new StubGateway { RegisterResult = new(HeimdallAuthOutcome.Closed) };
+        await using var factory = CreateFactory(gateway);
+        using var client = factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "New Person",
+            email = "new@example.test",
+            password = "a-long-secret",
+            invitationCode = "ABCD-EFGH-JKMN"
+        });
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Contains(HeimdallAuthMessages.RegistrationUnavailable, body, StringComparison.Ordinal);
+    }
+
+    [FunctionalTheory]
+    [InlineData("This invitation code is not valid.", "This invitation code is not valid.")]
+    [InlineData(null, "This invitation code is not valid.")]
+    public async Task GivenACodeHeimdallRefuses_WhenRegistering_ThenBadRequestWithHeimdallsMessage(
+        string? heimdallMessage, string expected)
+    {
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.InvalidRequest) { Message = heimdallMessage }
+        };
+        await using var factory = CreateFactory(gateway);
+        using var client = factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "New Person",
+            email = "new@example.test",
+            password = "a-long-secret",
+            invitationCode = "CODE-NEVER-ECHOED"
+        });
+        var envelope = await response.Content.ReadFromJsonAsync<RegisterEnvelope>();
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal([expected], envelope?.Errors);
+    }
+
+    [FunctionalFact]
+    public async Task GivenACodeForAnAddressAlreadyHeld_WhenRegistering_ThenConflictWithHeimdallsMessage()
+    {
+        const string held = "This address already has an account. Sign in instead.";
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.Conflict) { Message = held }
+        };
+        await using var factory = CreateFactory(gateway);
+        using var client = factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "New Person",
+            email = "new@example.test",
+            password = "a-long-secret",
+            invitationCode = "ABCD-EFGH-JKMN"
+        });
+        var envelope = await response.Content.ReadFromJsonAsync<RegisterEnvelope>();
+
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        Assert.Equal([held], envelope?.Errors);
+    }
+
+    [FunctionalFact]
+    public async Task GivenACodeOver64Characters_WhenRegistering_ThenBadRequestAndHeimdallIsNotCalled()
+    {
+        var gateway = new StubGateway();
+        await using var factory = CreateFactory(gateway);
+        using var client = factory.CreateClient();
+        var code = new string('C', 65);
+
+        var response = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "New Person",
+            email = "new@example.test",
+            password = "a-long-secret",
+            invitationCode = code
+        });
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains(HeimdallAuthMessages.InvitationCodeTooLong, body, StringComparison.Ordinal);
+        Assert.DoesNotContain(code, body, StringComparison.Ordinal);
+        Assert.Equal(0, gateway.RegisterCalls);
+    }
+
+    [FunctionalFact]
+    public async Task GivenACode_WhenSigningInWithGoogle_ThenItIsPassedAndTheSignInIsAnsweredAsAnyOther()
+    {
+        var gateway = new StubGateway
+        {
+            GoogleResult = new(HeimdallAuthOutcome.Succeeded, new("google-token", ExpiresAt, true))
+        };
+        await using var factory = CreateFactory(gateway);
+        using var client = factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/auth/google", new
+        {
+            idToken = "google-id-token",
+            invitationCode = " CODE-NEVER-ECHOED "
+        });
+        var body = await response.Content.ReadAsStringAsync();
+        var envelope = await response.Content.ReadFromJsonAsync<GoogleEnvelope>();
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("google-token", envelope?.Data?.Token);
+        Assert.Equal("CODE-NEVER-ECHOED", gateway.GoogleInvitationCode);
+        Assert.DoesNotContain("CODE-NEVER-ECHOED", body, StringComparison.Ordinal);
+    }
+
+    [FunctionalFact]
+    public async Task GivenAnInviteOnlyScope_WhenSigningUpWithGoogleWithoutACode_ThenForbiddenAsksForOne()
+    {
+        var gateway = new StubGateway { GoogleResult = new(HeimdallAuthOutcome.InvitationRequired) };
+        await using var factory = CreateFactory(gateway);
+        using var client = factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/auth/google", new { idToken = "google-id-token" });
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        Assert.Contains("This scope accepts registrations by invitation only.", body, StringComparison.Ordinal);
+    }
+
+    [FunctionalFact]
+    public async Task GivenACodeHeimdallRefuses_WhenSigningInWithGoogle_ThenBadRequestWithHeimdallsMessage()
+    {
+        var gateway = new StubGateway
+        {
+            GoogleResult = new(HeimdallAuthOutcome.InvalidRequest) { Message = "This invitation code is not valid." }
+        };
+        await using var factory = CreateFactory(gateway);
+        using var client = factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/auth/google", new
+        {
+            idToken = "google-id-token",
+            invitationCode = "CODE-NEVER-ECHOED"
+        });
+        var envelope = await response.Content.ReadFromJsonAsync<RegisterEnvelope>();
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(["This invitation code is not valid."], envelope?.Errors);
+    }
+
+    [FunctionalFact]
+    public async Task GivenACodeOver64Characters_WhenSigningInWithGoogle_ThenBadRequestAndHeimdallIsNotCalled()
+    {
+        var gateway = new StubGateway();
+        await using var factory = CreateFactory(gateway);
+        using var client = factory.CreateClient();
+        var code = new string('C', 65);
+
+        var response = await client.PostAsJsonAsync("/api/auth/google", new
+        {
+            idToken = "google-id-token",
+            invitationCode = code
+        });
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains(HeimdallAuthMessages.InvitationCodeTooLong, body, StringComparison.Ordinal);
+        Assert.DoesNotContain(code, body, StringComparison.Ordinal);
+        Assert.Equal(0, gateway.GoogleCalls);
+    }
+
     private static WebApplicationFactory<Program> CreateFactory(StubGateway gateway)
     {
         foreach (var setting in ValidSettings())
@@ -1147,6 +1393,9 @@ public sealed class HeimdallAuthProxyTests
             new(HeimdallAuthOutcome.Rejected);
         public (string Name, string Email, Guid ScopeId)? RegisterRequest { get; private set; }
         public int RegisterCalls { get; private set; }
+        public string? RegisterInvitationCode { get; private set; }
+        public int GoogleCalls { get; private set; }
+        public string? GoogleInvitationCode { get; private set; }
         public (string Token, string? Password)? VerifyEmailRequest { get; private set; }
         public HeimdallAuthResult<object> ResendResult { get; init; } =
             new(HeimdallAuthOutcome.Rejected);
@@ -1158,6 +1407,7 @@ public sealed class HeimdallAuthProxyTests
         {
             RegisterCalls++;
             RegisterRequest = (name, email, scopeId);
+            RegisterInvitationCode = invitationCode;
 
             return Task.FromResult(RegisterResult);
         }
@@ -1179,8 +1429,13 @@ public sealed class HeimdallAuthProxyTests
         }
 
         public Task<HeimdallAuthResult<HeimdallGoogleSignInResult>> GoogleSignInAsync(
-            string idToken, Guid scopeId, string? invitationCode, CancellationToken cancellationToken) =>
-            Task.FromResult(GoogleResult);
+            string idToken, Guid scopeId, string? invitationCode, CancellationToken cancellationToken)
+        {
+            GoogleCalls++;
+            GoogleInvitationCode = invitationCode;
+
+            return Task.FromResult(GoogleResult);
+        }
 
         public Task<HeimdallAuthResult<HeimdallTwoFactorVerificationResult>> VerifyTwoFactorAsync(
             string challengeToken, string? code, string? recoveryCode,
@@ -1300,6 +1555,7 @@ public sealed class HeimdallAuthProxyTests
         bool RequiresTwoFactor,
         string? ChallengeToken,
         IReadOnlyCollection<string>? AvailableMethods);
+    private sealed record RegisterEnvelope(IReadOnlyCollection<string> Errors);
     private sealed record GoogleEnvelope(GoogleData? Data);
     private sealed record GoogleData(string Token, DateTimeOffset ExpiresAt, bool EmailVerified);
     private sealed record TwoFactorEnvelope(TwoFactorData? Data);

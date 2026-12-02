@@ -314,6 +314,8 @@
       "HeimdallAuthMessages.AuthenticationRejected",
       "HeimdallAuthMessages.GoogleIdTokenRequired",
       "HeimdallAuthMessages.IdentityConflict",
+      "HeimdallAuthMessages.InvitationCodeInvalid",
+      "HeimdallAuthMessages.RegistrationByInvitationOnly",
       "HeimdallAuthMessages.ServiceUnavailable",
       "HeimdallAuthMessages.TooManyAttempts"
     ],
@@ -382,14 +384,17 @@
       "Statuses"
     ],
     "messages": [
+      "HeimdallAuthMessages.AccountCreated",
       "HeimdallAuthMessages.EmailInvalid",
       "HeimdallAuthMessages.EmailRequired",
       "HeimdallAuthMessages.EmailTooLong",
       "HeimdallAuthMessages.IdentityConflict",
+      "HeimdallAuthMessages.InvitationCodeInvalid",
       "HeimdallAuthMessages.NameRequired",
       "HeimdallAuthMessages.NameTooLong",
       "HeimdallAuthMessages.PasswordRequired",
       "HeimdallAuthMessages.PasswordTooShort",
+      "HeimdallAuthMessages.RegistrationByInvitationOnly",
       "HeimdallAuthMessages.RegistrationRequested",
       "HeimdallAuthMessages.RegistrationUnavailable",
       "HeimdallAuthMessages.RequestRejected",

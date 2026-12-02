@@ -33,7 +33,7 @@ public sealed partial class OpenApiDocumentAccuracyTests
         ["GET /api/exports/{id}"] = [200, 206],
         ["GET /api/me/data-export/{jobId}"] = [200, 206],
         ["POST /api/accounts"] = [201],
-        ["POST /api/auth/register"] = [202],
+        ["POST /api/auth/register"] = [201, 202],
         ["POST /api/budgets"] = [201],
         ["POST /api/categories"] = [201],
         ["POST /api/connections"] = [201],

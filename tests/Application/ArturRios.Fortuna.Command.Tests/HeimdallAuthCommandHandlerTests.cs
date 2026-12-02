@@ -1,3 +1,4 @@
+using System.Reflection;
 using ArturRios.Fortuna.Command.Handlers;
 using ArturRios.Fortuna.Command.Input;
 using ArturRios.Fortuna.Command.Input.Validation;
@@ -432,6 +433,298 @@ public sealed class HeimdallAuthCommandHandlerTests
         Assert.Contains(HeimdallAuthMessages.RegistrationUnavailable, result.Errors);
     }
 
+    [UnitFact]
+    public async Task GivenACodeThatCreatesTheAccount_WhenRegistering_ThenAccountCreatedIsAnsweredWithoutAPersonId()
+    {
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationResult(true))
+        };
+        var handler = new RegisterThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new RegisterThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new()
+        {
+            Name = "New Person",
+            Email = "new@example.test",
+            Password = "a-long-secret",
+            InvitationCode = "  ABCD-EFGH-JKMN "
+        });
+
+        Assert.True(result.Success);
+        Assert.Equal([HeimdallAuthMessages.AccountCreated], result.Messages);
+        Assert.Equal("Your account is ready. You can sign in now.", HeimdallAuthMessages.AccountCreated);
+        Assert.Equal("ABCD-EFGH-JKMN", gateway.RegisterInvitationCode);
+        Assert.Equal(1, gateway.RegisterCalls);
+        Assert.Empty(typeof(RegisterThroughApiCommandOutput).GetProperties(
+            BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly));
+    }
+
+    [UnitTheory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task GivenNoCode_WhenRegistering_ThenNoCodeIsSentAndTheEmailIsAwaited(string? code)
+    {
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationResult(false))
+        };
+        var handler = new RegisterThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new RegisterThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new()
+        {
+            Name = "New Person",
+            Email = "new@example.test",
+            Password = "a-long-secret",
+            InvitationCode = code
+        });
+
+        Assert.True(result.Success);
+        Assert.Equal([HeimdallAuthMessages.RegistrationRequested], result.Messages);
+        Assert.Equal(1, gateway.RegisterCalls);
+        Assert.Null(gateway.RegisterInvitationCode);
+    }
+
+    [UnitFact]
+    public async Task GivenAnInviteOnlyScope_WhenRegisteringWithoutACode_ThenTheClientIsToldToAskForOne()
+    {
+        var gateway = new StubGateway { RegisterResult = new(HeimdallAuthOutcome.InvitationRequired) };
+        var handler = new RegisterThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new RegisterThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new()
+        {
+            Name = "New Person",
+            Email = "new@example.test",
+            Password = "a-long-secret"
+        });
+
+        Assert.Equal([HeimdallAuthMessages.RegistrationByInvitationOnly], result.Errors);
+    }
+
+    [UnitTheory]
+    [InlineData("This invitation code is not valid.", "This invitation code is not valid.")]
+    [InlineData("A message Heimdall chose.", "A message Heimdall chose.")]
+    [InlineData(null, HeimdallAuthMessages.InvitationCodeInvalid)]
+    public async Task GivenACodeHeimdallRefuses_WhenRegistering_ThenHeimdallsMessageIsRelayed(
+        string? heimdallMessage, string expected)
+    {
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.InvalidRequest) { Message = heimdallMessage }
+        };
+        var handler = new RegisterThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new RegisterThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new()
+        {
+            Name = "New Person",
+            Email = "new@example.test",
+            Password = "a-long-secret",
+            InvitationCode = "ABCD-EFGH-JKMN"
+        });
+
+        Assert.Equal([expected], result.Errors);
+        Assert.Equal("This invitation code is not valid.", HeimdallAuthMessages.InvitationCodeInvalid);
+        Assert.DoesNotContain("ABCD-EFGH-JKMN", string.Join(' ', result.Errors), StringComparison.Ordinal);
+    }
+
+    [UnitFact]
+    public async Task GivenNoCodeAndHeimdallNamesItsRefusal_WhenRegistering_ThenTheGenericRefusalIsKept()
+    {
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.InvalidRequest) { Message = "Name is required." }
+        };
+        var handler = new RegisterThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new RegisterThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new()
+        {
+            Name = "New Person",
+            Email = "new@example.test",
+            Password = "a-long-secret"
+        });
+
+        Assert.Equal([HeimdallAuthMessages.RequestRejected], result.Errors);
+    }
+
+    [UnitFact]
+    public async Task GivenACodeForAnAddressAlreadyHeld_WhenRegistering_ThenHeimdallsConflictIsRelayed()
+    {
+        const string held = "This address already has an account. Sign in instead.";
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.Conflict) { Message = held }
+        };
+        var handler = new RegisterThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new RegisterThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new()
+        {
+            Name = "New Person",
+            Email = "new@example.test",
+            Password = "a-long-secret",
+            InvitationCode = "ABCD-EFGH-JKMN"
+        });
+
+        var relayed = Assert.IsAssignableFrom<IHeimdallRelayedRefusal>(result);
+        Assert.Equal(HeimdallAuthOutcome.Conflict, relayed.Outcome);
+        Assert.Equal([held], result.Errors);
+    }
+
+    [UnitTheory]
+    [InlineData(64, true)]
+    [InlineData(65, false)]
+    public async Task GivenACodeOfSomeLength_WhenRegistering_ThenOnlyOneOver64CharactersIsRefused(
+        int length, bool forwarded)
+    {
+        var gateway = new StubGateway
+        {
+            RegisterResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationResult(true))
+        };
+        var handler = new RegisterThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new RegisterThroughApiCommandValidator());
+        var code = new string('A', length);
+
+        var result = await handler.HandleAsync(new()
+        {
+            Name = "New Person",
+            Email = "new@example.test",
+            Password = "a-long-secret",
+            InvitationCode = $" {code} "
+        });
+
+        Assert.Equal(forwarded, result.Success);
+        Assert.Equal(forwarded ? 1 : 0, gateway.RegisterCalls);
+        if (!forwarded)
+        {
+            Assert.Equal([HeimdallAuthMessages.InvitationCodeTooLong], result.Errors);
+        }
+    }
+
+    [UnitFact]
+    public async Task GivenACode_WhenSigningInWithGoogle_ThenItIsPassedTrimmedWithTheConfiguredScope()
+    {
+        var gateway = new StubGateway
+        {
+            GoogleResult = new(HeimdallAuthOutcome.Succeeded, new("google-token", ExpiresAt, true))
+        };
+        var handler = new GoogleSignInThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new GoogleSignInThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new()
+        {
+            IdToken = "google-id-token",
+            InvitationCode = " ABCD-EFGH-JKMN "
+        });
+
+        // Heimdall decides whether the code is needed: a Google user who already has an account signs in
+        // as without one, and Fortuna answers that sign-in exactly as it answers any other.
+        Assert.Equal("google-token", result.Data?.Token);
+        Assert.Equal([HeimdallAuthMessages.AuthenticatedSuccessfully], result.Messages);
+        Assert.Equal(("google-id-token", ScopeId), gateway.GoogleRequest);
+        Assert.Equal("ABCD-EFGH-JKMN", gateway.GoogleInvitationCode);
+    }
+
+    [UnitTheory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("  ")]
+    public async Task GivenNoCode_WhenSigningInWithGoogle_ThenNoCodeIsSent(string? code)
+    {
+        var gateway = new StubGateway
+        {
+            GoogleResult = new(HeimdallAuthOutcome.Succeeded, new("google-token", ExpiresAt, true))
+        };
+        var handler = new GoogleSignInThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new GoogleSignInThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new() { IdToken = "google-id-token", InvitationCode = code });
+
+        Assert.True(result.Success);
+        Assert.NotNull(gateway.GoogleRequest);
+        Assert.Null(gateway.GoogleInvitationCode);
+    }
+
+    [UnitFact]
+    public async Task GivenAnInviteOnlyScope_WhenSigningUpWithGoogleWithoutACode_ThenTheClientIsToldToAskForOne()
+    {
+        var gateway = new StubGateway { GoogleResult = new(HeimdallAuthOutcome.InvitationRequired) };
+        var handler = new GoogleSignInThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new GoogleSignInThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new() { IdToken = "google-id-token" });
+
+        Assert.Equal([HeimdallAuthMessages.RegistrationByInvitationOnly], result.Errors);
+    }
+
+    [UnitTheory]
+    [InlineData("This invitation code is not valid.", "This invitation code is not valid.")]
+    [InlineData(null, HeimdallAuthMessages.InvitationCodeInvalid)]
+    public async Task GivenACodeHeimdallRefuses_WhenSigningInWithGoogle_ThenHeimdallsMessageIsRelayed(
+        string? heimdallMessage, string expected)
+    {
+        var gateway = new StubGateway
+        {
+            GoogleResult = new(HeimdallAuthOutcome.InvalidRequest) { Message = heimdallMessage }
+        };
+        var handler = new GoogleSignInThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new GoogleSignInThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new()
+        {
+            IdToken = "google-id-token",
+            InvitationCode = "ABCD-EFGH-JKMN"
+        });
+
+        Assert.Equal([expected], result.Errors);
+    }
+
+    [UnitFact]
+    public async Task GivenNoCodeAndHeimdallNamesItsRefusal_WhenSigningInWithGoogle_ThenTheGenericRefusalIsKept()
+    {
+        var gateway = new StubGateway
+        {
+            GoogleResult = new(HeimdallAuthOutcome.InvalidRequest) { Message = "Google ID token is invalid." }
+        };
+        var handler = new GoogleSignInThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new GoogleSignInThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new() { IdToken = "google-id-token" });
+
+        Assert.Equal([HeimdallAuthMessages.AuthenticationRejected], result.Errors);
+    }
+
+    [UnitTheory]
+    [InlineData(64, true)]
+    [InlineData(65, false)]
+    public async Task GivenACodeOfSomeLength_WhenSigningInWithGoogle_ThenOnlyOneOver64CharactersIsRefused(
+        int length, bool forwarded)
+    {
+        var gateway = new StubGateway
+        {
+            GoogleResult = new(HeimdallAuthOutcome.Succeeded, new("google-token", ExpiresAt, true))
+        };
+        var handler = new GoogleSignInThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new GoogleSignInThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new()
+        {
+            IdToken = "google-id-token",
+            InvitationCode = new string('A', length)
+        });
+
+        Assert.Equal(forwarded, result.Success);
+        Assert.Equal(forwarded, gateway.GoogleRequest is not null);
+        if (!forwarded)
+        {
+            Assert.Equal([HeimdallAuthMessages.InvitationCodeTooLong], result.Errors);
+        }
+    }
+
     [UnitTheory]
     [InlineData(HeimdallAuthOutcome.Unavailable, HeimdallAuthMessages.ServiceUnavailable)]
     [InlineData(HeimdallAuthOutcome.InvalidRequest, HeimdallAuthMessages.RequestRejected)]
@@ -592,6 +885,8 @@ public sealed class HeimdallAuthCommandHandlerTests
 
     [UnitTheory]
     [InlineData(HeimdallAuthOutcome.Closed)]
+    // Only the sign-up handlers know what an invitation outcome means; anywhere else it is unexpected.
+    [InlineData(HeimdallAuthOutcome.InvitationRequired)]
     [InlineData((HeimdallAuthOutcome)99)]
     public async Task GivenAnOutcomeTheHelperDoesNotKnow_WhenLoggingIn_ThenServiceUnavailableWithoutThrowing(
         HeimdallAuthOutcome outcome)
@@ -637,12 +932,17 @@ public sealed class HeimdallAuthCommandHandlerTests
         public HeimdallAuthResult<HeimdallRegistrationResult> RegisterResult { get; init; } =
             new(HeimdallAuthOutcome.Rejected);
         public (string Name, string Email, string Password, Guid ScopeId)? RegisterRequest { get; private set; }
+        public string? RegisterInvitationCode { get; private set; }
+        public int RegisterCalls { get; private set; }
+        public string? GoogleInvitationCode { get; private set; }
 
         public Task<HeimdallAuthResult<HeimdallRegistrationResult>> RegisterAsync(
             string name, string email, string password, Guid scopeId, string? invitationCode,
             CancellationToken cancellationToken)
         {
+            RegisterCalls++;
             RegisterRequest = (name, email, password, scopeId);
+            RegisterInvitationCode = invitationCode;
 
             return Task.FromResult(RegisterResult);
         }
@@ -668,6 +968,7 @@ public sealed class HeimdallAuthCommandHandlerTests
             string idToken, Guid scopeId, string? invitationCode, CancellationToken cancellationToken)
         {
             GoogleRequest = (idToken, scopeId);
+            GoogleInvitationCode = invitationCode;
 
             return Task.FromResult(GoogleResult);
         }

@@ -19,6 +19,11 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Http;
+using Serilog;
+using Serilog.AspNetCore;
+using Serilog.Core;
+using Serilog.Events;
+using Serilog.Extensions.Logging;
 
 namespace ArturRios.Fortuna.WebApi.Tests;
 
@@ -219,6 +224,127 @@ public sealed class HeimdallRelayEndToEndTests
         Assert.Empty(heimdall.Values("X-Real-IP"));
     }
 
+    [FunctionalFact]
+    public async Task GivenACodeThatCreatesTheAccount_WhenRegistering_ThenCreatedIsAnsweredWithoutThePerson()
+    {
+        // Given — Heimdall creates the account at once and names the person, as it answers a code.
+        const string personId = "0c7f3a52-5d3e-4a54-9a0e-6f1c2b3d4e5f";
+        var heimdall = new FakeHeimdall(() => new HttpResponseMessage(HttpStatusCode.Created)
+        {
+            Content = new StringContent(
+                $"{{\"data\":{{\"personId\":\"{personId}\"}}," +
+                "\"messages\":[\"Your account is ready. You can sign in now.\"],\"errors\":[],\"success\":true}",
+                Encoding.UTF8,
+                "application/json")
+        });
+        await using var factory = CreateFactory(heimdall, CallerKey);
+        using var client = factory.CreateClient();
+
+        // When
+        using var response = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "New Person",
+            email = "new@example.test",
+            password = "a-long-secret",
+            invitationCode = " ABCD-EFGH-JKMN "
+        });
+        var body = await response.Content.ReadAsStringAsync();
+
+        // Then — Heimdall had the trimmed code; the client hears "sign in now", and of no person.
+        Assert.Contains("\"invitationCode\":\"ABCD-EFGH-JKMN\"", Assert.Single(heimdall.Bodies),
+            StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        Assert.Contains("Your account is ready. You can sign in now.", body, StringComparison.Ordinal);
+        Assert.DoesNotContain(personId, body, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("personId", body, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [FunctionalFact]
+    public async Task GivenCodesHeimdallRefuses_WhenSigningUp_ThenItsAnswerIsRelayedAndNoLogLineCarriesACode()
+    {
+        // Given — Heimdall's one answer to a code it will not take: not valid, for whatever cause, a scope
+        // that takes no invitations included.
+        var heimdall = new FakeHeimdall(() => new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent(
+                "{\"data\":null,\"messages\":[],\"errors\":[\"This invitation code is not valid.\"],\"success\":false}",
+                Encoding.UTF8,
+                "application/json")
+        });
+        var log = new CollectingSink();
+        await using var factory = CreateFactory(heimdall, CallerKey, log: log.Logger);
+        using var client = factory.CreateClient();
+
+        // When
+        using var register = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "New Person",
+            email = "new@example.test",
+            password = "a-long-secret",
+            invitationCode = " NEVER-LOGGED-CODE-1 "
+        });
+        using var google = await client.PostAsJsonAsync("/api/auth/google", new
+        {
+            idToken = "id-token",
+            invitationCode = "NEVER-LOGGED-CODE-2"
+        });
+
+        // Then — both answered with Heimdall's message…
+        Assert.Equal(HttpStatusCode.BadRequest, register.StatusCode);
+        Assert.Contains("This invitation code is not valid.", await register.Content.ReadAsStringAsync(),
+            StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.BadRequest, google.StatusCode);
+        Assert.Contains("This invitation code is not valid.", await google.Content.ReadAsStringAsync(),
+            StringComparison.Ordinal);
+        Assert.Contains("\"invitationCode\":\"NEVER-LOGGED-CODE-1\"", heimdall.Bodies[0], StringComparison.Ordinal);
+        // …the requests and the refusals were logged, and no line, property or exception holds a code.
+        Assert.Contains(log.Lines, line =>
+            line.Contains("SourceContext=\"Serilog.AspNetCore.RequestLoggingMiddleware\"", StringComparison.Ordinal) &&
+            line.Contains("RequestPath=\"/api/auth/register\"", StringComparison.Ordinal) &&
+            line.Contains("StatusCode=400", StringComparison.Ordinal));
+        Assert.Contains(log.Lines, line => line.Contains("api/auth/google", StringComparison.Ordinal) &&
+                                           line.Contains("failed with status 400", StringComparison.Ordinal));
+        Assert.DoesNotContain(log.Lines, line => line.Contains("NEVER-LOGGED-CODE", StringComparison.Ordinal));
+    }
+
+    [FunctionalFact]
+    public async Task GivenHeimdallIsUnreachable_WhenSigningUpWithACode_ThenUnavailableAndNoLogLineCarriesTheCode()
+    {
+        // Given — the transport fails. The framework's HttpClient logging writes the exception in full (at
+        // Information, which Fortuna's configuration holds back by default); the code is only ever in the body.
+        var heimdall = new FakeHeimdall(() => throw new HttpRequestException(
+            "Connection refused (heimdall.example.test:443)",
+            new SocketException((int)SocketError.ConnectionRefused)));
+        var log = new CollectingSink();
+        await using var factory = CreateFactory(heimdall, CallerKey, log: log.Logger);
+        using var client = factory.CreateClient();
+
+        // When
+        using var register = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "New Person",
+            email = "new@example.test",
+            password = "a-long-secret",
+            invitationCode = "NEVER-LOGGED-CODE-3"
+        });
+        using var google = await client.PostAsJsonAsync("/api/auth/google", new
+        {
+            idToken = "id-token",
+            invitationCode = "NEVER-LOGGED-CODE-3"
+        });
+
+        // Then
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, register.StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, google.StatusCode);
+        Assert.All(heimdall.Bodies, body => Assert.Contains("\"invitationCode\":\"NEVER-LOGGED-CODE-3\"", body,
+            StringComparison.Ordinal));
+        Assert.Contains(log.Lines, line => line.Contains("could not be completed", StringComparison.Ordinal));
+        Assert.Contains(log.Lines, line => line.Contains("Connection refused", StringComparison.Ordinal));
+        Assert.DoesNotContain(log.Lines, line => line.Contains("NEVER-LOGGED-CODE", StringComparison.Ordinal));
+        Assert.DoesNotContain("NEVER-LOGGED-CODE", await register.Content.ReadAsStringAsync(),
+            StringComparison.Ordinal);
+    }
+
     [Ipv6LoopbackFact]
     public async Task GivenPlainHttpHeimdallOnIpv6Loopback_WhenTheAppsClientSends_ThenTheServerAnswers()
     {
@@ -245,7 +371,8 @@ public sealed class HeimdallRelayEndToEndTests
         FakeHeimdall? heimdall,
         string? callerKey,
         string heimdallBaseUrl = DefaultHeimdallBaseUrl,
-        X509Certificate2? trustedCertificate = null)
+        X509Certificate2? trustedCertificate = null,
+        Serilog.ILogger? log = null)
     {
         foreach (var setting in ValidSettings(callerKey, heimdallBaseUrl))
         {
@@ -264,6 +391,14 @@ public sealed class HeimdallRelayEndToEndTests
                     // Replaces only the network under the typed client the app registered.
                     services.AddHttpClient<IHeimdallAuthGateway, HeimdallAuthGateway>()
                         .ConfigurePrimaryHttpMessageHandler(() => heimdall);
+                }
+                if (log is not null)
+                {
+                    // Every line the app writes during a request: whatever logs through the framework's
+                    // loggers (the gateway, the middleware, ASP.NET Core itself) and Serilog's request log.
+                    services.AddSingleton<Microsoft.Extensions.Logging.ILoggerFactory>(
+                        new SerilogLoggerFactory(log));
+                    services.Configure<RequestLoggingOptions>(options => options.Logger = log);
                 }
                 if (trustedCertificate is not null)
                 {
@@ -326,22 +461,50 @@ public sealed class HeimdallRelayEndToEndTests
     {
         // Copied on arrival: the gateway disposes each request once it has its answer.
         private readonly List<(string Name, string Value)> _headers = [];
+        private readonly List<string> _bodies = [];
 
         public int Calls { get; private set; }
+
+        /// <summary>Each request's body, in the order they arrived.</summary>
+        public IReadOnlyList<string> Bodies => _bodies;
 
         public IReadOnlyList<string> Values(string header) =>
             _headers.Where(entry => entry.Name == header).Select(entry => entry.Value).ToList();
 
-        protected override Task<HttpResponseMessage> SendAsync(
+        protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
             Calls++;
             _headers.AddRange(request.Headers.SelectMany(
                 header => header.Value.Select(value => (header.Key, value))));
+            _bodies.Add(request.Content is null
+                ? string.Empty
+                : await request.Content.ReadAsStringAsync(cancellationToken));
 
-            return Task.FromResult(answer());
+            return answer();
         }
+    }
+
+    /// <summary>
+    ///     Keeps every event the app logs, at every level, as the text a sink could write of it: the rendered
+    ///     message, each property and the exception in full.
+    /// </summary>
+    private sealed class CollectingSink : ILogEventSink
+    {
+        private readonly ConcurrentQueue<LogEvent> _events = new();
+
+        public CollectingSink() =>
+            Logger = new LoggerConfiguration().MinimumLevel.Verbose().WriteTo.Sink(this).CreateLogger();
+
+        public Serilog.ILogger Logger { get; }
+
+        public IReadOnlyList<string> Lines => _events.Select(logEvent =>
+            string.Join(' ', new[] { logEvent.RenderMessage() }
+                .Concat(logEvent.Properties.Select(property => $"{property.Key}={property.Value}"))
+                .Append(logEvent.Exception?.ToString() ?? string.Empty))).ToList();
+
+        public void Emit(LogEvent logEvent) => _events.Enqueue(logEvent);
     }
 
     /// <summary>

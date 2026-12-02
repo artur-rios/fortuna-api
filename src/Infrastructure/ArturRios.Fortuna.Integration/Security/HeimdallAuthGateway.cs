@@ -11,10 +11,9 @@ public sealed class HeimdallAuthGateway(
     HttpClient httpClient,
     ILogger<HeimdallAuthGateway>? logger = null) : IHeimdallAuthGateway
 {
-    // Heimdall's AuthMessages.RegistrationByInvitationOnly: its 403 to a sign-up without a code in an
-    // InviteOnly scope. Matched exactly, so that every other 403 keeps its route's meaning (a closed scope on
-    // registration, a refusal on Google sign-in) and a client is asked for a code only when one would help.
-    private const string RegistrationByInvitationOnly = "This scope accepts registrations by invitation only.";
+    // The registration modes as Heimdall spells them (UC-82 AF-03), the only answers its mode lookup may give.
+    private static readonly HashSet<string> RegistrationModes =
+        new(["Closed", "InviteOnly", "OpenWithInvites", "OpenWithoutInvites"], StringComparer.Ordinal);
 
     private static readonly JsonSerializerOptions ErrorJsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -23,13 +22,15 @@ public sealed class HeimdallAuthGateway(
         SendAsync<object, HeimdallLoginResult>(HttpMethod.Post,
             "api/auth/login", new { email, password, scopeId }, null, cancellationToken);
 
-    // The code is left out of the body when there is none, so a Heimdall that predates invitations is sent
-    // what it always was.
+    // The code is sent trimmed, and left out of the body when there is none or it is blank, so a Heimdall that
+    // predates invitations is sent what it always was.
     public Task<HeimdallAuthResult<HeimdallGoogleSignInResult>> GoogleSignInAsync(
         string idToken, Guid scopeId, string? invitationCode, CancellationToken cancellationToken) =>
         SendAsync<object, HeimdallGoogleSignInResult>(HttpMethod.Post,
             "api/auth/google",
-            invitationCode is null ? new { idToken, scopeId } : new { idToken, scopeId, invitationCode },
+            Trimmed(invitationCode) is { } code
+                ? new { idToken, scopeId, invitationCode = code }
+                : new { idToken, scopeId },
             null, cancellationToken,
             relaysInvitationRefusals: true);
 
@@ -60,9 +61,9 @@ public sealed class HeimdallAuthGateway(
         CancellationToken cancellationToken) =>
         ExchangeAsync<object, object, HeimdallRegistrationResult>(HttpMethod.Post,
             "api/auth/register",
-            invitationCode is null
-                ? new { name, email, password, scopeId }
-                : new { name, email, password, scopeId, invitationCode },
+            Trimmed(invitationCode) is { } code
+                ? new { name, email, password, scopeId, invitationCode = code }
+                : new { name, email, password, scopeId },
             null, cancellationToken,
             (status, _) => new HeimdallRegistrationResult(status == HttpStatusCode.Created),
             forbidden: HeimdallAuthOutcome.Closed,
@@ -72,14 +73,15 @@ public sealed class HeimdallAuthGateway(
     public Task<HeimdallAuthResult<HeimdallInvitationCheckResult>> CheckInvitationCodeAsync(
         string code, Guid scopeId, CancellationToken cancellationToken) =>
         SendAsync<object, HeimdallInvitationCheckResult>(HttpMethod.Post,
-            "api/auth/invitations/check", new { code, scopeId }, null, cancellationToken);
+            "api/auth/invitations/check", new { code = code.Trim(), scopeId }, null, cancellationToken);
 
-    // A mode Heimdall did not name is no answer: the exchange is reported unavailable.
+    // A missing mode is no answer, and neither is one Fortuna does not know: Fortuna promises its clients one of
+    // the four modes, so anything else is reported unavailable rather than passed on as a mode.
     public Task<HeimdallAuthResult<HeimdallRegistrationModeResult>> GetRegistrationModeAsync(
         Guid scopeId, CancellationToken cancellationToken) =>
         ExchangeAsync<object, HeimdallRegistrationModeResult, HeimdallRegistrationModeResult>(HttpMethod.Get,
             $"api/auth/registration-mode?scopeId={scopeId}", null, null, cancellationToken,
-            (_, data) => string.IsNullOrWhiteSpace(data.Mode) ? null : data);
+            (_, data) => data.Mode is { } mode && RegistrationModes.Contains(mode) ? data : null);
 
     public Task<HeimdallAuthResult<object>> ResetPasswordAsync(
         string token, string newPassword, CancellationToken cancellationToken) =>
@@ -176,7 +178,7 @@ public sealed class HeimdallAuthGateway(
                 if (data is null)
                 {
                     logger?.LogWarning(
-                        "Heimdall request to {Path} returned a successful response without data.",
+                        "Heimdall request to {Path} returned a successful response without usable data.",
                         path);
 
                     return new(HeimdallAuthOutcome.Unavailable);
@@ -209,7 +211,9 @@ public sealed class HeimdallAuthGateway(
             }
 
             // On the sign-up routes Heimdall's 400 can be its answer to the code ("This invitation code is not
-            // valid."), which the caller relays, and only its invite-only 403 asks the client for a code.
+            // valid."), which the caller relays, and only its invite-only 403 asks the client for a code: matched
+            // exactly, so every other 403 keeps its route's meaning (a closed scope on registration, a refusal on
+            // Google sign-in).
             if (relaysInvitationRefusals && response.StatusCode == HttpStatusCode.BadRequest)
             {
                 return new(HeimdallAuthOutcome.InvalidRequest)
@@ -218,8 +222,8 @@ public sealed class HeimdallAuthGateway(
                 };
             }
             if (relaysInvitationRefusals && response.StatusCode == HttpStatusCode.Forbidden &&
-                string.Equals(await ErrorMessageAsync(response, cancellationToken), RegistrationByInvitationOnly,
-                    StringComparison.Ordinal))
+                string.Equals(await ErrorMessageAsync(response, cancellationToken),
+                    HeimdallAnswers.RegistrationByInvitationOnly, StringComparison.Ordinal))
             {
                 return new(HeimdallAuthOutcome.InvitationRequired);
             }
@@ -261,6 +265,10 @@ public sealed class HeimdallAuthGateway(
             return new(HeimdallAuthOutcome.Unavailable);
         }
     }
+
+    // An invitation code as Heimdall is sent it: trimmed (Heimdall canonicalises the rest), and none when blank.
+    private static string? Trimmed(string? invitationCode) =>
+        string.IsNullOrWhiteSpace(invitationCode) ? null : invitationCode.Trim();
 
     // The first error of Heimdall's envelope, or null when the body is not one (a proxy in front of
     // Heimdall can answer 429 itself, in plain text). Reading it never turns the refusal into another:

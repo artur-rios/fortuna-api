@@ -5523,6 +5523,12 @@
               "null",
               "string"
             ]
+          },
+          "invitationCode": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         },
         "type": "object"
@@ -9609,6 +9615,12 @@
         "additionalProperties": false,
         "properties": {
           "email": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "invitationCode": {
             "type": [
               "null",
               "string"
@@ -17289,6 +17301,21 @@
             },
             "description": "Unauthorized. The handler refused the request with a message the controller's status map answers with this status. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleSignInThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleSignInThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Forbidden. The handler refused the request with a message the controller's status map answers with this status."
+          },
           "408": {
             "content": {
               "application/json": {
@@ -18161,6 +18188,21 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisterThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisterThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Created"
+          },
           "202": {
             "content": {
               "application/json": {
