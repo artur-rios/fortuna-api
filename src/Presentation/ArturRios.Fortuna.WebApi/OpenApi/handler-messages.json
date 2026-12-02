@@ -227,6 +227,23 @@
     ],
     "relayed": false
   },
+  "Auth.CheckInvitationCode": {
+    "handlers": [
+      "CheckInvitationCodeThroughApiCommandHandler",
+      "CheckInvitationCodeThroughApiCommandValidator"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "HeimdallAuthMessages.IdentityConflict",
+      "HeimdallAuthMessages.InvitationCodeChecked",
+      "HeimdallAuthMessages.InvitationCodeRequired",
+      "HeimdallAuthMessages.ServiceUnavailable",
+      "HeimdallAuthMessages.TooManyAttempts"
+    ],
+    "relayed": true
+  },
   "Auth.ConfirmTwoFactor": {
     "handlers": [
       "ConfirmTwoFactorThroughApiCommandHandler",
@@ -284,6 +301,21 @@
     ],
     "relayed": true
   },
+  "Auth.GetRegistrationMode": {
+    "handlers": [
+      "GetRegistrationModeThroughApiCommandHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "HeimdallAuthMessages.IdentityConflict",
+      "HeimdallAuthMessages.RegistrationModeReturned",
+      "HeimdallAuthMessages.ServiceUnavailable",
+      "HeimdallAuthMessages.TooManyAttempts"
+    ],
+    "relayed": true
+  },
   "Auth.GetTwoFactorStatus": {
     "handlers": [
       "GetTwoFactorStatusThroughApiCommandHandler"
@@ -314,6 +346,8 @@
       "HeimdallAuthMessages.AuthenticationRejected",
       "HeimdallAuthMessages.GoogleIdTokenRequired",
       "HeimdallAuthMessages.IdentityConflict",
+      "HeimdallAuthMessages.InvitationCodeInvalid",
+      "HeimdallAuthMessages.RegistrationByInvitationOnly",
       "HeimdallAuthMessages.ServiceUnavailable",
       "HeimdallAuthMessages.TooManyAttempts"
     ],
@@ -382,14 +416,17 @@
       "Statuses"
     ],
     "messages": [
+      "HeimdallAuthMessages.AccountCreated",
       "HeimdallAuthMessages.EmailInvalid",
       "HeimdallAuthMessages.EmailRequired",
       "HeimdallAuthMessages.EmailTooLong",
       "HeimdallAuthMessages.IdentityConflict",
+      "HeimdallAuthMessages.InvitationCodeInvalid",
       "HeimdallAuthMessages.NameRequired",
       "HeimdallAuthMessages.NameTooLong",
       "HeimdallAuthMessages.PasswordRequired",
       "HeimdallAuthMessages.PasswordTooShort",
+      "HeimdallAuthMessages.RegistrationByInvitationOnly",
       "HeimdallAuthMessages.RegistrationRequested",
       "HeimdallAuthMessages.RegistrationUnavailable",
       "HeimdallAuthMessages.RequestRejected",

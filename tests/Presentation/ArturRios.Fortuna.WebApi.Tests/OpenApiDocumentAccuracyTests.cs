@@ -33,7 +33,7 @@ public sealed partial class OpenApiDocumentAccuracyTests
         ["GET /api/exports/{id}"] = [200, 206],
         ["GET /api/me/data-export/{jobId}"] = [200, 206],
         ["POST /api/accounts"] = [201],
-        ["POST /api/auth/register"] = [202],
+        ["POST /api/auth/register"] = [201, 202],
         ["POST /api/budgets"] = [201],
         ["POST /api/categories"] = [201],
         ["POST /api/connections"] = [201],
@@ -228,6 +228,25 @@ public sealed partial class OpenApiDocumentAccuracyTests
 
         Assert.True(IsNullableReference(property), $"{schemaName}.{propertyName} is {property}.");
         Assert.Equal(["anyOf"], property.EnumerateObject().Select(keyword => keyword.Name));
+    }
+
+    [UnitFact]
+    public void GivenTheRegistrationModeOutput_WhenDocumented_ThenItsModeIsOneOfTheFourNamesAndNeverNull()
+    {
+        using var contract = Contract();
+        var schemas = Schemas(contract).ToDictionary(schema => schema.Name, schema => schema.Value);
+
+        // A client generated from the document (fortuna-ui's) gets the four modes as a closed set it can
+        // switch over, and never a null: the route answers a mode or fails.
+        var mode = schemas["GetRegistrationModeThroughApiCommandOutput"]
+            .GetProperty("properties").GetProperty("mode");
+        Assert.False(IsNullable(mode), $"mode is {mode}.");
+        var reference = mode.GetProperty("$ref").GetString()!;
+        var modes = schemas[reference[(reference.LastIndexOf('/') + 1)..]];
+
+        Assert.Equal("string", modes.GetProperty("type").GetString());
+        Assert.Equal(["Closed", "InviteOnly", "OpenWithInvites", "OpenWithoutInvites"],
+            modes.GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
     }
 
     [UnitFact]

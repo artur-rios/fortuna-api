@@ -40,8 +40,8 @@ public sealed class LoginThroughApiCommandHandler(
     }
 
     // An outcome this helper does not know must not become a 500: every route-specific outcome
-    // (Closed, PasswordRequired) is mapped by its own handler before the helper is called, so
-    // anything else that reaches the default arm is answered as an unavailable identity service.
+    // (Closed, PasswordRequired, InvitationRequired) is mapped by its own handler before the helper is
+    // called, so anything else that reaches the default arm is answered as an unavailable identity service.
     // RateLimited and Conflict are known outcomes on every route and are relayed as Heimdall gave them.
     internal static DataOutput<T?> Failure<T>(
         IHeimdallAuthResult result, string rejected, string? notFound = null)
@@ -55,6 +55,15 @@ public sealed class LoginThroughApiCommandHandler(
             HeimdallAuthOutcome.RateLimited or HeimdallAuthOutcome.Conflict => Relayed<T>(result),
             _ => DataOutput<T?>.New.WithError(HeimdallAuthMessages.ServiceUnavailable)
         };
+
+    // For a route whose caller sends nothing Heimdall could refuse once Fortuna has validated it (a mode lookup, a
+    // code check, which Heimdall answers valid: false whatever the code): any refusal but the rate limit means
+    // Fortuna, or a proxy in front of Heimdall, is misconfigured, so it is answered as an unavailable identity
+    // service and Heimdall's text is not passed on. The rate limit is the caller's own and is relayed.
+    internal static DataOutput<T?> UnavailableUnlessRateLimited<T>(IHeimdallAuthResult result)
+        where T : class => result.Outcome == HeimdallAuthOutcome.RateLimited
+        ? Relayed<T>(result)
+        : DataOutput<T?>.New.WithError(HeimdallAuthMessages.ServiceUnavailable);
 
     // Heimdall's own message, or Fortuna's when Heimdall named none (a proxy in front of it can
     // answer 429 itself); the outcome and the wait travel with it for the controller.
@@ -75,6 +84,28 @@ public sealed class LoginThroughApiCommandHandler(
     }
 }
 
+/// <summary>
+///     What the two sign-up routes, password registration and Google sign-in, answer of an invitation (UC-82),
+///     apart from every other route: only they send a code, and only they can be asked for one.
+/// </summary>
+internal static class InvitationAnswers
+{
+    /// <summary>
+    ///     The answer to an invitation outcome, or null for one every route shares. An invite-only scope asks for
+    ///     a code; a code Heimdall refused is answered with Heimdall's message, its one answer whatever the cause.
+    ///     Without a code, a refused request keeps the route's own answer.
+    /// </summary>
+    internal static DataOutput<T?>? Refusal<T>(IHeimdallAuthResult result, string? invitationCode)
+        where T : class => result.Outcome switch
+        {
+            HeimdallAuthOutcome.InvitationRequired => DataOutput<T?>.New.WithError(
+                HeimdallAuthMessages.RegistrationByInvitationOnly),
+            HeimdallAuthOutcome.InvalidRequest when invitationCode is not null => DataOutput<T?>.New.WithError(
+                result.Message ?? HeimdallAuthMessages.InvitationCodeInvalid),
+            _ => null
+        };
+}
+
 public sealed class GoogleSignInThroughApiCommandHandler(
     IHeimdallAuthGateway gateway,
     HeimdallAuthOptions options)
@@ -84,12 +115,17 @@ public sealed class GoogleSignInThroughApiCommandHandler(
         GoogleSignInThroughApiCommand command,
         CancellationToken cancellationToken = default)
     {
+        // Heimdall decides whether the code matters: a sign-up may need it, and a Google user who already has an
+        // account signs in as without one, the code ignored. Either sign-in is answered alike.
+        var invitationCode = InvitationCodes.Normalized(command.InvitationCode);
         var result = await gateway.GoogleSignInAsync(
-            command.IdToken, options.ScopeId, cancellationToken);
+            command.IdToken, options.ScopeId, invitationCode, cancellationToken);
         if (result.Outcome != HeimdallAuthOutcome.Succeeded)
         {
-            return LoginThroughApiCommandHandler.Failure<GoogleSignInThroughApiCommandOutput>(
-                result, HeimdallAuthMessages.AuthenticationRejected);
+            return InvitationAnswers.Refusal<GoogleSignInThroughApiCommandOutput>(
+                    result, invitationCode) ??
+                LoginThroughApiCommandHandler.Failure<GoogleSignInThroughApiCommandOutput>(
+                    result, HeimdallAuthMessages.AuthenticationRejected);
         }
 
         return DataOutput<GoogleSignInThroughApiCommandOutput?>.New.WithData(new()
@@ -170,6 +206,9 @@ public sealed class RequestPasswordRecoveryThroughApiCommandHandler(
 ///     Forwards a registration to Heimdall with the configured scope (UC-81). Heimdall answers a free
 ///     and a taken address alike, and so does this: the only answers that differ are a closed scope,
 ///     a malformed request and an unreachable Heimdall, none of which says anything about an address.
+///     With an invitation code (UC-82) the caller has shown they hold what was mailed to the address:
+///     Heimdall creates the account at once, which is answered "sign in now" rather than "check your
+///     email", and an address already held is named by Heimdall's conflict.
 /// </summary>
 public sealed class RegisterThroughApiCommandHandler(
     IHeimdallAuthGateway gateway,
@@ -180,19 +219,87 @@ public sealed class RegisterThroughApiCommandHandler(
         RegisterThroughApiCommand command,
         CancellationToken cancellationToken = default)
     {
+        var invitationCode = InvitationCodes.Normalized(command.InvitationCode);
         var result = await gateway.RegisterAsync(
-            command.Name.Trim(), command.Email.Trim(), command.Password, options.ScopeId, cancellationToken);
+            command.Name.Trim(), command.Email.Trim(), command.Password, options.ScopeId, invitationCode,
+            cancellationToken);
 
         return result.Outcome switch
         {
+            // The message carries the difference, and the controller's status with it (201 or 202); the
+            // output stays empty, so no person identifier ever reaches the client.
             HeimdallAuthOutcome.Succeeded => DataOutput<RegisterThroughApiCommandOutput?>.New
                 .WithData(new RegisterThroughApiCommandOutput())
-                .WithMessage(HeimdallAuthMessages.RegistrationRequested),
+                .WithMessage(result.Data?.AccountCreated == true
+                    ? HeimdallAuthMessages.AccountCreated
+                    : HeimdallAuthMessages.RegistrationRequested),
             HeimdallAuthOutcome.Closed => DataOutput<RegisterThroughApiCommandOutput?>.New
                 .WithError(HeimdallAuthMessages.RegistrationUnavailable),
-            _ => LoginThroughApiCommandHandler.Failure<RegisterThroughApiCommandOutput>(
-                result, HeimdallAuthMessages.RequestRejected)
+            _ => InvitationAnswers.Refusal<RegisterThroughApiCommandOutput>(
+                    result, invitationCode) ??
+                LoginThroughApiCommandHandler.Failure<RegisterThroughApiCommandOutput>(
+                    result, HeimdallAuthMessages.RequestRejected)
         };
+    }
+}
+
+/// <summary>
+///     Asks Heimdall whether a code would be accepted for Fortuna's scope now (UC-82 AF-02). The scope is always the
+///     configured one, whatever the caller sends. Heimdall answers <c>valid: false</c> alike for every cause and names
+///     no address; this passes on only that answer and the code's expiry. Since Heimdall refuses no code, a refusal
+///     of one Fortuna validated is Fortuna's misconfiguration, answered as an unavailable identity service; only
+///     Heimdall's rate limit is relayed.
+/// </summary>
+public sealed class CheckInvitationCodeThroughApiCommandHandler(
+    IHeimdallAuthGateway gateway,
+    HeimdallAuthOptions options)
+    : ICommandHandlerAsync<CheckInvitationCodeThroughApiCommand, CheckInvitationCodeThroughApiCommandOutput>
+{
+    public async Task<DataOutput<CheckInvitationCodeThroughApiCommandOutput?>> HandleAsync(
+        CheckInvitationCodeThroughApiCommand command,
+        CancellationToken cancellationToken = default)
+    {
+        // The validator has refused a missing, blank or overlong code; the gateway sends it normalised.
+        var result = await gateway.CheckInvitationCodeAsync(command.Code, options.ScopeId, cancellationToken);
+        if (result.Outcome != HeimdallAuthOutcome.Succeeded)
+        {
+            return LoginThroughApiCommandHandler
+                .UnavailableUnlessRateLimited<CheckInvitationCodeThroughApiCommandOutput>(result);
+        }
+
+        return DataOutput<CheckInvitationCodeThroughApiCommandOutput?>.New.WithData(new()
+        {
+            Valid = result.Data!.Valid,
+            ExpiresAt = result.Data.ExpiresAt
+        }).WithMessage(HeimdallAuthMessages.InvitationCodeChecked);
+    }
+}
+
+/// <summary>
+///     Looks up the registration mode of Fortuna's configured scope (UC-82 AF-03); the caller names none. The caller
+///     sends nothing to refuse, so anything that keeps Heimdall from naming the mode, a conflict included, is answered
+///     as an unavailable identity service; only Heimdall's rate limit is relayed.
+/// </summary>
+public sealed class GetRegistrationModeThroughApiCommandHandler(
+    IHeimdallAuthGateway gateway,
+    HeimdallAuthOptions options)
+    : ICommandHandlerAsync<GetRegistrationModeThroughApiCommand, GetRegistrationModeThroughApiCommandOutput>
+{
+    public async Task<DataOutput<GetRegistrationModeThroughApiCommandOutput?>> HandleAsync(
+        GetRegistrationModeThroughApiCommand command,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await gateway.GetRegistrationModeAsync(options.ScopeId, cancellationToken);
+        if (result.Outcome != HeimdallAuthOutcome.Succeeded)
+        {
+            return LoginThroughApiCommandHandler
+                .UnavailableUnlessRateLimited<GetRegistrationModeThroughApiCommandOutput>(result);
+        }
+
+        return DataOutput<GetRegistrationModeThroughApiCommandOutput?>.New.WithData(new()
+        {
+            Mode = result.Data!.Mode
+        }).WithMessage(HeimdallAuthMessages.RegistrationModeReturned);
     }
 }
 

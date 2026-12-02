@@ -1460,6 +1460,76 @@
         },
         "type": "object"
       },
+      "CheckInvitationCodeThroughApiCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CheckInvitationCodeThroughApiCommandOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "expiresAt": {
+            "format": "date-time",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "CheckInvitationCodeThroughApiCommandOutputDataOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "messages": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "success": {
+            "readOnly": true,
+            "type": "boolean"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "CloseCreditCardStatementCommandOutput": {
         "additionalProperties": false,
         "properties": {
@@ -4844,6 +4914,57 @@
           "Other"
         ]
       },
+      "GetRegistrationModeThroughApiCommandOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/RegistrationMode"
+          }
+        },
+        "type": "object"
+      },
+      "GetRegistrationModeThroughApiCommandOutputDataOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "messages": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "success": {
+            "readOnly": true,
+            "type": "boolean"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "GetTwoFactorStatusThroughApiCommandOutput": {
         "additionalProperties": false,
         "properties": {
@@ -5519,6 +5640,12 @@
         "additionalProperties": false,
         "properties": {
           "idToken": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "invitationCode": {
             "type": [
               "null",
               "string"
@@ -9614,6 +9741,12 @@
               "string"
             ]
           },
+          "invitationCode": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
           "name": {
             "type": [
               "null",
@@ -9674,6 +9807,21 @@
           }
         },
         "type": "object"
+      },
+      "RegistrationMode": {
+        "enum": [
+          "Closed",
+          "InviteOnly",
+          "OpenWithInvites",
+          "OpenWithoutInvites"
+        ],
+        "type": "string",
+        "x-enum-varnames": [
+          "Closed",
+          "InviteOnly",
+          "OpenWithInvites",
+          "OpenWithoutInvites"
+        ]
       },
       "RequestDataExportCommand": {
         "additionalProperties": false,
@@ -17289,6 +17437,21 @@
             },
             "description": "Unauthorized. The handler refused the request with a message the controller's status map answers with this status. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleSignInThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GoogleSignInThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Forbidden. The handler refused the request with a message the controller's status map answers with this status."
+          },
           "408": {
             "content": {
               "application/json": {
@@ -17550,6 +17713,190 @@
               "text/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GoogleSignOutThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Service Unavailable. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "504": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Gateway Timeout. Traefik, in front of the API where it is deployed behind it, could not connect to the API in time (30 s by default): `text/plain`, \"Gateway Timeout\"."
+          },
+          "505": {
+            "description": "HTTP Version Not Supported. Kestrel refused the request before the API saw it: it names an HTTP version Kestrel does not speak. No body."
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/api/auth/invitations/check": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommand"
+              }
+            },
+            "text/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommand"
+              }
+            },
+            "application/*+json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Bad Request. The request could not be bound: a body, form or query value is missing or malformed; `errors` names it. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. Kestrel refused the request body as the action read it: it is malformed or badly chunked. As `application/json` only. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+          },
+          "401": {
+            "description": "Unauthorized. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Request Timeout. Kestrel refused the request body as the action read it: it arrived slower than the minimum data rate (240 bytes a second after a 5-second grace period, by default). As `application/json` only. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Conflict. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Payload Too Large. Kestrel refused the request body as the action read it: it is over the maximum request body size (30,000,000 bytes by default). As `application/json` only."
+          },
+          "414": {
+            "description": "URI Too Long. Kestrel refused the request before the API saw it: its request line is longer than the limit (8 KB by default). No body."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unsupported Media Type. The request body's Content-Type is not one the operation reads: problem details, as `application/problem+json`."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Too Many Requests. The handler refused the request with a message the controller's status map answers with this status. The caller's address has spent this group of operations' budget (10 a minute). No body.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before trying again, when Heimdall refused the request and said so.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Request Header Fields Too Large. Kestrel refused the request before the API saw it: its headers are larger than the limit (32 KB, or 100 headers, by default). No body."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Internal Server Error. An unexpected failure: `errors` holds a generic message and nothing of the exception. As `application/json` only. A failure that escapes the exception handler itself (in the code that runs ahead of it, or while it writes) is answered by Kestrel with this status and no body."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
                 }
               }
             },
@@ -18161,6 +18508,21 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisterThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisterThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Created"
+          },
           "202": {
             "content": {
               "application/json": {
@@ -18313,6 +18675,143 @@
               "text/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RegisterThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Service Unavailable. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "504": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Gateway Timeout. Traefik, in front of the API where it is deployed behind it, could not connect to the API in time (30 s by default): `text/plain`, \"Gateway Timeout\"."
+          },
+          "505": {
+            "description": "HTTP Version Not Supported. Kestrel refused the request before the API saw it: it names an HTTP version Kestrel does not speak. No body."
+          }
+        },
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
+    "/api/auth/registration-mode": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Bad Request. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+          },
+          "401": {
+            "description": "Unauthorized. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body."
+          },
+          "408": {
+            "description": "Request Timeout. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Conflict. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "414": {
+            "description": "URI Too Long. Kestrel refused the request before the API saw it: its request line is longer than the limit (8 KB by default). No body."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Too Many Requests. The handler refused the request with a message the controller's status map answers with this status. The caller's address has spent this group of operations' budget (10 a minute). No body.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before trying again, when Heimdall refused the request and said so.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "description": "Request Header Fields Too Large. Kestrel refused the request before the API saw it: its headers are larger than the limit (32 KB, or 100 headers, by default). No body."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Internal Server Error. An unexpected failure: `errors` holds a generic message and nothing of the exception. As `application/json` only. A failure that escapes the exception handler itself (in the code that runs ahead of it, or while it writes) is answered by Kestrel with this status and no body."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutputDataOutput"
                 }
               }
             },

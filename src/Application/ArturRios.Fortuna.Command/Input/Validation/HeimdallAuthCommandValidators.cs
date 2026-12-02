@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using ArturRios.Fortuna.Shared.Messages;
 using FluentValidation;
 
@@ -18,9 +19,12 @@ public sealed class LoginThroughApiCommandValidator : AbstractValidator<LoginThr
 
 public sealed class GoogleSignInThroughApiCommandValidator : AbstractValidator<GoogleSignInThroughApiCommand>
 {
-    public GoogleSignInThroughApiCommandValidator() =>
+    public GoogleSignInThroughApiCommandValidator()
+    {
         RuleFor(command => command.IdToken)
             .NotEmpty().WithMessage(HeimdallAuthMessages.GoogleIdTokenRequired);
+        InvitationCodeRules.Add(this, command => command.InvitationCode);
+    }
 }
 
 public sealed class VerifyTwoFactorThroughApiCommandValidator : AbstractValidator<VerifyTwoFactorThroughApiCommand>
@@ -79,6 +83,22 @@ public sealed class RegisterThroughApiCommandValidator : AbstractValidator<Regis
             .Cascade(CascadeMode.Stop)
             .NotEmpty().WithMessage(HeimdallAuthMessages.PasswordRequired)
             .MinimumLength(8).WithMessage(HeimdallAuthMessages.PasswordTooShort);
+        InvitationCodeRules.Add(this, command => command.InvitationCode);
+    }
+}
+
+/// <summary>
+///     A check needs a code: a missing or blank one is refused without a round trip, and so is one longer than any
+///     Heimdall issues (<see cref="InvitationCodeRules" />). Neither message repeats the code.
+/// </summary>
+public sealed class CheckInvitationCodeThroughApiCommandValidator
+    : AbstractValidator<CheckInvitationCodeThroughApiCommand>
+{
+    public CheckInvitationCodeThroughApiCommandValidator()
+    {
+        RuleFor(command => command.Code)
+            .Must(code => !string.IsNullOrWhiteSpace(code)).WithMessage(HeimdallAuthMessages.InvitationCodeRequired);
+        InvitationCodeRules.Add(this, command => command.Code);
     }
 }
 
@@ -142,6 +162,21 @@ public sealed class RegenerateRecoveryCodesThroughApiCommandValidator
     : AbstractValidator<RegenerateRecoveryCodesThroughApiCommand>
 {
     public RegenerateRecoveryCodesThroughApiCommandValidator() => FactorRules.Add(this);
+}
+
+/// <summary>
+///     The invitation code is optional (UC-82): none, or a blank one, is no code. One longer than any code Heimdall
+///     issues, once trimmed as it is sent, is refused without a round trip; Heimdall judges the rest. The message
+///     never repeats the code.
+/// </summary>
+internal static class InvitationCodeRules
+{
+    internal const int MaxLength = 64;
+
+    internal static void Add<T>(AbstractValidator<T> validator, Expression<Func<T, string?>> code) =>
+        validator.RuleFor(code)
+            .Must(value => value is null || value.Trim().Length <= MaxLength)
+            .WithMessage(HeimdallAuthMessages.InvitationCodeTooLong);
 }
 
 internal static class FactorRules
