@@ -182,6 +182,52 @@ internal static class WidgetNameRules
 }
 """
 
+RECURSIVE_VALIDATOR = """\
+namespace Sample.Command.Input.Validation;
+
+public sealed class CreateWidgetCommandValidator : AbstractValidator<CreateWidgetCommand>
+{
+    public CreateWidgetCommandValidator() => WidgetNameRules.Add(this);
+}
+
+internal static class WidgetNameRules
+{
+    internal static void Add<T>(AbstractValidator<T> validator, int depth = 0)
+    {
+        validator.RuleFor(command => command).NotNull().WithMessage(WidgetMessages.NameRequired);
+        Reserved(validator, depth);
+        if (depth == 0)
+        {
+            WidgetSlugRules.Add(validator, depth + 1);
+        }
+    }
+
+    private static void Reserved<T>(AbstractValidator<T> validator, int depth)
+    {
+        validator.RuleFor(command => command).NotNull().WithMessage(WidgetMessages.NameReserved);
+        if (depth == 0)
+        {
+            Banned(validator, depth + 1);
+        }
+    }
+
+    private static void Banned<T>(AbstractValidator<T> validator, int depth)
+    {
+        validator.RuleFor(command => command).NotNull().WithMessage(WidgetMessages.NameBanned);
+        Reserved(validator, depth);
+    }
+}
+
+internal static class WidgetSlugRules
+{
+    internal static void Add<T>(AbstractValidator<T> validator, int depth)
+    {
+        validator.RuleFor(command => command).NotNull().WithMessage(WidgetMessages.SlugRequired);
+        WidgetNameRules.Add(validator, depth);
+    }
+}
+"""
+
 HEALTH = """\
 [ApiController]
 public sealed class HealthCheckController : ControllerBase
@@ -268,6 +314,17 @@ class DeriveTests(unittest.TestCase):
         self.assertIn("WidgetMessages.NameReserved", messages)
         self.assertNotIn("WidgetMessages.SlugRequired", messages)
 
+    def test_given_helper_members_that_call_each_other_when_derived_then_it_ends_and_lists_each_ones_messages(self):
+        files = dict(FILES)
+        files["src/Application/Sample.Command/Input/Validation/CreateWidgetCommandValidator.cs"] = RECURSIVE_VALIDATOR
+
+        messages = derive(files)["Widgets.Create"]["messages"]
+
+        # Reserved and Banned call each other, and so do WidgetNameRules.Add and WidgetSlugRules.Add.
+        for message in ("WidgetMessages.NameRequired", "WidgetMessages.NameReserved", "WidgetMessages.NameBanned",
+                        "WidgetMessages.SlugRequired"):
+            self.assertIn(message, messages)
+
     def test_given_comments_strings_and_domain_types_when_derived_then_they_name_no_message(self):
         messages = derive()["Widgets.Create"]["messages"]
 
@@ -319,6 +376,31 @@ class DeriveTests(unittest.TestCase):
         ):
             with self.subTest(expression=expression), self.assertRaises(SystemExit):
                 derive(renaming_with(expression))
+
+    def test_given_a_relayed_refusal_built_with_a_target_typed_new_when_derived_then_it_fails_naming_where(self):
+        files = dict(FILES)
+        path = "src/Application/Sample.Command/Handlers/WidgetCommandHandlers.cs"
+        files[path] = HANDLERS.replace(
+            "    public Task<DataOutput<WidgetOutput?>> HandleAsync("
+            "RenameWidgetCommand command, CancellationToken token) =>\n"
+            "        new HeimdallRelayedRefusal<WidgetOutput?> { Outcome = WidgetOutcome.Contested }\n"
+            "            .WithError(WidgetMessages.RenameRefused);\n",
+            "    public Task<DataOutput<WidgetOutput?>> HandleAsync("
+            "RenameWidgetCommand command, CancellationToken token)\n"
+            "    {\n"
+            "        HeimdallRelayedRefusal<WidgetOutput?> refusal = new() { Outcome = WidgetOutcome.Contested };\n"
+            "\n"
+            "        return Task.FromResult<DataOutput<WidgetOutput?>>(\n"
+            "            refusal.WithError(WidgetMessages.RenameRefused));\n"
+            "    }\n")
+        self.assertNotEqual(HANDLERS, files[path])
+
+        with self.assertRaises(SystemExit) as raised:
+            derive(files)
+
+        # The operation, the type holding the refusal and its file.
+        for named in ("Widgets.Rename", "RenameWidgetCommandHandler", "WidgetCommandHandlers.cs"):
+            self.assertIn(named, str(raised.exception))
 
     def test_given_members_that_are_not_actions_or_controllers_without_maps_when_derived_then_they_are_left_out(self):
         catalog = derive()

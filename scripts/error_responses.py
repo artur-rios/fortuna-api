@@ -76,7 +76,9 @@ IDENTIFIER = re.compile(r"\b([A-Z]\w*)\b")
 MESSAGE_REFERENCE = re.compile(r"\b(\w+Messages)\s*\.\s*([A-Z]\w*)\b")
 HANDLER_INTERFACE = re.compile(r"^I\w*HandlerAsync$")
 VALIDATOR_OF = re.compile(r"\bAbstractValidator\s*<\s*(\w+)\s*>")
-RELAY = re.compile(rf"\bnew\s+{RELAYED_REFUSAL}\b")
+# Any mention of the type: only `new HeimdallRelayedRefusal<...> { Outcome = ... }` says which outcome it relays, so
+# any other (a target-typed `new()` assigned to it) stops the script rather than relaying nothing.
+RELAY = re.compile(rf"\b{RELAYED_REFUSAL}\b")
 # An object initializer's `Outcome = <Enum>.<Member>`, the member alone up to the next initializer or the end.
 RELAYED_OUTCOME = re.compile(r"\bOutcome\s*=\s*(\w+)\s*\.\s*(\w+)\s*[,}]")
 DISPATCH = re.compile(
@@ -263,12 +265,14 @@ class Source:
 
         return list(seen.values())
 
-    def relayed_outcomes(self, operation, code):
-        """The outcomes the relayed refusals `code` builds carry, as `<Enum>.<Member>`: each sets its `Outcome` to a
-        constant in its object initializer. One that does not stops the script, since the statuses it answers
-        could not be listed."""
+    def relayed_outcomes(self, operation, unit):
+        """The outcomes the relayed refusals `unit` builds carry, as `<Enum>.<Member>`: each sets its `Outcome` to a
+        constant in its object initializer. Any other mention of the type (one built otherwise, or with another
+        outcome) stops the script, naming where, since the statuses it answers could not be listed."""
+        code = unit.code
         outcomes = set()
         for relay in RELAY.finditer(code):
+            built = re.search(r"\bnew\s*$", code[:relay.start()])
             index = relay.end()
             for opening, closing in (("<", ">"), ("(", ")")):
                 while index < len(code) and code[index].isspace():
@@ -277,12 +281,13 @@ class Source:
                     index = matching(code, index, opening, closing)
             while index < len(code) and code[index].isspace():
                 index += 1
-            initializer = code[index:matching(code, index, "{", "}")] if code[index:index + 1] == "{" else ""
+            initializer = code[index:matching(code, index, "{", "}")] if built and code[index:index + 1] == "{" else ""
             outcome = RELAYED_OUTCOME.search(initializer)
             if not outcome or outcome.group(1) not in self.enums:
-                raise SystemExit(f"{operation}: it reaches a {RELAYED_REFUSAL} whose Outcome is not set to a "
-                                 "constant of an enum in its object initializer, so the statuses it relays cannot "
-                                 "be read from the source")
+                where = unit.path.relative_to(self.root).as_posix()
+                raise SystemExit(f"{operation}: {unit.name} ({where}) names a {RELAYED_REFUSAL} that is not built as "
+                                 f"`new {RELAYED_REFUSAL}<...> {{ Outcome = <Enum>.<Member> }}`, so the statuses it "
+                                 "relays cannot be read from the source")
             outcomes.add(f"{outcome.group(1)}.{outcome.group(2)}")
 
         return outcomes
@@ -381,7 +386,7 @@ def derive(root=REPO_ROOT):
             "maps": maps,
             "messages": messages,
             "relayed": sorted({outcome for unit in reached
-                               for outcome in source.relayed_outcomes(operation, unit.code)}),
+                               for outcome in source.relayed_outcomes(operation, unit)}),
         }
 
     return dict(sorted(catalog.items()))

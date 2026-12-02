@@ -134,7 +134,7 @@ public sealed class OpenApiHandlerStatusTests
     }
 
     [UnitFact]
-    public void GivenTheCatalog_WhenRead_ThenItListsEveryFortunaActionAndEachMessageAndMapItNamesExists()
+    public void GivenTheCatalog_WhenRead_ThenItListsEveryFortunaActionAndEachMessageMapAndRelayedOutcomeItNamesExists()
     {
         var actions = FortunaActions().ToDictionary(action => action.Key, action => action.Value);
 
@@ -145,6 +145,11 @@ public sealed class OpenApiHandlerStatusTests
             Assert.All(entry.Maps, name => HandlerMessageCatalog.Map(actions[key].DeclaringType!, name));
             Assert.All(entry.Handlers, name => HandlerType(name));
             Assert.All(entry.Messages, message => Assert.True(Resolves(message), $"{key} names {message}."));
+
+            // An outcome the controller maps to no status would add none to the document, silently.
+            var relayable = RelayedOutcomes(actions[key].DeclaringType!);
+            Assert.All(entry.Relayed, outcome => Assert.True(relayable.Contains(outcome),
+                $"{key} relays {outcome}, which {actions[key].DeclaringType!.Name} maps to no status."));
         }
     }
 
@@ -239,6 +244,19 @@ public sealed class OpenApiHandlerStatusTests
         action.GetCustomAttribute<AsyncStateMachineAttribute>() is { } machine
             ? IlReader.Bodies(machine.StateMachineType)
             : [action];
+
+    /// <summary>
+    ///     The keys of the controller's maps keyed by something other than a message (<c>AuthController</c>'s map of
+    ///     Heimdall's relayed outcomes), as <c>&lt;Enum&gt;.&lt;Member&gt;</c>, the catalog's spelling.
+    /// </summary>
+    private static HashSet<string> RelayedOutcomes(Type controller) =>
+        controller.GetFields(Statics)
+            .Where(field => field.GetValue(null) is System.Collections.IDictionary &&
+                            field.FieldType.GetGenericArguments() is [var keyType, var valueType] &&
+                            keyType != typeof(string) && valueType == typeof(int))
+            .SelectMany(field => ((System.Collections.IDictionary)field.GetValue(null)!).Keys.Cast<object>())
+            .Select(outcome => $"{outcome.GetType().Name}.{outcome}")
+            .ToHashSet(StringComparer.Ordinal);
 
     private static Type HandlerType(string name) =>
         Assert.Single(HandlerAssemblies.SelectMany(assembly => assembly.GetTypes()),
