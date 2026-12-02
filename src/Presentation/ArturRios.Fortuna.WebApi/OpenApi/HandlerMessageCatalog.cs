@@ -8,19 +8,22 @@ namespace ArturRios.Fortuna.WebApi.OpenApi;
 /// <summary>
 ///     What an action's handlers can fail with, as scripts/error_responses.py derives it from the source:
 ///     the handler types, the status maps the action resolves their output with, the message constants the
-///     action, its handlers and the code they reach name, and whether that code relays a Heimdall refusal.
+///     action, its handlers and the code they reach name, and the outcomes of the Heimdall refusals that code relays.
 /// </summary>
 /// <param name="Handlers">The types that handle the inputs the action dispatches, and the inputs' validators.</param>
 /// <param name="Maps">
 ///     The controller's static status map fields the action resolves with, or <see cref="SharedMap" />.
 /// </param>
 /// <param name="Messages">Each message constant, as <c>&lt;X&gt;Messages.&lt;Name&gt;</c>.</param>
-/// <param name="Relayed">Whether the reached code builds a <c>HeimdallRelayedRefusal</c>.</param>
+/// <param name="Relayed">
+///     The outcome each <c>HeimdallRelayedRefusal</c> the reached code builds sets, as
+///     <c>&lt;Enum&gt;.&lt;Member&gt;</c> (<c>HeimdallAuthOutcome.RateLimited</c>); empty where it relays none.
+/// </param>
 public sealed record HandlerMessages(
     IReadOnlyList<string> Handlers,
     IReadOnlyList<string> Maps,
     IReadOnlyList<string> Messages,
-    bool Relayed)
+    IReadOnlyList<string> Relayed)
 {
     /// <summary>The map name for <see cref="FortunaStatusMap.Shared" />.</summary>
     public const string SharedMap = "Shared";
@@ -72,8 +75,8 @@ public static class HandlerMessageCatalog
     /// <summary>
     ///     The error statuses the action's handlers can answer: 400, which <c>ToActionResult</c> answers for a
     ///     failure its map does not hold (a validator's included), every status of 400 or more a map gives one of
-    ///     the reached messages, and, where the code relays a Heimdall refusal, the statuses of the outcomes the
-    ///     controller relays. And whether that relay carries <c>Retry-After</c> (its 429).
+    ///     the reached messages, and, where the code relays a Heimdall refusal, the statuses the controller relays
+    ///     the outcomes it carries with. And whether that relay carries <c>Retry-After</c> (its 429).
     /// </summary>
     public static (IReadOnlySet<int> Statuses, bool RelaysRetryAfter) Statuses(Type controller, string action)
     {
@@ -96,13 +99,9 @@ public static class HandlerMessageCatalog
             }
         }
 
-        var relaysRetryAfter = false;
-        if (entry.Relayed)
-        {
-            var relayed = RelayedStatuses(controller);
-            statuses.UnionWith(relayed);
-            relaysRetryAfter = relayed.Contains(StatusCodes.Status429TooManyRequests);
-        }
+        var relayed = RelayedStatuses(controller, entry.Relayed);
+        statuses.UnionWith(relayed);
+        var relaysRetryAfter = relayed.Contains(StatusCodes.Status429TooManyRequests);
 
         return (statuses, relaysRetryAfter);
     }
@@ -116,16 +115,19 @@ public static class HandlerMessageCatalog
               ?? throw new InvalidOperationException($"{controller.Name} has no status map {name}.");
 
     /// <summary>
-    ///     The statuses of 400 or more in the controller's maps keyed by something other than a message:
-    ///     <c>AuthController</c>'s map of Heimdall's relayed outcomes.
+    ///     The statuses of 400 or more that the controller's maps keyed by something other than a message
+    ///     (<c>AuthController</c>'s map of Heimdall's relayed outcomes) give the <paramref name="outcomes" />.
     /// </summary>
-    private static int[] RelayedStatuses(Type controller) =>
+    private static int[] RelayedStatuses(Type controller, IReadOnlyList<string> outcomes) =>
         controller.GetFields(BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)
             .Where(field => field.FieldType.IsGenericType &&
                             field.FieldType.GetGenericTypeDefinition() == typeof(IReadOnlyDictionary<,>) &&
                             field.FieldType.GetGenericArguments() is [var key, var value] &&
                             key != typeof(string) && value == typeof(int))
-            .SelectMany(field => ((System.Collections.IDictionary)field.GetValue(null)!).Values.Cast<int>())
+            .Select(field => (System.Collections.IDictionary)field.GetValue(null)!)
+            .SelectMany(map => map.Keys.Cast<object>()
+                .Where(outcome => outcomes.Contains($"{outcome.GetType().Name}.{outcome}", StringComparer.Ordinal))
+                .Select(outcome => (int)map[outcome]!))
             .Where(status => status >= StatusCodes.Status400BadRequest)
             .ToArray();
 

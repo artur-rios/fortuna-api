@@ -181,6 +181,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the rules came back as if `9.99` were 999 and `20.0` were 200: 20.00, 9.99, 100.50 instead of 9.99, 20.00, 100.49.
   The stored amounts were always right and do not change, so existing desktop databases need no migration. Any other
   ordering by a decimal column on SQLite gets the same fix.
+- The OpenAPI document no longer lists `409` for `POST /api/auth/invitations/check`, `GET /api/auth/registration-mode`
+  and `POST /api/auth/2fa/challenge/resend` (#281), none of which answers it: the first two answer Heimdall's rate
+  limit with `429` and any other refusal with `503`, and the third answers a conflict as it answers a resent code.
+  Nothing changes on the wire. `scripts/error_responses.py` now reads which of Heimdall's refusals each route relays,
+  not only whether it relays one, and follows a validator into the rules a helper beside it adds. So
+  `OpenApi/handler-messages.json` now also lists the over-long invitation code's message for `register`, `google` and
+  the code check, the two-factor factor messages for `2fa/disable` and `2fa/recovery-codes/regenerate`, and the goal
+  field messages for `POST /api/goals` and `PUT /api/goals/{id}`; each is a `400`, which those routes already list.
 
 ## [4.2.0] - 2026-11-10
 

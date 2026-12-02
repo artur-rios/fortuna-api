@@ -22,10 +22,14 @@ For each controller action:
   file can hold several handlers; of another action's handler, only the members the code calls are followed
   (`LoginThroughApiCommandHandler.Failure`, and what it calls), not its own `HandleAsync`. Messages, inputs,
   outputs, domain types, controllers, registrations and migrations hold no code that fails a request and are not
-  followed;
+  followed whole; of such a type, too, only the members the code calls as `Owner.Member` are followed, which is
+  how a validator reaches the rules a helper beside it adds (`InvitationCodeRules.Add`, and what it calls);
 - the maps are the controller's status maps the action names (`RequestStatuses`), or the one its `StatusMap`
   returns, or the shared map;
-- a handler whose code builds a `HeimdallRelayedRefusal` answers with the status of the outcome it relays.
+- a handler whose code builds a `HeimdallRelayedRefusal` answers with the status of the outcome it relays: the
+  catalog lists the outcomes the refusals the reached code builds set (`Outcome = HeimdallAuthOutcome.RateLimited`),
+  and the controller's map of relayed outcomes gives their statuses. A refusal whose outcome is not such a constant
+  stops the script: which statuses it answers cannot be read from the source.
 
 It over-approximates on purpose: a message the reached code names is taken to be one the operation can answer
 with. A status the document lists and the operation never answers costs a reader a line; one it answers and the
@@ -51,8 +55,9 @@ CONTROLLERS = Path("src/Presentation/ArturRios.Fortuna.WebApi/Controllers")
 SHARED_MAP = "Shared"
 RELAYED_REFUSAL = "HeimdallRelayedRefusal"
 
-# Folders whose types fail no request: following them would only add noise. Validators live under Input, and are
-# reached through the input they validate.
+# Folders whose types fail no request: following them whole would only add noise. Validators live under Input, and
+# are reached through the input they validate; a helper beside them (or any type here) is followed only through the
+# members the reached code calls on it.
 EXCLUDED_FOLDERS = {
     "ArturRios.Fortuna.Domain", "Messages", "Controllers", "Extensions", "Input", "Output", "Migrations", "Seeding",
 }
@@ -71,6 +76,11 @@ IDENTIFIER = re.compile(r"\b([A-Z]\w*)\b")
 MESSAGE_REFERENCE = re.compile(r"\b(\w+Messages)\s*\.\s*([A-Z]\w*)\b")
 HANDLER_INTERFACE = re.compile(r"^I\w*HandlerAsync$")
 VALIDATOR_OF = re.compile(r"\bAbstractValidator\s*<\s*(\w+)\s*>")
+# Any mention of the type: only `new HeimdallRelayedRefusal<...> { Outcome = ... }` says which outcome it relays, so
+# any other (a target-typed `new()` assigned to it) stops the script rather than relaying nothing.
+RELAY = re.compile(rf"\b{RELAYED_REFUSAL}\b")
+# An object initializer's `Outcome = <Enum>.<Member>`, the member alone up to the next initializer or the end.
+RELAYED_OUTCOME = re.compile(r"\bOutcome\s*=\s*(\w+)\s*\.\s*(\w+)\s*[,}]")
 DISPATCH = re.compile(
     r"\b(?:SendAsync|QueryAsync|QueryPageAsync|ExecuteCommandAsync|ExecuteQueryAsync|ExecutePaginatedQueryAsync)"
     r"\s*<\s*(\w+)")
@@ -185,6 +195,7 @@ class Source:
             self.units.extend(self._declarations(path, code_only(path.read_text(encoding="utf-8-sig"))))
 
         self.declared = {}
+        self.excluded = {}
         self.implementers = {}
         self.validators = {}
         self.handlers = {}
@@ -194,12 +205,15 @@ class Source:
                 self.declared.setdefault(unit.name, []).append(unit)
                 for base in unit.bases:
                     self.implementers.setdefault(base, []).append(unit)
+            else:
+                self.excluded.setdefault(unit.name, []).append(unit)
             for validated in VALIDATOR_OF.findall(unit.code.split("{", 1)[0]):
                 self.validators.setdefault(validated, []).append(unit)
             for base, arguments in zip(unit.bases, unit.base_arguments):
                 if HANDLER_INTERFACE.match(base) and arguments:
                     self.handlers.setdefault(arguments[0], []).append(unit)
         self.handler_units = {id(unit) for units in self.handlers.values() for unit in units}
+        self.enums = {unit.name for unit in self.units if unit.kind == "enum"}
 
     @staticmethod
     def _declarations(path, code):
@@ -225,9 +239,10 @@ class Source:
             yield Unit(name, kind, code[match.start():end], path, bases, arguments)
 
     def reached(self, start):
-        """The code `start` reaches, `start` included: whole types, except another action's handler, of which
-        only the members this code calls (`LoginThroughApiCommandHandler.Failure`) are followed. A handler's own
-        messages are what it fails with; a helper it lends another handler fails with its own only."""
+        """The code `start` reaches, `start` included: whole types, except another action's handler and a type of
+        an excluded folder, of which only the members this code calls (`LoginThroughApiCommandHandler.Failure`,
+        `InvitationCodeRules.Add`) are followed. A handler's own messages are what it fails with; a helper it
+        lends another handler, or a validator, fails with its own only."""
         seen = {}
         pending = list(start)
         starts = {id(unit) for unit in start}
@@ -245,8 +260,37 @@ class Source:
                     pending.append(declared)
                     if declared.kind == "interface":
                         pending.extend(self.implementers.get(name, ()))
+                for helper in self.excluded.get(name, ()):
+                    pending.extend(self.members(helper, unit.code))
 
         return list(seen.values())
+
+    def relayed_outcomes(self, operation, unit):
+        """The outcomes the relayed refusals `unit` builds carry, as `<Enum>.<Member>`: each sets its `Outcome` to a
+        constant in its object initializer. Any other mention of the type (one built otherwise, or with another
+        outcome) stops the script, naming where, since the statuses it answers could not be listed."""
+        code = unit.code
+        outcomes = set()
+        for relay in RELAY.finditer(code):
+            built = re.search(r"\bnew\s*$", code[:relay.start()])
+            index = relay.end()
+            for opening, closing in (("<", ">"), ("(", ")")):
+                while index < len(code) and code[index].isspace():
+                    index += 1
+                if code[index:index + 1] == opening:
+                    index = matching(code, index, opening, closing)
+            while index < len(code) and code[index].isspace():
+                index += 1
+            initializer = code[index:matching(code, index, "{", "}")] if built and code[index:index + 1] == "{" else ""
+            outcome = RELAYED_OUTCOME.search(initializer)
+            if not outcome or outcome.group(1) not in self.enums:
+                where = unit.path.relative_to(self.root).as_posix()
+                raise SystemExit(f"{operation}: {unit.name} ({where}) names a {RELAYED_REFUSAL} that is not built as "
+                                 f"`new {RELAYED_REFUSAL}<...> {{ Outcome = <Enum>.<Member> }}`, so the statuses it "
+                                 "relays cannot be read from the source")
+            outcomes.add(f"{outcome.group(1)}.{outcome.group(2)}")
+
+        return outcomes
 
     @staticmethod
     def members(owner, caller):
@@ -314,7 +358,8 @@ def actions(root):
 
 
 def derive(root=REPO_ROOT):
-    """{operation: {handlers, maps, messages, relayed}} for every controller action."""
+    """{operation: {handlers, maps, messages, relayed}} for every controller action: `relayed` lists the outcomes
+    of the Heimdall refusals the reached code relays."""
     source = Source(root)
     catalog = {}
     for operation, member, controller in actions(root):
@@ -340,7 +385,8 @@ def derive(root=REPO_ROOT):
             "handlers": sorted({unit.name for unit in handlers}),
             "maps": maps,
             "messages": messages,
-            "relayed": any(RELAYED_REFUSAL in unit.code for unit in reached),
+            "relayed": sorted({outcome for unit in reached
+                               for outcome in source.relayed_outcomes(operation, unit)}),
         }
 
     return dict(sorted(catalog.items()))
