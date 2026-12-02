@@ -21,7 +21,7 @@
       "FinancialAccountMessages.ProfileNotFound",
       "FinancialAccountMessages.UnknownCurrency"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Accounts.Delete": {
     "handlers": [
@@ -41,7 +41,7 @@
       "FinancialAccountMessages.ProfileNotFound",
       "FinancialAccountMessages.RestoreRequiresSoftDeletion"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Accounts.GetBalance": {
     "handlers": [
@@ -57,7 +57,7 @@
       "FinancialAccountMessages.NotFound",
       "FinancialAccountMessages.ProfileNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Accounts.GetById": {
     "handlers": [
@@ -72,7 +72,7 @@
       "FinancialAccountMessages.ProfileNotFound",
       "FinancialAccountMessages.RetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Accounts.HardDelete": {
     "handlers": [
@@ -92,7 +92,7 @@
       "FinancialAccountMessages.ProfileNotFound",
       "FinancialAccountMessages.RestoreRequiresSoftDeletion"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Accounts.List": {
     "handlers": [
@@ -113,7 +113,7 @@
       "FinancialAccountMessages.ProfileNotFound",
       "FinancialAccountMessages.SortByUnsupported"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Accounts.Restore": {
     "handlers": [
@@ -133,7 +133,7 @@
       "FinancialAccountMessages.RestoreRequiresSoftDeletion",
       "FinancialAccountMessages.RestoredSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Accounts.Update": {
     "handlers": [
@@ -156,7 +156,7 @@
       "FinancialAccountMessages.ProfileNotFound",
       "FinancialAccountMessages.UpdatedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Attachments.Delete": {
     "handlers": [
@@ -172,7 +172,7 @@
       "AttachmentMessages.ProfileNotFound",
       "AttachmentMessages.StorageUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Attachments.Download": {
     "handlers": [
@@ -189,7 +189,7 @@
       "AttachmentMessages.StorageUnavailable",
       "AttachmentMessages.StoredObjectNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Attachments.HardDelete": {
     "handlers": [
@@ -205,7 +205,7 @@
       "AttachmentMessages.ProfileNotFound",
       "AttachmentMessages.StorageUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "AuditEntries.List": {
     "handlers": [
@@ -225,7 +225,7 @@
       "AuditEntryMessages.ProfileNotFound",
       "AuditEntryMessages.RetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Auth.CheckInvitationCode": {
     "handlers": [
@@ -236,13 +236,15 @@
       "Statuses"
     ],
     "messages": [
-      "HeimdallAuthMessages.IdentityConflict",
       "HeimdallAuthMessages.InvitationCodeChecked",
       "HeimdallAuthMessages.InvitationCodeRequired",
+      "HeimdallAuthMessages.InvitationCodeTooLong",
       "HeimdallAuthMessages.ServiceUnavailable",
       "HeimdallAuthMessages.TooManyAttempts"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.ConfirmTwoFactor": {
     "handlers": [
@@ -261,7 +263,10 @@
       "HeimdallAuthMessages.TwoFactorNotFound",
       "HeimdallAuthMessages.TwoFactorRejected"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.DisableTwoFactor": {
     "handlers": [
@@ -272,6 +277,8 @@
       "Statuses"
     ],
     "messages": [
+      "HeimdallAuthMessages.FactorAmbiguous",
+      "HeimdallAuthMessages.FactorRequired",
       "HeimdallAuthMessages.IdentityConflict",
       "HeimdallAuthMessages.PasswordRequired",
       "HeimdallAuthMessages.ServiceUnavailable",
@@ -280,7 +287,10 @@
       "HeimdallAuthMessages.TwoFactorNotFound",
       "HeimdallAuthMessages.TwoFactorRejected"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.EnableTwoFactor": {
     "handlers": [
@@ -299,7 +309,10 @@
       "HeimdallAuthMessages.TooManyAttempts",
       "HeimdallAuthMessages.TwoFactorSetupStarted"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.GetRegistrationMode": {
     "handlers": [
@@ -309,12 +322,13 @@
       "Statuses"
     ],
     "messages": [
-      "HeimdallAuthMessages.IdentityConflict",
       "HeimdallAuthMessages.RegistrationModeReturned",
       "HeimdallAuthMessages.ServiceUnavailable",
       "HeimdallAuthMessages.TooManyAttempts"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.GetTwoFactorStatus": {
     "handlers": [
@@ -331,7 +345,10 @@
       "HeimdallAuthMessages.TwoFactorNotFound",
       "HeimdallAuthMessages.TwoFactorStatusReturned"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.Google": {
     "handlers": [
@@ -347,11 +364,15 @@
       "HeimdallAuthMessages.GoogleIdTokenRequired",
       "HeimdallAuthMessages.IdentityConflict",
       "HeimdallAuthMessages.InvitationCodeInvalid",
+      "HeimdallAuthMessages.InvitationCodeTooLong",
       "HeimdallAuthMessages.RegistrationByInvitationOnly",
       "HeimdallAuthMessages.ServiceUnavailable",
       "HeimdallAuthMessages.TooManyAttempts"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.GoogleSignOut": {
     "handlers": [
@@ -367,7 +388,10 @@
       "HeimdallAuthMessages.SignedOutSuccessfully",
       "HeimdallAuthMessages.TooManyAttempts"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.Login": {
     "handlers": [
@@ -387,7 +411,10 @@
       "HeimdallAuthMessages.ServiceUnavailable",
       "HeimdallAuthMessages.TooManyAttempts"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.RegenerateRecoveryCodes": {
     "handlers": [
@@ -398,6 +425,8 @@
       "Statuses"
     ],
     "messages": [
+      "HeimdallAuthMessages.FactorAmbiguous",
+      "HeimdallAuthMessages.FactorRequired",
       "HeimdallAuthMessages.IdentityConflict",
       "HeimdallAuthMessages.RecoveryCodesRegenerated",
       "HeimdallAuthMessages.ServiceUnavailable",
@@ -405,7 +434,10 @@
       "HeimdallAuthMessages.TwoFactorNotFound",
       "HeimdallAuthMessages.TwoFactorRejected"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.Register": {
     "handlers": [
@@ -422,6 +454,7 @@
       "HeimdallAuthMessages.EmailTooLong",
       "HeimdallAuthMessages.IdentityConflict",
       "HeimdallAuthMessages.InvitationCodeInvalid",
+      "HeimdallAuthMessages.InvitationCodeTooLong",
       "HeimdallAuthMessages.NameRequired",
       "HeimdallAuthMessages.NameTooLong",
       "HeimdallAuthMessages.PasswordRequired",
@@ -433,7 +466,10 @@
       "HeimdallAuthMessages.ServiceUnavailable",
       "HeimdallAuthMessages.TooManyAttempts"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.RequestPasswordRecovery": {
     "handlers": [
@@ -452,7 +488,10 @@
       "HeimdallAuthMessages.ServiceUnavailable",
       "HeimdallAuthMessages.TooManyAttempts"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.ResendTwoFactorChallengeCode": {
     "handlers": [
@@ -465,11 +504,12 @@
     "messages": [
       "HeimdallAuthMessages.ChallengeCodeResent",
       "HeimdallAuthMessages.ChallengeTokenRequired",
-      "HeimdallAuthMessages.IdentityConflict",
       "HeimdallAuthMessages.ServiceUnavailable",
       "HeimdallAuthMessages.TooManyAttempts"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.ResendVerification": {
     "handlers": [
@@ -485,7 +525,10 @@
       "HeimdallAuthMessages.TooManyAttempts",
       "HeimdallAuthMessages.VerificationResent"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.ResetPassword": {
     "handlers": [
@@ -504,7 +547,10 @@
       "HeimdallAuthMessages.TokenRequired",
       "HeimdallAuthMessages.TooManyAttempts"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.VerifyEmail": {
     "handlers": [
@@ -524,7 +570,10 @@
       "HeimdallAuthMessages.TokenRequired",
       "HeimdallAuthMessages.TooManyAttempts"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Auth.VerifyTwoFactor": {
     "handlers": [
@@ -544,7 +593,10 @@
       "HeimdallAuthMessages.TooManyAttempts",
       "HeimdallAuthMessages.TwoFactorRejected"
     ],
-    "relayed": true
+    "relayed": [
+      "HeimdallAuthOutcome.Conflict",
+      "HeimdallAuthOutcome.RateLimited"
+    ]
   },
   "Budgets.Create": {
     "handlers": [
@@ -570,7 +622,7 @@
       "BudgetMessages.ProfileNotFound",
       "FigureConversionMessages.RateUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Budgets.Delete": {
     "handlers": [
@@ -587,7 +639,7 @@
       "BudgetMessages.ProfileNotFound",
       "FigureConversionMessages.RateUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Budgets.Get": {
     "handlers": [
@@ -603,7 +655,7 @@
       "BudgetMessages.RetrievedSuccessfully",
       "FigureConversionMessages.RateUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Budgets.GetConsumption": {
     "handlers": [
@@ -621,7 +673,7 @@
       "FigureConversionMessages.PartiallyConverted",
       "FigureConversionMessages.RateUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Budgets.List": {
     "handlers": [
@@ -638,7 +690,7 @@
       "BudgetMessages.ProfileNotFound",
       "FigureConversionMessages.RateUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Budgets.Update": {
     "handlers": [
@@ -664,7 +716,7 @@
       "BudgetMessages.UpdatedSuccessfully",
       "FigureConversionMessages.RateUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Categories.Create": {
     "handlers": [
@@ -684,7 +736,7 @@
       "CategoryMessages.ParentNotFound",
       "CategoryMessages.ProfileNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Categories.Delete": {
     "handlers": [
@@ -704,7 +756,7 @@
       "CategoryMessages.ProfileNotFound",
       "CategoryMessages.RestoreRequiresSoftDeletion"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Categories.GetById": {
     "handlers": [
@@ -719,7 +771,7 @@
       "CategoryMessages.ProfileNotFound",
       "CategoryMessages.RetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Categories.GetTree": {
     "handlers": [
@@ -733,7 +785,7 @@
       "CategoryMessages.ProfileNotFound",
       "CategoryMessages.TreeRetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Categories.HardDelete": {
     "handlers": [
@@ -753,7 +805,7 @@
       "CategoryMessages.ProfileNotFound",
       "CategoryMessages.RestoreRequiresSoftDeletion"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Categories.Reassign": {
     "handlers": [
@@ -770,7 +822,7 @@
       "CategoryMessages.TargetCategoryIdInvalid",
       "CategoryMessages.TransactionsReassignedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Categories.Restore": {
     "handlers": [
@@ -790,7 +842,7 @@
       "CategoryMessages.RestoreRequiresSoftDeletion",
       "CategoryMessages.RestoredSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Categories.Update": {
     "handlers": [
@@ -811,7 +863,7 @@
       "CategoryMessages.ProfileNotFound",
       "CategoryMessages.UpdatedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "ConnectionSynchronization.Synchronize": {
     "handlers": [
@@ -834,7 +886,7 @@
       "PluggySynchronizationMessages.ProfileNotFound",
       "PluggySynchronizationMessages.TransactionInvalid"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Connections.Create": {
     "handlers": [
@@ -859,7 +911,7 @@
       "ConnectionMessages.SynchronizationStoppedByRevocation",
       "ProcessingConsentMessages.ExternalDataProcessingRequired"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Connections.GetById": {
     "handlers": [
@@ -875,7 +927,7 @@
       "ConnectionMessages.RetrievedSuccessfully",
       "ConnectionMessages.SynchronizationStoppedByRevocation"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Connections.List": {
     "handlers": [
@@ -895,7 +947,7 @@
       "ConnectionMessages.StatusInvalid",
       "ConnectionMessages.SynchronizationStoppedByRevocation"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Connections.Reauthenticate": {
     "handlers": [
@@ -920,7 +972,7 @@
       "ConnectionMessages.SourceUnavailable",
       "ConnectionMessages.SynchronizationStoppedByRevocation"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Connections.Revoke": {
     "handlers": [
@@ -936,7 +988,7 @@
       "ConnectionMessages.RevokedSuccessfully",
       "ConnectionMessages.SynchronizationStoppedByRevocation"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Counterparties.Create": {
     "handlers": [
@@ -955,7 +1007,7 @@
       "CounterpartyMessages.ProfileNotFound",
       "CounterpartyMessages.ReusedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Counterparties.Delete": {
     "handlers": [
@@ -970,7 +1022,7 @@
       "CounterpartyMessages.NotFound",
       "CounterpartyMessages.ProfileNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Counterparties.List": {
     "handlers": [
@@ -986,7 +1038,7 @@
       "CounterpartyMessages.ListedSuccessfully",
       "CounterpartyMessages.ProfileNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Counterparties.Merge": {
     "handlers": [
@@ -1003,7 +1055,7 @@
       "CounterpartyMessages.SameCounterparty",
       "CounterpartyMessages.TargetIdInvalid"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Counterparties.SuggestCategory": {
     "handlers": [
@@ -1019,7 +1071,7 @@
       "CounterpartyMessages.ProfileNotFound",
       "CounterpartyMessages.SuggestedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Counterparties.Update": {
     "handlers": [
@@ -1037,7 +1089,7 @@
       "CounterpartyMessages.ProfileNotFound",
       "CounterpartyMessages.UpdatedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "CreditCards.Create": {
     "handlers": [
@@ -1065,7 +1117,7 @@
       "CreditCardMessages.ProfileNotFound",
       "CreditCardMessages.UnknownCurrency"
     ],
-    "relayed": false
+    "relayed": []
   },
   "CreditCards.Delete": {
     "handlers": [
@@ -1085,7 +1137,7 @@
       "CreditCardMessages.ProfileNotFound",
       "CreditCardMessages.RestoreRequiresSoftDeletion"
     ],
-    "relayed": false
+    "relayed": []
   },
   "CreditCards.GetById": {
     "handlers": [
@@ -1100,7 +1152,7 @@
       "CreditCardMessages.ProfileNotFound",
       "CreditCardMessages.RetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "CreditCards.HardDelete": {
     "handlers": [
@@ -1120,7 +1172,7 @@
       "CreditCardMessages.ProfileNotFound",
       "CreditCardMessages.RestoreRequiresSoftDeletion"
     ],
-    "relayed": false
+    "relayed": []
   },
   "CreditCards.List": {
     "handlers": [
@@ -1140,7 +1192,7 @@
       "CreditCardMessages.ProfileNotFound",
       "CreditCardMessages.SortByUnsupported"
     ],
-    "relayed": false
+    "relayed": []
   },
   "CreditCards.ListStatements": {
     "handlers": [
@@ -1160,7 +1212,7 @@
       "CreditCardStatementMessages.SortByUnsupported",
       "CreditCardStatementMessages.StatusInvalid"
     ],
-    "relayed": false
+    "relayed": []
   },
   "CreditCards.Restore": {
     "handlers": [
@@ -1180,7 +1232,7 @@
       "CreditCardMessages.RestoreRequiresSoftDeletion",
       "CreditCardMessages.RestoredSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "CreditCards.Update": {
     "handlers": [
@@ -1205,7 +1257,7 @@
       "CreditCardMessages.ProfileNotFound",
       "CreditCardMessages.UpdatedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Currencies.GetByCode": {
     "handlers": [
@@ -1219,7 +1271,7 @@
       "CurrencyMessages.CurrencyNotFound",
       "CurrencyMessages.CurrencyRetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Currencies.List": {
     "handlers": [
@@ -1231,7 +1283,7 @@
     "messages": [
       "CurrencyMessages.CurrenciesRetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "DataSources.List": {
     "handlers": [
@@ -1245,7 +1297,7 @@
       "DataSourceMessages.ListedSuccessfully",
       "DataSourceMessages.NetworkUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "ExchangeRates.Convert": {
     "handlers": [
@@ -1271,7 +1323,7 @@
       "FigureConversionMessages.TooManyAmounts",
       "FigureConversionMessages.UnknownCurrency"
     ],
-    "relayed": false
+    "relayed": []
   },
   "ExchangeRates.RecordManual": {
     "handlers": [
@@ -1296,7 +1348,7 @@
       "ManualExchangeRateMessages.ReplacedSuccessfully",
       "ManualExchangeRateMessages.UnknownCurrency"
     ],
-    "relayed": false
+    "relayed": []
   },
   "ExchangeRates.Synchronize": {
     "handlers": [
@@ -1311,7 +1363,7 @@
       "ExchangeRateSyncMessages.AlreadyQueued",
       "ExchangeRateSyncMessages.SourceNotConfigured"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Exports.RequestExport": {
     "handlers": [
@@ -1344,7 +1396,7 @@
       "TableReportMessages.UnknownRecordSet",
       "TableReportMessages.UnknownSortField"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Exports.Retrieve": {
     "handlers": [
@@ -1364,7 +1416,7 @@
       "DataExportMessages.RetrievedSuccessfully",
       "DataExportMessages.StorageUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Goals.Create": {
     "handlers": [
@@ -1377,14 +1429,23 @@
     "messages": [
       "FigureConversionMessages.RateUnavailable",
       "GoalMessages.CreatedSuccessfully",
+      "GoalMessages.CurrencyInvalid",
       "GoalMessages.CurrencyNotSupported",
+      "GoalMessages.CurrencyRequired",
+      "GoalMessages.NameRequired",
+      "GoalMessages.NameTooLong",
       "GoalMessages.NotFound",
       "GoalMessages.ProfileNotFound",
       "GoalMessages.ResourceDeleted",
+      "GoalMessages.ResourceIdInvalid",
       "GoalMessages.ResourceNotFound",
-      "GoalMessages.TargetDateMustBeFuture"
+      "GoalMessages.ResourcesRequired",
+      "GoalMessages.TargetAmountMustBePositive",
+      "GoalMessages.TargetAmountPrecisionInvalid",
+      "GoalMessages.TargetDateMustBeFuture",
+      "GoalMessages.TargetDateRequired"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Goals.Delete": {
     "handlers": [
@@ -1403,7 +1464,7 @@
       "GoalMessages.ResourceNotFound",
       "GoalMessages.TargetDateMustBeFuture"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Goals.Get": {
     "handlers": [
@@ -1420,7 +1481,7 @@
       "GoalMessages.ResourceDeleted",
       "GoalMessages.RetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Goals.GetProgress": {
     "handlers": [
@@ -1438,7 +1499,7 @@
       "GoalMessages.ProgressRetrievedSuccessfully",
       "GoalMessages.ResourceDeleted"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Goals.List": {
     "handlers": [
@@ -1456,7 +1517,7 @@
       "GoalMessages.ProfileNotFound",
       "GoalMessages.ResourceDeleted"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Goals.Update": {
     "handlers": [
@@ -1468,15 +1529,24 @@
     ],
     "messages": [
       "FigureConversionMessages.RateUnavailable",
+      "GoalMessages.CurrencyInvalid",
       "GoalMessages.CurrencyNotSupported",
+      "GoalMessages.CurrencyRequired",
+      "GoalMessages.NameRequired",
+      "GoalMessages.NameTooLong",
       "GoalMessages.NotFound",
       "GoalMessages.ProfileNotFound",
       "GoalMessages.ResourceDeleted",
+      "GoalMessages.ResourceIdInvalid",
       "GoalMessages.ResourceNotFound",
+      "GoalMessages.ResourcesRequired",
+      "GoalMessages.TargetAmountMustBePositive",
+      "GoalMessages.TargetAmountPrecisionInvalid",
       "GoalMessages.TargetDateMustBeFuture",
+      "GoalMessages.TargetDateRequired",
       "GoalMessages.UpdatedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "ImportJobs.GetById": {
     "handlers": [
@@ -1491,7 +1561,7 @@
       "ImportJobMessages.ProfileNotFound",
       "ImportJobMessages.RetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "ImportJobs.List": {
     "handlers": [
@@ -1510,7 +1580,7 @@
       "ImportJobMessages.SourceTypeInvalid",
       "ImportJobMessages.StatusInvalid"
     ],
-    "relayed": false
+    "relayed": []
   },
   "ImportJobs.Records": {
     "handlers": [
@@ -1527,7 +1597,7 @@
       "ImportJobMessages.ProfileNotFound",
       "ImportJobMessages.RecordsListedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "ImportJobs.Retry": {
     "handlers": [
@@ -1546,7 +1616,7 @@
       "ImportJobMessages.SourceFileNotRetained",
       "PluggySynchronizationMessages.AlreadyRunning"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Imports.Excel": {
     "handlers": [
@@ -1577,7 +1647,7 @@
       "ExcelImportMessages.TargetTypeInvalid",
       "ExcelImportMessages.WorkbookInvalid"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Imports.Pdf": {
     "handlers": [
@@ -1604,7 +1674,7 @@
       "PdfInvoiceImportMessages.StatementSettled",
       "PdfInvoiceImportMessages.SummaryDoesNotReconcile"
     ],
-    "relayed": false
+    "relayed": []
   },
   "InstallmentPlans.Delete": {
     "handlers": [
@@ -1620,7 +1690,7 @@
       "InstallmentPlanMessages.RestoreRequiresSoftDeletion",
       "InstallmentPlanMessages.SettledStatementFrozen"
     ],
-    "relayed": false
+    "relayed": []
   },
   "InstallmentPlans.GetById": {
     "handlers": [
@@ -1636,7 +1706,7 @@
       "InstallmentPlanMessages.ProfileNotFound",
       "InstallmentPlanMessages.RetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "InstallmentPlans.Record": {
     "handlers": [
@@ -1665,7 +1735,7 @@
       "InstallmentPlanMessages.TotalAmountPositive",
       "InstallmentPlanMessages.TotalAmountPrecisionInvalid"
     ],
-    "relayed": false
+    "relayed": []
   },
   "InstallmentPlans.Restore": {
     "handlers": [
@@ -1681,7 +1751,7 @@
       "InstallmentPlanMessages.RestoredSuccessfully",
       "InstallmentPlanMessages.SettledStatementFrozen"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Investments.Create": {
     "handlers": [
@@ -1704,7 +1774,7 @@
       "InvestmentMessages.ProfileNotFound",
       "InvestmentMessages.UnknownCurrency"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Investments.Delete": {
     "handlers": [
@@ -1725,7 +1795,7 @@
       "InvestmentMessages.ReferencingGoal",
       "InvestmentMessages.RestoreRequiresSoftDeletion"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Investments.GetById": {
     "handlers": [
@@ -1745,7 +1815,7 @@
       "InvestmentMessages.RetrievedSuccessfully",
       "InvestmentMessages.UnknownCurrency"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Investments.HardDelete": {
     "handlers": [
@@ -1766,7 +1836,7 @@
       "InvestmentMessages.ReferencingGoal",
       "InvestmentMessages.RestoreRequiresSoftDeletion"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Investments.List": {
     "handlers": [
@@ -1791,7 +1861,7 @@
       "InvestmentMessages.SortByUnsupported",
       "InvestmentMessages.UnknownCurrency"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Investments.ListValuations": {
     "handlers": [
@@ -1811,7 +1881,7 @@
       "InvestmentMessages.ValuationPeriodInvalid",
       "InvestmentMessages.ValuationSortByUnsupported"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Investments.RecordMovement": {
     "handlers": [
@@ -1837,7 +1907,7 @@
       "InvestmentMessages.OccurredOnTooFarInFuture",
       "InvestmentMessages.ProfileNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Investments.RecordValuation": {
     "handlers": [
@@ -1857,7 +1927,7 @@
       "InvestmentMessages.ValuedOnFuture",
       "InvestmentMessages.ValuedOnRequired"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Investments.Restore": {
     "handlers": [
@@ -1878,7 +1948,7 @@
       "InvestmentMessages.RestoreRequiresSoftDeletion",
       "InvestmentMessages.RestoredSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Investments.Update": {
     "handlers": [
@@ -1899,7 +1969,7 @@
       "InvestmentMessages.ProfileNotFound",
       "InvestmentMessages.UpdatedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "LocalAccounts.Authenticate": {
     "handlers": [
@@ -1945,7 +2015,7 @@
       "LocalAuthenticationMessages.SecretRequired",
       "LocalAuthenticationMessages.SecretTooLong"
     ],
-    "relayed": false
+    "relayed": []
   },
   "LocalAccounts.Create": {
     "handlers": [
@@ -1968,7 +2038,7 @@
       "LocalAccountMessages.SecretTooShort",
       "LocalAccountMessages.StorageModeInvalid"
     ],
-    "relayed": false
+    "relayed": []
   },
   "LocalAccounts.PasswordReset": {
     "handlers": [],
@@ -1979,7 +2049,7 @@
       "LocalAccountMessages.Disabled",
       "LocalAuthenticationMessages.PasswordResetUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "LocalAccounts.Recover": {
     "handlers": [
@@ -2029,7 +2099,7 @@
       "LocalAccountRecoveryMessages.RecoveryCodeRequired",
       "LocalAccountRecoveryMessages.RecoveryCodesExhausted"
     ],
-    "relayed": false
+    "relayed": []
   },
   "LocalAccounts.Regenerate": {
     "handlers": [
@@ -2045,7 +2115,7 @@
       "LocalRecoveryCodeRegenerationMessages.LocalAccountOnly",
       "LocalRecoveryCodeRegenerationMessages.RegeneratedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Me.Erase": {
     "handlers": [
@@ -2060,7 +2130,7 @@
       "UserErasureMessages.ErasedSuccessfully",
       "UserErasureMessages.UserNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Me.Get": {
     "handlers": [
@@ -2073,7 +2143,7 @@
       "UserProfileMessages.ProfileNotFound",
       "UserProfileMessages.ProfileRetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Me.GetConsents": {
     "handlers": [
@@ -2087,7 +2157,7 @@
       "ProcessingConsentMessages.ProfileNotFound",
       "ProcessingConsentMessages.RetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Me.GetDataExport": {
     "handlers": [
@@ -2107,7 +2177,7 @@
       "PersonalDataExportMessages.RetrievedSuccessfully",
       "PersonalDataExportMessages.StorageUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Me.GrantConsent": {
     "handlers": [
@@ -2125,7 +2195,7 @@
       "ProcessingConsentMessages.VersionNotCurrent",
       "ProcessingConsentMessages.VersionRequired"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Me.RequestDataExport": {
     "handlers": [
@@ -2139,7 +2209,7 @@
       "PersonalDataExportMessages.Accepted",
       "PersonalDataExportMessages.ProfileNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Me.WithdrawConsent": {
     "handlers": [
@@ -2156,7 +2226,7 @@
       "ProcessingConsentMessages.UnknownPurpose",
       "ProcessingConsentMessages.WithdrawnSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Projections.CashFlow": {
     "handlers": [
@@ -2179,7 +2249,7 @@
       "CashFlowProjectionMessages.RetrievedSuccessfully",
       "FigureConversionMessages.RateUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Projections.Commitments": {
     "handlers": [
@@ -2199,7 +2269,7 @@
       "CommittedObligationMessages.RetrievedSuccessfully",
       "FigureConversionMessages.RateUnavailable"
     ],
-    "relayed": false
+    "relayed": []
   },
   "RecurringTransactions.Define": {
     "handlers": [
@@ -2228,7 +2298,7 @@
       "RecurringTransactionMessages.RecordedSuccessfully",
       "RecurringTransactionMessages.StartsOnRequired"
     ],
-    "relayed": false
+    "relayed": []
   },
   "RecurringTransactions.Delete": {
     "handlers": [
@@ -2243,7 +2313,7 @@
       "RecurringTransactionMessages.OccurrenceFailed",
       "RecurringTransactionMessages.ProfileNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "RecurringTransactions.GetById": {
     "handlers": [
@@ -2260,7 +2330,7 @@
       "RecurringTransactionMessages.ProfileNotFound",
       "RecurringTransactionMessages.RetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "RecurringTransactions.List": {
     "handlers": [
@@ -2278,7 +2348,7 @@
       "RecurringTransactionMessages.ProfileNotFound",
       "RecurringTransactionMessages.SortByUnsupported"
     ],
-    "relayed": false
+    "relayed": []
   },
   "RecurringTransactions.Materialize": {
     "handlers": [
@@ -2294,7 +2364,7 @@
       "RecurringTransactionMessages.OwnerImmutable",
       "RecurringTransactionMessages.ProfileNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "RecurringTransactions.Update": {
     "handlers": [
@@ -2325,7 +2395,7 @@
       "RecurringTransactionMessages.StartsOnRequired",
       "RecurringTransactionMessages.UpdatedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Reports.Aggregate": {
     "handlers": [
@@ -2362,7 +2432,7 @@
       "TransactionAggregationMessages.UnknownDimension",
       "TransactionAggregationMessages.UnknownGranularity"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Reports.DrillDown": {
     "handlers": [
@@ -2387,7 +2457,7 @@
       "TransactionDrillDownMessages.TransactionsRetrieved",
       "TransactionDrillDownMessages.UnknownDimension"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Reports.NetPosition": {
     "handlers": [
@@ -2407,7 +2477,7 @@
       "NetPositionMessages.RetrievedSuccessfully",
       "NetPositionMessages.UnknownCurrency"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Reports.QueryTable": {
     "handlers": [
@@ -2445,7 +2515,7 @@
       "TableReportMessages.UnknownRecordSet",
       "TableReportMessages.UnknownSortField"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Statements.Close": {
     "handlers": [
@@ -2461,7 +2531,7 @@
       "CreditCardStatementMessages.ProfileNotFound",
       "CreditCardStatementMessages.SettledStatementFrozen"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Statements.GetById": {
     "handlers": [
@@ -2476,7 +2546,7 @@
       "CreditCardStatementMessages.ProfileNotFound",
       "CreditCardStatementMessages.RetrievedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Statements.Settle": {
     "handlers": [
@@ -2502,7 +2572,7 @@
       "CreditCardStatementMessages.StatementIdRequired",
       "CreditCardStatementMessages.StatementOpen"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Tags.Create": {
     "handlers": [
@@ -2520,7 +2590,7 @@
       "TagMessages.NotFound",
       "TagMessages.ProfileNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Tags.Delete": {
     "handlers": [
@@ -2535,7 +2605,7 @@
       "TagMessages.NotFound",
       "TagMessages.ProfileNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Tags.List": {
     "handlers": [
@@ -2551,7 +2621,7 @@
       "TagMessages.ListedSuccessfully",
       "TagMessages.ProfileNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Tags.Update": {
     "handlers": [
@@ -2569,7 +2639,7 @@
       "TagMessages.ProfileNotFound",
       "TagMessages.UpdatedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transactions.AttachDocument": {
     "handlers": [
@@ -2592,7 +2662,7 @@
       "AttachmentMessages.StorageUnavailable",
       "AttachmentMessages.TransactionNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transactions.AttachTag": {
     "handlers": [
@@ -2614,7 +2684,7 @@
       "TagMessages.TagIdInvalid",
       "TagMessages.TransactionIdInvalid"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transactions.Delete": {
     "handlers": [
@@ -2632,7 +2702,7 @@
       "TransactionMessages.RestoreRequiresSoftDeletion",
       "TransactionMessages.SettledStatementFrozen"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transactions.DetachTag": {
     "handlers": [
@@ -2654,7 +2724,7 @@
       "TagMessages.TagIdInvalid",
       "TagMessages.TransactionIdInvalid"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transactions.GetById": {
     "handlers": [
@@ -2670,7 +2740,7 @@
       "TransactionMessages.RetrievedSuccessfully",
       "TransactionMessages.TransactionIdRequired"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transactions.HardDelete": {
     "handlers": [
@@ -2688,7 +2758,7 @@
       "TransactionMessages.RestoreRequiresSoftDeletion",
       "TransactionMessages.SettledStatementFrozen"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transactions.ListAttachments": {
     "handlers": [
@@ -2705,7 +2775,7 @@
       "AttachmentMessages.ProfileNotFound",
       "AttachmentMessages.TransactionNotFound"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transactions.Reconcile": {
     "handlers": [
@@ -2731,7 +2801,7 @@
       "TransactionMessages.UnreconcileReferencesForbidden",
       "TransactionMessages.UnreconciledSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transactions.Record": {
     "handlers": [
@@ -2766,7 +2836,7 @@
       "TransactionMessages.TagTooLong",
       "TransactionMessages.TooManyTags"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transactions.Restore": {
     "handlers": [
@@ -2784,7 +2854,7 @@
       "TransactionMessages.RestoredSuccessfully",
       "TransactionMessages.SettledStatementFrozen"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transactions.Search": {
     "handlers": [
@@ -2818,7 +2888,7 @@
       "TransactionMessages.TagIdInvalid",
       "TransactionMessages.UnknownCurrency"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transactions.Update": {
     "handlers": [
@@ -2853,7 +2923,7 @@
       "TransactionMessages.TransferFieldsRestricted",
       "TransactionMessages.UpdatedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transfers.Delete": {
     "handlers": [
@@ -2869,7 +2939,7 @@
       "TransferMessages.RestoreRequiresSoftDeletion",
       "TransferMessages.SettledStatementFrozen"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transfers.GetById": {
     "handlers": [
@@ -2885,7 +2955,7 @@
       "TransferMessages.RetrievedSuccessfully",
       "TransferMessages.TransferIdRequired"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transfers.Record": {
     "handlers": [
@@ -2917,7 +2987,7 @@
       "TransferMessages.ProfileNotFound",
       "TransferMessages.RecordedSuccessfully"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Transfers.Restore": {
     "handlers": [
@@ -2933,7 +3003,7 @@
       "TransferMessages.RestoredSuccessfully",
       "TransferMessages.SettledStatementFrozen"
     ],
-    "relayed": false
+    "relayed": []
   },
   "Users.Erase": {
     "handlers": [
@@ -2948,6 +3018,6 @@
       "UserErasureMessages.ErasedSuccessfully",
       "UserErasureMessages.UserNotFound"
     ],
-    "relayed": false
+    "relayed": []
   }
 }

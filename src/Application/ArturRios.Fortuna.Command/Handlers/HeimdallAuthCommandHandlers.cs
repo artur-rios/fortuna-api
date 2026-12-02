@@ -52,7 +52,8 @@ public sealed class LoginThroughApiCommandHandler(
             HeimdallAuthOutcome.Unavailable => DataOutput<T?>.New.WithError(
                 HeimdallAuthMessages.ServiceUnavailable),
             HeimdallAuthOutcome.NotFound => DataOutput<T?>.New.WithError(notFound ?? rejected),
-            HeimdallAuthOutcome.RateLimited or HeimdallAuthOutcome.Conflict => Relayed<T>(result),
+            HeimdallAuthOutcome.RateLimited => RelayedRateLimit<T>(result),
+            HeimdallAuthOutcome.Conflict => RelayedConflict<T>(result),
             _ => DataOutput<T?>.New.WithError(HeimdallAuthMessages.ServiceUnavailable)
         };
 
@@ -62,26 +63,26 @@ public sealed class LoginThroughApiCommandHandler(
     // service and Heimdall's text is not passed on. The rate limit is the caller's own and is relayed.
     internal static DataOutput<T?> UnavailableUnlessRateLimited<T>(IHeimdallAuthResult result)
         where T : class => result.Outcome == HeimdallAuthOutcome.RateLimited
-        ? Relayed<T>(result)
+        ? RelayedRateLimit<T>(result)
         : DataOutput<T?>.New.WithError(HeimdallAuthMessages.ServiceUnavailable);
 
-    // Heimdall's own message, or Fortuna's when Heimdall named none (a proxy in front of it can
-    // answer 429 itself); the outcome and the wait travel with it for the controller.
-    internal static DataOutput<T?> Relayed<T>(IHeimdallAuthResult result)
-        where T : class
-    {
-        var fallback = result.Outcome == HeimdallAuthOutcome.Conflict
-            ? HeimdallAuthMessages.IdentityConflict
-            : HeimdallAuthMessages.TooManyAttempts;
-
-        return new HeimdallRelayedRefusal<T?>
+    // Heimdall's rate limit, with Heimdall's own message, or Fortuna's when Heimdall named none (a proxy in front
+    // of it can answer 429 itself); the outcome and the wait travel with it for the controller. Each relayed
+    // outcome has a builder of its own, which sets it as a constant: scripts/error_responses.py reads from it which
+    // statuses a route relays, so a route that relays only the rate limit does not document a conflict.
+    internal static DataOutput<T?> RelayedRateLimit<T>(IHeimdallAuthResult result)
+        where T : class => new HeimdallRelayedRefusal<T?>
         {
-            Outcome = result.Outcome,
-            RetryAfterSeconds = result.Outcome == HeimdallAuthOutcome.RateLimited
-                ? result.RetryAfterSeconds
-                : null
-        }.WithError(result.Message ?? fallback);
-    }
+            Outcome = HeimdallAuthOutcome.RateLimited,
+            RetryAfterSeconds = result.RetryAfterSeconds
+        }.WithError(result.Message ?? HeimdallAuthMessages.TooManyAttempts);
+
+    // Heimdall's conflict, with Heimdall's own message, or Fortuna's when Heimdall named none; it carries no wait.
+    private static DataOutput<T?> RelayedConflict<T>(IHeimdallAuthResult result)
+        where T : class => new HeimdallRelayedRefusal<T?>
+        {
+            Outcome = HeimdallAuthOutcome.Conflict
+        }.WithError(result.Message ?? HeimdallAuthMessages.IdentityConflict);
 }
 
 /// <summary>
@@ -332,7 +333,7 @@ public sealed class ResendTwoFactorChallengeCodeThroughApiCommandHandler(
             HeimdallAuthOutcome.Unavailable => DataOutput<ResendTwoFactorChallengeCodeThroughApiCommandOutput?>
                 .New.WithError(HeimdallAuthMessages.ServiceUnavailable),
             HeimdallAuthOutcome.RateLimited => LoginThroughApiCommandHandler
-                .Relayed<ResendTwoFactorChallengeCodeThroughApiCommandOutput>(result),
+                .RelayedRateLimit<ResendTwoFactorChallengeCodeThroughApiCommandOutput>(result),
             _ => DataOutput<ResendTwoFactorChallengeCodeThroughApiCommandOutput?>.New
                 .WithData(new ResendTwoFactorChallengeCodeThroughApiCommandOutput())
                 .WithMessage(HeimdallAuthMessages.ChallengeCodeResent)

@@ -16206,21 +16206,6 @@
             },
             "description": "Request Timeout. Kestrel refused the request body as the action read it: it arrived slower than the minimum data rate (240 bytes a second after a 5-second grace period, by default). As `application/json` only. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
           },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResendTwoFactorChallengeCodeThroughApiCommandOutputDataOutput"
-                }
-              },
-              "text/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ResendTwoFactorChallengeCodeThroughApiCommandOutputDataOutput"
-                }
-              }
-            },
-            "description": "Conflict. The handler refused the request with a message the controller's status map answers with this status."
-          },
           "413": {
             "content": {
               "application/json": {
@@ -17803,21 +17788,6 @@
             },
             "description": "Request Timeout. Kestrel refused the request body as the action read it: it arrived slower than the minimum data rate (240 bytes a second after a 5-second grace period, by default). As `application/json` only. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
           },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
-                }
-              },
-              "text/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CheckInvitationCodeThroughApiCommandOutputDataOutput"
-                }
-              }
-            },
-            "description": "Conflict. The handler refused the request with a message the controller's status map answers with this status."
-          },
           "413": {
             "content": {
               "application/json": {
@@ -18737,21 +18707,6 @@
           },
           "408": {
             "description": "Request Timeout. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutputDataOutput"
-                }
-              },
-              "text/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GetRegistrationModeThroughApiCommandOutputDataOutput"
-                }
-              }
-            },
-            "description": "Conflict. The handler refused the request with a message the controller's status map answers with this status."
           },
           "414": {
             "description": "URI Too Long. Kestrel refused the request before the API saw it: its request line is longer than the limit (8 KB by default). No body."

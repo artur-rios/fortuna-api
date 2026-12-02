@@ -184,16 +184,18 @@ public sealed class OpenApiHandlerStatusTests
         }
 
         var relaysRetryAfter = false;
-        if (entry.Relayed)
+        foreach (var field in controller.GetFields(Statics).Where(field =>
+                     field.GetValue(null) is System.Collections.IDictionary &&
+                     field.FieldType.GetGenericArguments() is [var keyType, var valueType] &&
+                     keyType != typeof(string) && valueType == typeof(int)))
         {
-            foreach (var field in controller.GetFields(Statics).Where(field =>
-                         field.GetValue(null) is System.Collections.IDictionary &&
-                         field.FieldType.GetGenericArguments() is [var keyType, var valueType] &&
-                         keyType != typeof(string) && valueType == typeof(int)))
+            foreach (System.Collections.DictionaryEntry pair in (System.Collections.IDictionary)field.GetValue(null)!)
             {
-                foreach (var status in ((System.Collections.IDictionary)field.GetValue(null)!).Values.Cast<int>())
+                var outcome = $"{pair.Key.GetType().Name}.{pair.Key}";
+                if (entry.Relayed.Contains(outcome))
                 {
-                    Add(status, $"a relayed refusal ({field.Name})");
+                    var status = (int)pair.Value!;
+                    Add(status, $"a relayed refusal ({field.Name}[{outcome}])");
                     relaysRetryAfter |= status == 429;
                 }
             }
