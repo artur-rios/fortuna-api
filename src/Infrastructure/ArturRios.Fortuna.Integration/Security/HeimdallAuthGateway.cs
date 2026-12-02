@@ -11,9 +11,11 @@ public sealed class HeimdallAuthGateway(
     HttpClient httpClient,
     ILogger<HeimdallAuthGateway>? logger = null) : IHeimdallAuthGateway
 {
-    // The registration modes as Heimdall spells them (UC-82 AF-03), the only answers its mode lookup may give.
-    private static readonly HashSet<string> RegistrationModes =
-        new(["Closed", "InviteOnly", "OpenWithInvites", "OpenWithoutInvites"], StringComparer.Ordinal);
+    // The registration modes by the names Heimdall spells them with (UC-82 AF-03), the only answers its mode lookup
+    // may give. Matched ordinally on the whole name, unlike Enum.TryParse, which also takes numbers, flag lists,
+    // padding and, if asked, another case.
+    private static readonly Dictionary<string, RegistrationMode> RegistrationModes =
+        Enum.GetValues<RegistrationMode>().ToDictionary(mode => mode.ToString(), StringComparer.Ordinal);
 
     private static readonly JsonSerializerOptions ErrorJsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -22,13 +24,13 @@ public sealed class HeimdallAuthGateway(
         SendAsync<object, HeimdallLoginResult>(HttpMethod.Post,
             "api/auth/login", new { email, password, scopeId }, null, cancellationToken);
 
-    // The code is sent trimmed, and left out of the body when there is none or it is blank, so a Heimdall that
-    // predates invitations is sent what it always was.
+    // The code is sent normalised (InvitationCodes), so left out of the body when there is none or it is blank, and
+    // a Heimdall that predates invitations is sent what it always was.
     public Task<HeimdallAuthResult<HeimdallGoogleSignInResult>> GoogleSignInAsync(
         string idToken, Guid scopeId, string? invitationCode, CancellationToken cancellationToken) =>
         SendAsync<object, HeimdallGoogleSignInResult>(HttpMethod.Post,
             "api/auth/google",
-            Trimmed(invitationCode) is { } code
+            InvitationCodes.Normalized(invitationCode) is { } code
                 ? new { idToken, scopeId, invitationCode = code }
                 : new { idToken, scopeId },
             null, cancellationToken,
@@ -61,7 +63,7 @@ public sealed class HeimdallAuthGateway(
         CancellationToken cancellationToken) =>
         ExchangeAsync<object, object, HeimdallRegistrationResult>(HttpMethod.Post,
             "api/auth/register",
-            Trimmed(invitationCode) is { } code
+            InvitationCodes.Normalized(invitationCode) is { } code
                 ? new { name, email, password, scopeId, invitationCode = code }
                 : new { name, email, password, scopeId },
             null, cancellationToken,
@@ -69,20 +71,24 @@ public sealed class HeimdallAuthGateway(
             forbidden: HeimdallAuthOutcome.Closed,
             relaysInvitationRefusals: true);
 
-    // By POST, as Heimdall takes it, so that the code stays out of every access log on the way. A missing code is
-    // Heimdall's to refuse, not an exception: callers validate first, and the gateway must not fail on their behalf.
+    // By POST, as Heimdall takes it, so that the code stays out of every access log on the way. The code is sent as
+    // every invitation code is; a missing one is Heimdall's to refuse, not an exception: callers validate first, and
+    // the gateway must not fail on their behalf.
     public Task<HeimdallAuthResult<HeimdallInvitationCheckResult>> CheckInvitationCodeAsync(
         string code, Guid scopeId, CancellationToken cancellationToken) =>
         SendAsync<object, HeimdallInvitationCheckResult>(HttpMethod.Post,
-            "api/auth/invitations/check", new { code = code?.Trim(), scopeId }, null, cancellationToken);
+            "api/auth/invitations/check", new { code = InvitationCodes.Normalized(code), scopeId }, null,
+            cancellationToken);
 
     // A missing mode is no answer, and neither is one Fortuna does not know: Fortuna promises its clients one of
     // the four modes, so anything else is reported unavailable rather than passed on as a mode.
     public Task<HeimdallAuthResult<HeimdallRegistrationModeResult>> GetRegistrationModeAsync(
         Guid scopeId, CancellationToken cancellationToken) =>
-        ExchangeAsync<object, HeimdallRegistrationModeResult, HeimdallRegistrationModeResult>(HttpMethod.Get,
+        ExchangeAsync<object, RegistrationModeAnswer, HeimdallRegistrationModeResult>(HttpMethod.Get,
             $"api/auth/registration-mode?scopeId={scopeId}", null, null, cancellationToken,
-            (_, data) => data.Mode is { } mode && RegistrationModes.Contains(mode) ? data : null);
+            (_, data) => data.Mode is { } name && RegistrationModes.TryGetValue(name, out var mode)
+                ? new HeimdallRegistrationModeResult(mode)
+                : null);
 
     public Task<HeimdallAuthResult<object>> ResetPasswordAsync(
         string token, string newPassword, CancellationToken cancellationToken) =>
@@ -267,10 +273,6 @@ public sealed class HeimdallAuthGateway(
         }
     }
 
-    // An invitation code as Heimdall is sent it: trimmed (Heimdall canonicalises the rest), and none when blank.
-    private static string? Trimmed(string? invitationCode) =>
-        string.IsNullOrWhiteSpace(invitationCode) ? null : invitationCode.Trim();
-
     // The first error of Heimdall's envelope, or null when the body is not one (a proxy in front of
     // Heimdall can answer 429 itself, in plain text). Reading it never turns the refusal into another:
     // a body in a charset .NET does not know (InvalidOperationException) counts as no message too.
@@ -312,5 +314,11 @@ public sealed class HeimdallAuthGateway(
     private sealed class HeimdallErrorEnvelope
     {
         public IReadOnlyList<string?>? Errors { get; init; }
+    }
+
+    // The mode as Heimdall writes it, read as text so that a name Fortuna does not know is no answer, not a failure.
+    private sealed class RegistrationModeAnswer
+    {
+        public string? Mode { get; init; }
     }
 }

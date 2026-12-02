@@ -4918,10 +4918,7 @@
         "additionalProperties": false,
         "properties": {
           "mode": {
-            "type": [
-              "null",
-              "string"
-            ]
+            "$ref": "#/components/schemas/RegistrationMode"
           }
         },
         "type": "object"
@@ -9810,6 +9807,21 @@
           }
         },
         "type": "object"
+      },
+      "RegistrationMode": {
+        "enum": [
+          "Closed",
+          "InviteOnly",
+          "OpenWithInvites",
+          "OpenWithoutInvites"
+        ],
+        "type": "string",
+        "x-enum-varnames": [
+          "Closed",
+          "InviteOnly",
+          "OpenWithInvites",
+          "OpenWithoutInvites"
+        ]
       },
       "RequestDataExportCommand": {
         "additionalProperties": false,

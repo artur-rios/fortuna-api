@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using ArturRios.Fortuna.Domain.Security;
 using ArturRios.Fortuna.Shared.Messages;
@@ -1333,7 +1334,8 @@ public sealed class HeimdallAuthProxyTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.True(envelope?.Data?.Valid);
         Assert.Equal(DateTimeOffset.Parse("2026-12-09T10:30:00Z"), envelope?.Data?.ExpiresAt);
-        Assert.Equal(("CODE-NEVER-ECHOED", ConfiguredScope), gateway.CheckRequest);
+        // The gateway sends it trimmed (HeimdallRelayEndToEndTests pins Heimdall's exact body).
+        Assert.Equal((" CODE-NEVER-ECHOED ", ConfiguredScope), gateway.CheckRequest);
         Assert.DoesNotContain("CODE-NEVER-ECHOED", body, StringComparison.Ordinal);
     }
 
@@ -1444,10 +1446,16 @@ public sealed class HeimdallAuthProxyTests
         Assert.Equal(["Too many requests."], envelope?.Errors);
     }
 
-    [FunctionalFact]
-    public async Task GivenHeimdallIsUnreachable_WhenChecking_ThenServiceUnavailableWithoutTheCode()
+    [FunctionalTheory]
+    [InlineData(HeimdallAuthOutcome.Unavailable)]
+    [InlineData(HeimdallAuthOutcome.InvalidRequest)]
+    [InlineData(HeimdallAuthOutcome.Rejected)]
+    [InlineData(HeimdallAuthOutcome.NotFound)]
+    [InlineData(HeimdallAuthOutcome.Conflict)]
+    public async Task GivenHeimdallRefusesOrIsUnreachable_WhenChecking_ThenServiceUnavailableWithoutTheCode(
+        HeimdallAuthOutcome outcome)
     {
-        var gateway = new StubGateway { CheckResult = new(HeimdallAuthOutcome.Unavailable) };
+        var gateway = new StubGateway { CheckResult = new(outcome) { Message = "Heimdall's own refusal." } };
         await using var factory = CreateFactory(gateway);
         using var client = factory.CreateClient();
 
@@ -1456,9 +1464,10 @@ public sealed class HeimdallAuthProxyTests
             code = "CODE-NEVER-ECHOED"
         });
         var body = await response.Content.ReadAsStringAsync();
+        var envelope = JsonSerializer.Deserialize<ErrorsEnvelope>(body, JsonSerializerOptions.Web);
 
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
-        Assert.Contains(HeimdallAuthMessages.ServiceUnavailable, body, StringComparison.Ordinal);
+        Assert.Equal([HeimdallAuthMessages.ServiceUnavailable], envelope?.Errors);
         Assert.DoesNotContain("CODE-NEVER-ECHOED", body, StringComparison.Ordinal);
     }
 
@@ -1495,7 +1504,8 @@ public sealed class HeimdallAuthProxyTests
     {
         var gateway = new StubGateway
         {
-            ModeResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationModeResult(mode))
+            ModeResult = new(HeimdallAuthOutcome.Succeeded,
+                new HeimdallRegistrationModeResult(Enum.Parse<RegistrationMode>(mode)))
         };
         await using var factory = CreateFactory(gateway);
         using var client = factory.CreateClient();
@@ -1513,7 +1523,8 @@ public sealed class HeimdallAuthProxyTests
     {
         var gateway = new StubGateway
         {
-            ModeResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationModeResult("InviteOnly"))
+            ModeResult = new(HeimdallAuthOutcome.Succeeded,
+                new HeimdallRegistrationModeResult(RegistrationMode.InviteOnly))
         };
         await using var factory = CreateFactory(gateway);
         using var client = factory.CreateClient();
@@ -1549,11 +1560,13 @@ public sealed class HeimdallAuthProxyTests
     [FunctionalTheory]
     [InlineData(HeimdallAuthOutcome.Unavailable)]
     [InlineData(HeimdallAuthOutcome.InvalidRequest)]
+    [InlineData(HeimdallAuthOutcome.Rejected)]
     [InlineData(HeimdallAuthOutcome.NotFound)]
+    [InlineData(HeimdallAuthOutcome.Conflict)]
     public async Task GivenHeimdallNamesNoMode_WhenLookingItUp_ThenServiceUnavailableIsReturned(
         HeimdallAuthOutcome outcome)
     {
-        var gateway = new StubGateway { ModeResult = new(outcome) };
+        var gateway = new StubGateway { ModeResult = new(outcome) { Message = "Heimdall's own refusal." } };
         await using var factory = CreateFactory(gateway);
         using var client = factory.CreateClient();
 
@@ -1569,7 +1582,8 @@ public sealed class HeimdallAuthProxyTests
     {
         var gateway = new StubGateway
         {
-            ModeResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationModeResult("InviteOnly"))
+            ModeResult = new(HeimdallAuthOutcome.Succeeded,
+                new HeimdallRegistrationModeResult(RegistrationMode.InviteOnly))
         };
         await using var factory = CreateFactory(gateway);
         using var client = factory.CreateClient();

@@ -239,7 +239,6 @@
       "HeimdallAuthMessages.IdentityConflict",
       "HeimdallAuthMessages.InvitationCodeChecked",
       "HeimdallAuthMessages.InvitationCodeRequired",
-      "HeimdallAuthMessages.RequestRejected",
       "HeimdallAuthMessages.ServiceUnavailable",
       "HeimdallAuthMessages.TooManyAttempts"
     ],

@@ -640,7 +640,7 @@ public sealed class HeimdallAuthGatewayTests
         var result = await Gateway(handler).GetRegistrationModeAsync(ScopeId, CancellationToken.None);
 
         Assert.Equal(HeimdallAuthOutcome.Succeeded, result.Outcome);
-        Assert.Equal(new HeimdallRegistrationModeResult(mode), result.Data);
+        Assert.Equal(new HeimdallRegistrationModeResult(Enum.Parse<RegistrationMode>(mode)), result.Data);
         Assert.Equal(HttpMethod.Get, handler.Method);
         Assert.Equal("/api/auth/registration-mode", handler.Path);
         Assert.Equal($"?scopeId={ScopeId}", handler.Query);
@@ -668,6 +668,8 @@ public sealed class HeimdallAuthGatewayTests
     [InlineData("Invite Only")]
     [InlineData(" InviteOnly ")]
     [InlineData("OpenToEveryone")]
+    [InlineData("1")]
+    [InlineData("Closed, InviteOnly")]
     public async Task GivenARegistrationModeFortunaDoesNotKnow_WhenForwarded_ThenItIsUnavailable(string mode)
     {
         var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK, $"{{\"data\":{{\"mode\":\"{mode}\"}}}}"));

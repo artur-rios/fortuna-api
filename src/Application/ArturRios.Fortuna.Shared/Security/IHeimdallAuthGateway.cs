@@ -230,8 +230,5 @@ public sealed record HeimdallRegistrationResult(bool AccountCreated);
 
 public sealed record HeimdallInvitationCheckResult(bool Valid, DateTime? ExpiresAt);
 
-/// <summary>
-///     <see cref="Mode" /> as Heimdall spells it: <c>Closed</c>, <c>InviteOnly</c>, <c>OpenWithInvites</c> or
-///     <c>OpenWithoutInvites</c>.
-/// </summary>
-public sealed record HeimdallRegistrationModeResult(string Mode);
+/// <summary><see cref="Mode" /> is one of the four Heimdall names; the gateway answers no other.</summary>
+public sealed record HeimdallRegistrationModeResult(RegistrationMode Mode);

@@ -9,6 +9,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using ArturRios.Fortuna.Integration.Security;
+using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Security;
 using ArturRios.Fortuna.WebApi.Security;
 using ArturRios.Util.Test.Attributes;
@@ -439,6 +440,95 @@ public sealed class HeimdallRelayEndToEndTests
         Assert.DoesNotContain("NEVER-LOGGED-CODE", await check.Content.ReadAsStringAsync(),
             StringComparison.Ordinal);
     }
+
+    [FunctionalTheory]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.Conflict)]
+    public async Task GivenHeimdallRefusesACheck_WhenCheckingACode_ThenUnavailableWithoutItsTextOrTheCode(
+        HttpStatusCode status)
+    {
+        // Given — Heimdall answers any code valid: false, so a refusal means Fortuna, or a proxy in front
+        // of Heimdall, is misconfigured.
+        var heimdall = new FakeHeimdall(() => HeimdallError(status, "Upstream refusal text."));
+        await using var factory = CreateFactory(heimdall, CallerKey);
+        using var client = factory.CreateClient();
+
+        // When
+        using var response = await client.PostAsJsonAsync("/api/auth/invitations/check", new
+        {
+            code = "NEVER-ECHOED-CODE-7"
+        });
+        var body = await response.Content.ReadAsStringAsync();
+
+        // Then
+        Assert.Equal(1, heimdall.Calls);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Contains(HeimdallAuthMessages.ServiceUnavailable, body, StringComparison.Ordinal);
+        Assert.DoesNotContain("Upstream refusal text.", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("NEVER-ECHOED-CODE", body, StringComparison.Ordinal);
+    }
+
+    [FunctionalTheory]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.Conflict)]
+    public async Task GivenHeimdallRefusesAModeLookup_WhenLookingUpTheMode_ThenUnavailableWithoutItsText(
+        HttpStatusCode status)
+    {
+        // Given
+        var heimdall = new FakeHeimdall(() => HeimdallError(status, "Upstream refusal text."));
+        await using var factory = CreateFactory(heimdall, CallerKey);
+        using var client = factory.CreateClient();
+
+        // When
+        using var response = await client.GetAsync("/api/auth/registration-mode");
+        var body = await response.Content.ReadAsStringAsync();
+
+        // Then
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Contains(HeimdallAuthMessages.ServiceUnavailable, body, StringComparison.Ordinal);
+        Assert.DoesNotContain("Upstream refusal text.", body, StringComparison.Ordinal);
+    }
+
+    [FunctionalTheory]
+    [InlineData(HttpStatusCode.Conflict, "A person with this email already exists.", HttpStatusCode.Conflict,
+        "A person with this email already exists.")]
+    [InlineData(HttpStatusCode.Forbidden, "Google sign-in is not available for this scope.",
+        HttpStatusCode.Unauthorized, HeimdallAuthMessages.AuthenticationRejected)]
+    public async Task GivenHeimdallRefusesAGoogleSignUpWithACode_WhenSigningUp_ThenItIsAnsweredAsUc82States(
+        HttpStatusCode heimdallStatus, string heimdallMessage, HttpStatusCode expectedStatus, string expectedMessage)
+    {
+        // Given — Heimdall's answers to a Google sign-up with a code for an address the scope already holds
+        // (AuthMessages.EmailAlreadyExists, 409), and to Google in a Closed scope, where Google sign-in can't be
+        // on (AuthMessages.GoogleSignInUnavailable, 403). Neither is the password registration's answer.
+        var heimdall = new FakeHeimdall(() => HeimdallError(heimdallStatus, heimdallMessage));
+        await using var factory = CreateFactory(heimdall, CallerKey);
+        using var client = factory.CreateClient();
+
+        // When
+        using var response = await client.PostAsJsonAsync("/api/auth/google", new
+        {
+            idToken = "id-token",
+            invitationCode = "NEVER-ECHOED-CODE-8"
+        });
+        var body = await response.Content.ReadAsStringAsync();
+
+        // Then
+        Assert.Equal(expectedStatus, response.StatusCode);
+        Assert.Contains(expectedMessage, body, StringComparison.Ordinal);
+        Assert.DoesNotContain("NEVER-ECHOED-CODE", body, StringComparison.Ordinal);
+    }
+
+    private static HttpResponseMessage HeimdallError(HttpStatusCode status, string message) =>
+        new(status)
+        {
+            Content = new StringContent(
+                $"{{\"data\":null,\"messages\":[],\"errors\":[\"{message}\"],\"success\":false}}",
+                Encoding.UTF8,
+                "application/json")
+        };
 
     [Ipv6LoopbackFact]
     public async Task GivenPlainHttpHeimdallOnIpv6Loopback_WhenTheAppsClientSends_ThenTheServerAnswers()

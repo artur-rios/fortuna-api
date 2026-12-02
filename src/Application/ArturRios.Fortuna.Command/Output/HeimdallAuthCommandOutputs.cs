@@ -1,3 +1,4 @@
+using ArturRios.Fortuna.Shared.Security;
 using ArturRios.Mediator.Command;
 
 namespace ArturRios.Fortuna.Command.Output;
@@ -57,12 +58,13 @@ public sealed class CheckInvitationCodeThroughApiCommandOutput : CommandOutput
 }
 
 /// <summary>
-///     <see cref="Mode" /> as Heimdall spells it: <c>Closed</c>, <c>InviteOnly</c>, <c>OpenWithInvites</c> or
-///     <c>OpenWithoutInvites</c>.
+///     <see cref="Mode" /> by its name as Heimdall spells it: <c>Closed</c>, <c>InviteOnly</c>, <c>OpenWithInvites</c>
+///     or <c>OpenWithoutInvites</c>. An enum rather than a string so that the OpenAPI document names the four, never
+///     null, and a client generated from it gets a closed set.
 /// </summary>
 public sealed class GetRegistrationModeThroughApiCommandOutput : CommandOutput
 {
-    public string Mode { get; set; } = string.Empty;
+    public RegistrationMode Mode { get; set; }
 }
 
 public sealed class ResetPasswordThroughApiCommandOutput : CommandOutput;

@@ -736,7 +736,7 @@ public sealed class HeimdallAuthCommandHandlerTests
     }
 
     [UnitFact]
-    public async Task GivenACode_WhenChecked_ThenItIsSentTrimmedWithTheConfiguredScopeAndHeimdallsAnswerReturned()
+    public async Task GivenACode_WhenChecked_ThenItIsSentWithTheConfiguredScopeAndHeimdallsAnswerReturned()
     {
         var expiresAt = new DateTime(2026, 12, 9, 10, 30, 0, DateTimeKind.Utc);
         var gateway = new StubGateway
@@ -746,13 +746,14 @@ public sealed class HeimdallAuthCommandHandlerTests
         var handler = new CheckInvitationCodeThroughApiCommandHandler(gateway, new(ScopeId))
             .Validated(new CheckInvitationCodeThroughApiCommandValidator());
 
+        // The gateway, which sends every invitation code normalised, trims it (HeimdallAuthGatewayTests).
         var result = await handler.HandleAsync(new() { Code = " ABCD-EFGH-JKMN " });
 
         Assert.True(result.Success);
         Assert.True(result.Data?.Valid);
         Assert.Equal(expiresAt, result.Data?.ExpiresAt);
         Assert.Equal([HeimdallAuthMessages.InvitationCodeChecked], result.Messages);
-        Assert.Equal(("ABCD-EFGH-JKMN", ScopeId), gateway.CheckRequest);
+        Assert.Equal((" ABCD-EFGH-JKMN ", ScopeId), gateway.CheckRequest);
     }
 
     [UnitFact]
@@ -826,20 +827,25 @@ public sealed class HeimdallAuthCommandHandlerTests
     }
 
     [UnitTheory]
-    [InlineData(HeimdallAuthOutcome.Unavailable, HeimdallAuthMessages.ServiceUnavailable)]
-    [InlineData(HeimdallAuthOutcome.InvalidRequest, HeimdallAuthMessages.RequestRejected)]
-    [InlineData(HeimdallAuthOutcome.Rejected, HeimdallAuthMessages.RequestRejected)]
-    public async Task GivenHeimdallFails_WhenACodeIsChecked_ThenTheSafeMessageIsReturnedWithoutTheCode(
-        HeimdallAuthOutcome outcome, string expected)
+    [InlineData(HeimdallAuthOutcome.Unavailable)]
+    [InlineData(HeimdallAuthOutcome.InvalidRequest)]
+    [InlineData(HeimdallAuthOutcome.Rejected)]
+    [InlineData(HeimdallAuthOutcome.NotFound)]
+    [InlineData(HeimdallAuthOutcome.Conflict)]
+    public async Task GivenHeimdallRefusesACheck_WhenACodeIsChecked_ThenTheServiceIsUnavailableWithoutTheCode(
+        HeimdallAuthOutcome outcome)
     {
-        var gateway = new StubGateway { CheckResult = new(outcome) };
+        // Heimdall answers any code valid: false, so a refusal of a code Fortuna validated is Fortuna's
+        // misconfiguration (or a proxy's), never the caller's fault; Heimdall's own text is not relayed.
+        var gateway = new StubGateway { CheckResult = new(outcome) { Message = "Heimdall's own refusal." } };
         var handler = new CheckInvitationCodeThroughApiCommandHandler(gateway, new(ScopeId))
             .Validated(new CheckInvitationCodeThroughApiCommandValidator());
 
         var result = await handler.HandleAsync(new() { Code = "ABCD-EFGH-JKMN" });
 
-        Assert.Equal([expected], result.Errors);
+        Assert.Equal([HeimdallAuthMessages.ServiceUnavailable], result.Errors);
         Assert.Null(result.Data);
+        Assert.IsNotAssignableFrom<IHeimdallRelayedRefusal>(result);
         Assert.DoesNotContain("ABCD-EFGH-JKMN", string.Join(' ', result.Errors), StringComparison.Ordinal);
     }
 
@@ -866,11 +872,11 @@ public sealed class HeimdallAuthCommandHandlerTests
     }
 
     [UnitTheory]
-    [InlineData("Closed")]
-    [InlineData("InviteOnly")]
-    [InlineData("OpenWithInvites")]
-    [InlineData("OpenWithoutInvites")]
-    public async Task GivenAMode_WhenLookedUp_ThenTheConfiguredScopeIsAskedAndItsModeReturned(string mode)
+    [InlineData(RegistrationMode.Closed)]
+    [InlineData(RegistrationMode.InviteOnly)]
+    [InlineData(RegistrationMode.OpenWithInvites)]
+    [InlineData(RegistrationMode.OpenWithoutInvites)]
+    public async Task GivenAMode_WhenLookedUp_ThenTheConfiguredScopeIsAskedAndItsModeReturned(RegistrationMode mode)
     {
         var gateway = new StubGateway
         {
@@ -891,16 +897,18 @@ public sealed class HeimdallAuthCommandHandlerTests
     [InlineData(HeimdallAuthOutcome.InvalidRequest)]
     [InlineData(HeimdallAuthOutcome.Rejected)]
     [InlineData(HeimdallAuthOutcome.NotFound)]
+    [InlineData(HeimdallAuthOutcome.Conflict)]
     public async Task GivenHeimdallGivesNoMode_WhenLookedUp_ThenTheServiceIsUnavailable(HeimdallAuthOutcome outcome)
     {
         // The caller sent nothing to refuse: whatever kept Heimdall from naming Fortuna's mode is Fortuna's.
-        var gateway = new StubGateway { ModeResult = new(outcome) };
+        var gateway = new StubGateway { ModeResult = new(outcome) { Message = "Heimdall's own refusal." } };
         var handler = new GetRegistrationModeThroughApiCommandHandler(gateway, new(ScopeId));
 
         var result = await handler.HandleAsync(new());
 
         Assert.Equal([HeimdallAuthMessages.ServiceUnavailable], result.Errors);
         Assert.Null(result.Data);
+        Assert.IsNotAssignableFrom<IHeimdallRelayedRefusal>(result);
     }
 
     [UnitFact]

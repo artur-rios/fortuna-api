@@ -231,6 +231,25 @@ public sealed partial class OpenApiDocumentAccuracyTests
     }
 
     [UnitFact]
+    public void GivenTheRegistrationModeOutput_WhenDocumented_ThenItsModeIsOneOfTheFourNamesAndNeverNull()
+    {
+        using var contract = Contract();
+        var schemas = Schemas(contract).ToDictionary(schema => schema.Name, schema => schema.Value);
+
+        // A client generated from the document (fortuna-ui's) gets the four modes as a closed set it can
+        // switch over, and never a null: the route answers a mode or fails.
+        var mode = schemas["GetRegistrationModeThroughApiCommandOutput"]
+            .GetProperty("properties").GetProperty("mode");
+        Assert.False(IsNullable(mode), $"mode is {mode}.");
+        var reference = mode.GetProperty("$ref").GetString()!;
+        var modes = schemas[reference[(reference.LastIndexOf('/') + 1)..]];
+
+        Assert.Equal("string", modes.GetProperty("type").GetString());
+        Assert.Equal(["Closed", "InviteOnly", "OpenWithInvites", "OpenWithoutInvites"],
+            modes.GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
+    }
+
+    [UnitFact]
     public void GivenTheDocument_WhenRead_ThenItIsOpenApi31()
     {
         using var contract = Contract();

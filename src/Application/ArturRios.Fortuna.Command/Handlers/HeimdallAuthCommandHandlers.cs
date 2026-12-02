@@ -56,6 +56,15 @@ public sealed class LoginThroughApiCommandHandler(
             _ => DataOutput<T?>.New.WithError(HeimdallAuthMessages.ServiceUnavailable)
         };
 
+    // For a route whose caller sends nothing Heimdall could refuse once Fortuna has validated it (a mode lookup, a
+    // code check, which Heimdall answers valid: false whatever the code): any refusal but the rate limit means
+    // Fortuna, or a proxy in front of Heimdall, is misconfigured, so it is answered as an unavailable identity
+    // service and Heimdall's text is not passed on. The rate limit is the caller's own and is relayed.
+    internal static DataOutput<T?> UnavailableUnlessRateLimited<T>(IHeimdallAuthResult result)
+        where T : class => result.Outcome == HeimdallAuthOutcome.RateLimited
+        ? Relayed<T>(result)
+        : DataOutput<T?>.New.WithError(HeimdallAuthMessages.ServiceUnavailable);
+
     // Heimdall's own message, or Fortuna's when Heimdall named none (a proxy in front of it can
     // answer 429 itself); the outcome and the wait travel with it for the controller.
     internal static DataOutput<T?> Relayed<T>(IHeimdallAuthResult result)
@@ -81,10 +90,6 @@ public sealed class LoginThroughApiCommandHandler(
 /// </summary>
 internal static class InvitationAnswers
 {
-    /// <summary>An invitation code as it is sent: trimmed, and none when blank.</summary>
-    internal static string? Code(string? code) =>
-        string.IsNullOrWhiteSpace(code) ? null : code.Trim();
-
     /// <summary>
     ///     The answer to an invitation outcome, or null for one every route shares. An invite-only scope asks for
     ///     a code; a code Heimdall refused is answered with Heimdall's message, its one answer whatever the cause.
@@ -112,7 +117,7 @@ public sealed class GoogleSignInThroughApiCommandHandler(
     {
         // Heimdall decides whether the code matters: a sign-up may need it, and a Google user who already has an
         // account signs in as without one, the code ignored. Either sign-in is answered alike.
-        var invitationCode = InvitationAnswers.Code(command.InvitationCode);
+        var invitationCode = InvitationCodes.Normalized(command.InvitationCode);
         var result = await gateway.GoogleSignInAsync(
             command.IdToken, options.ScopeId, invitationCode, cancellationToken);
         if (result.Outcome != HeimdallAuthOutcome.Succeeded)
@@ -214,7 +219,7 @@ public sealed class RegisterThroughApiCommandHandler(
         RegisterThroughApiCommand command,
         CancellationToken cancellationToken = default)
     {
-        var invitationCode = InvitationAnswers.Code(command.InvitationCode);
+        var invitationCode = InvitationCodes.Normalized(command.InvitationCode);
         var result = await gateway.RegisterAsync(
             command.Name.Trim(), command.Email.Trim(), command.Password, options.ScopeId, invitationCode,
             cancellationToken);
@@ -241,7 +246,9 @@ public sealed class RegisterThroughApiCommandHandler(
 /// <summary>
 ///     Asks Heimdall whether a code would be accepted for Fortuna's scope now (UC-82 AF-02). The scope is always the
 ///     configured one, whatever the caller sends. Heimdall answers <c>valid: false</c> alike for every cause and names
-///     no address; this passes on only that answer and the code's expiry.
+///     no address; this passes on only that answer and the code's expiry. Since Heimdall refuses no code, a refusal
+///     of one Fortuna validated is Fortuna's misconfiguration, answered as an unavailable identity service; only
+///     Heimdall's rate limit is relayed.
 /// </summary>
 public sealed class CheckInvitationCodeThroughApiCommandHandler(
     IHeimdallAuthGateway gateway,
@@ -252,12 +259,12 @@ public sealed class CheckInvitationCodeThroughApiCommandHandler(
         CheckInvitationCodeThroughApiCommand command,
         CancellationToken cancellationToken = default)
     {
-        var result = await gateway.CheckInvitationCodeAsync(
-            command.Code.Trim(), options.ScopeId, cancellationToken);
+        // The validator has refused a missing, blank or overlong code; the gateway sends it normalised.
+        var result = await gateway.CheckInvitationCodeAsync(command.Code, options.ScopeId, cancellationToken);
         if (result.Outcome != HeimdallAuthOutcome.Succeeded)
         {
-            return LoginThroughApiCommandHandler.Failure<CheckInvitationCodeThroughApiCommandOutput>(
-                result, HeimdallAuthMessages.RequestRejected);
+            return LoginThroughApiCommandHandler
+                .UnavailableUnlessRateLimited<CheckInvitationCodeThroughApiCommandOutput>(result);
         }
 
         return DataOutput<CheckInvitationCodeThroughApiCommandOutput?>.New.WithData(new()
@@ -270,8 +277,8 @@ public sealed class CheckInvitationCodeThroughApiCommandHandler(
 
 /// <summary>
 ///     Looks up the registration mode of Fortuna's configured scope (UC-82 AF-03); the caller names none. The caller
-///     sends nothing to refuse, so anything that keeps Heimdall from naming the mode, but its rate limit, is answered
-///     as an unavailable identity service.
+///     sends nothing to refuse, so anything that keeps Heimdall from naming the mode, a conflict included, is answered
+///     as an unavailable identity service; only Heimdall's rate limit is relayed.
 /// </summary>
 public sealed class GetRegistrationModeThroughApiCommandHandler(
     IHeimdallAuthGateway gateway,
@@ -285,8 +292,8 @@ public sealed class GetRegistrationModeThroughApiCommandHandler(
         var result = await gateway.GetRegistrationModeAsync(options.ScopeId, cancellationToken);
         if (result.Outcome != HeimdallAuthOutcome.Succeeded)
         {
-            return LoginThroughApiCommandHandler.Failure<GetRegistrationModeThroughApiCommandOutput>(
-                result, HeimdallAuthMessages.ServiceUnavailable);
+            return LoginThroughApiCommandHandler
+                .UnavailableUnlessRateLimited<GetRegistrationModeThroughApiCommandOutput>(result);
         }
 
         return DataOutput<GetRegistrationModeThroughApiCommandOutput?>.New.WithData(new()
