@@ -227,6 +227,24 @@
     ],
     "relayed": false
   },
+  "Auth.CheckInvitationCode": {
+    "handlers": [
+      "CheckInvitationCodeThroughApiCommandHandler",
+      "CheckInvitationCodeThroughApiCommandValidator"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "HeimdallAuthMessages.IdentityConflict",
+      "HeimdallAuthMessages.InvitationCodeChecked",
+      "HeimdallAuthMessages.InvitationCodeRequired",
+      "HeimdallAuthMessages.RequestRejected",
+      "HeimdallAuthMessages.ServiceUnavailable",
+      "HeimdallAuthMessages.TooManyAttempts"
+    ],
+    "relayed": true
+  },
   "Auth.ConfirmTwoFactor": {
     "handlers": [
       "ConfirmTwoFactorThroughApiCommandHandler",
@@ -281,6 +299,21 @@
       "HeimdallAuthMessages.ServiceUnavailable",
       "HeimdallAuthMessages.TooManyAttempts",
       "HeimdallAuthMessages.TwoFactorSetupStarted"
+    ],
+    "relayed": true
+  },
+  "Auth.GetRegistrationMode": {
+    "handlers": [
+      "GetRegistrationModeThroughApiCommandHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "HeimdallAuthMessages.IdentityConflict",
+      "HeimdallAuthMessages.RegistrationModeReturned",
+      "HeimdallAuthMessages.ServiceUnavailable",
+      "HeimdallAuthMessages.TooManyAttempts"
     ],
     "relayed": true
   },

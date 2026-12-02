@@ -68,6 +68,23 @@ public sealed class RegisterThroughApiCommand : BaseCommand
     public string? InvitationCode { get; set; }
 }
 
+/// <summary>
+///     Intent to learn whether an invitation code would be accepted for Fortuna's scope now (UC-82 AF-02), so a
+///     sign-up page can say so before the form is sent. Fortuna attaches its configured Heimdall scope; the caller
+///     never names one.
+/// </summary>
+public sealed class CheckInvitationCodeThroughApiCommand : BaseCommand
+{
+    /// <summary>The code to check. Sent trimmed; never logged, echoed or stored.</summary>
+    public string Code { get; set; } = string.Empty;
+}
+
+/// <summary>
+///     Intent to learn the registration mode of Fortuna's configured Heimdall scope (UC-82 AF-03), so a sign-up page
+///     knows whether to ask for an invitation code. It names no scope: Fortuna's is the only one it can ask about.
+/// </summary>
+public sealed class GetRegistrationModeThroughApiCommand : BaseCommand;
+
 public sealed class ResetPasswordThroughApiCommand : BaseCommand
 {
     public string Token { get; set; } = string.Empty;

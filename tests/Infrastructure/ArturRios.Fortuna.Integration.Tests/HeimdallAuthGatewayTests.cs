@@ -550,6 +550,19 @@ public sealed class HeimdallAuthGatewayTests
     }
 
     [UnitFact]
+    public async Task GivenNoCode_WhenChecked_ThenHeimdallsAnswerIsReturnedRatherThanAnException()
+    {
+        // The route refuses a missing code before it gets here; the gateway still must not throw on one.
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.BadRequest,
+            "{\"data\":null,\"errors\":[\"Code is required.\"]}"));
+
+        var result = await Gateway(handler).CheckInvitationCodeAsync(null!, ScopeId, CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.InvalidRequest, result.Outcome);
+        Assert.Equal($"{{\"code\":null,\"scopeId\":\"{ScopeId}\"}}", handler.Body);
+    }
+
+    [UnitFact]
     public async Task GivenFortunasInviteOnlyMessage_WhenHeimdallForbidsWithIt_ThenInvitationRequiredIsReturned()
     {
         // The one copy of Heimdall's AuthMessages.RegistrationByInvitationOnly, as Fortuna relays it.

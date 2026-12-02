@@ -87,6 +87,21 @@ public sealed class RegisterThroughApiCommandValidator : AbstractValidator<Regis
     }
 }
 
+/// <summary>
+///     A check needs a code: a missing or blank one is refused without a round trip, and so is one longer than any
+///     Heimdall issues (<see cref="InvitationCodeRules" />). Neither message repeats the code.
+/// </summary>
+public sealed class CheckInvitationCodeThroughApiCommandValidator
+    : AbstractValidator<CheckInvitationCodeThroughApiCommand>
+{
+    public CheckInvitationCodeThroughApiCommandValidator()
+    {
+        RuleFor(command => command.Code)
+            .Must(code => !string.IsNullOrWhiteSpace(code)).WithMessage(HeimdallAuthMessages.InvitationCodeRequired);
+        InvitationCodeRules.Add(this, command => command.Code);
+    }
+}
+
 public sealed class ResetPasswordThroughApiCommandValidator
     : AbstractValidator<ResetPasswordThroughApiCommand>
 {

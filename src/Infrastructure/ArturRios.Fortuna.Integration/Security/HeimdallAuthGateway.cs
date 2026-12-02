@@ -69,11 +69,12 @@ public sealed class HeimdallAuthGateway(
             forbidden: HeimdallAuthOutcome.Closed,
             relaysInvitationRefusals: true);
 
-    // By POST, as Heimdall takes it, so that the code stays out of every access log on the way.
+    // By POST, as Heimdall takes it, so that the code stays out of every access log on the way. A missing code is
+    // Heimdall's to refuse, not an exception: callers validate first, and the gateway must not fail on their behalf.
     public Task<HeimdallAuthResult<HeimdallInvitationCheckResult>> CheckInvitationCodeAsync(
         string code, Guid scopeId, CancellationToken cancellationToken) =>
         SendAsync<object, HeimdallInvitationCheckResult>(HttpMethod.Post,
-            "api/auth/invitations/check", new { code = code.Trim(), scopeId }, null, cancellationToken);
+            "api/auth/invitations/check", new { code = code?.Trim(), scopeId }, null, cancellationToken);
 
     // A missing mode is no answer, and neither is one Fortuna does not know: Fortuna promises its clients one of
     // the four modes, so anything else is reported unavailable rather than passed on as a mode.

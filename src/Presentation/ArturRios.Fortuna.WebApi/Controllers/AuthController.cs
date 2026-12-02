@@ -161,6 +161,35 @@ public sealed class AuthController : FortunaController
         return await SendAsync<RegisterThroughApiCommand, RegisterThroughApiCommandOutput>(command);
     }
 
+    /// <summary>
+    ///     Checks an invitation code against Fortuna's Heimdall scope (UC-82 AF-02): whether it would be accepted now,
+    ///     and until when. Heimdall answers <c>valid: false</c> alike for every cause and names no address. The scope
+    ///     is always Fortuna's; one the caller sends is ignored.
+    /// </summary>
+    [HttpPost("invitations/check")]
+    [AllowAnonymous]
+    [EnableRateLimiting(AnonymousRateLimitPolicy)]
+    public async Task<ActionResult<DataOutput<CheckInvitationCodeThroughApiCommandOutput?>>> CheckInvitationCode(
+        [FromBody] CheckInvitationCodeThroughApiCommand command)
+    {
+        return await SendAsync<
+            CheckInvitationCodeThroughApiCommand, CheckInvitationCodeThroughApiCommandOutput>(command);
+    }
+
+    /// <summary>
+    ///     Reports the registration mode of Fortuna's Heimdall scope (UC-82 AF-03): <c>Closed</c>, <c>InviteOnly</c>,
+    ///     <c>OpenWithInvites</c> or <c>OpenWithoutInvites</c>, so a sign-up page knows whether to ask for a code.
+    ///     The route takes no scope.
+    /// </summary>
+    [HttpGet("registration-mode")]
+    [AllowAnonymous]
+    [EnableRateLimiting(AnonymousRateLimitPolicy)]
+    public async Task<ActionResult<DataOutput<GetRegistrationModeThroughApiCommandOutput?>>> GetRegistrationMode()
+    {
+        return await SendAsync<
+            GetRegistrationModeThroughApiCommand, GetRegistrationModeThroughApiCommandOutput>(new());
+    }
+
     [HttpPost("password-reset")]
     [AllowAnonymous]
     [EnableRateLimiting(AnonymousRateLimitPolicy)]

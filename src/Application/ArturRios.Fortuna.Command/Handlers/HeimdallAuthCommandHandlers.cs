@@ -239,6 +239,64 @@ public sealed class RegisterThroughApiCommandHandler(
 }
 
 /// <summary>
+///     Asks Heimdall whether a code would be accepted for Fortuna's scope now (UC-82 AF-02). The scope is always the
+///     configured one, whatever the caller sends. Heimdall answers <c>valid: false</c> alike for every cause and names
+///     no address; this passes on only that answer and the code's expiry.
+/// </summary>
+public sealed class CheckInvitationCodeThroughApiCommandHandler(
+    IHeimdallAuthGateway gateway,
+    HeimdallAuthOptions options)
+    : ICommandHandlerAsync<CheckInvitationCodeThroughApiCommand, CheckInvitationCodeThroughApiCommandOutput>
+{
+    public async Task<DataOutput<CheckInvitationCodeThroughApiCommandOutput?>> HandleAsync(
+        CheckInvitationCodeThroughApiCommand command,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await gateway.CheckInvitationCodeAsync(
+            command.Code.Trim(), options.ScopeId, cancellationToken);
+        if (result.Outcome != HeimdallAuthOutcome.Succeeded)
+        {
+            return LoginThroughApiCommandHandler.Failure<CheckInvitationCodeThroughApiCommandOutput>(
+                result, HeimdallAuthMessages.RequestRejected);
+        }
+
+        return DataOutput<CheckInvitationCodeThroughApiCommandOutput?>.New.WithData(new()
+        {
+            Valid = result.Data!.Valid,
+            ExpiresAt = result.Data.ExpiresAt
+        }).WithMessage(HeimdallAuthMessages.InvitationCodeChecked);
+    }
+}
+
+/// <summary>
+///     Looks up the registration mode of Fortuna's configured scope (UC-82 AF-03); the caller names none. The caller
+///     sends nothing to refuse, so anything that keeps Heimdall from naming the mode, but its rate limit, is answered
+///     as an unavailable identity service.
+/// </summary>
+public sealed class GetRegistrationModeThroughApiCommandHandler(
+    IHeimdallAuthGateway gateway,
+    HeimdallAuthOptions options)
+    : ICommandHandlerAsync<GetRegistrationModeThroughApiCommand, GetRegistrationModeThroughApiCommandOutput>
+{
+    public async Task<DataOutput<GetRegistrationModeThroughApiCommandOutput?>> HandleAsync(
+        GetRegistrationModeThroughApiCommand command,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await gateway.GetRegistrationModeAsync(options.ScopeId, cancellationToken);
+        if (result.Outcome != HeimdallAuthOutcome.Succeeded)
+        {
+            return LoginThroughApiCommandHandler.Failure<GetRegistrationModeThroughApiCommandOutput>(
+                result, HeimdallAuthMessages.ServiceUnavailable);
+        }
+
+        return DataOutput<GetRegistrationModeThroughApiCommandOutput?>.New.WithData(new()
+        {
+            Mode = result.Data!.Mode
+        }).WithMessage(HeimdallAuthMessages.RegistrationModeReturned);
+    }
+}
+
+/// <summary>
 ///     Forwards a challenge-token-authorized resend to Heimdall (UC-77). Answers the same way on
 ///     every path Heimdall can take — a valid challenge, an unknown one, a forged one, an expired
 ///     one, one naming a person with no email method, and one whose reissues are spent — because a

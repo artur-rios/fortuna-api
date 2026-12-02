@@ -47,6 +47,11 @@ public static class FortunaCommandsServiceCollectionExtensions
         services.AddAuditedCommandHandler<RegisterThroughApiCommand,
             RegisterThroughApiCommandOutput, RegisterThroughApiCommandHandler,
             RegisterThroughApiCommandValidator>();
+        services.AddAuditedCommandHandler<CheckInvitationCodeThroughApiCommand,
+            CheckInvitationCodeThroughApiCommandOutput, CheckInvitationCodeThroughApiCommandHandler,
+            CheckInvitationCodeThroughApiCommandValidator>();
+        services.AddScoped<ICommandHandlerAsync<GetRegistrationModeThroughApiCommand,
+            GetRegistrationModeThroughApiCommandOutput>, GetRegistrationModeThroughApiCommandHandler>();
         services.AddAuditedCommandHandler<ResetPasswordThroughApiCommand,
             ResetPasswordThroughApiCommandOutput, ResetPasswordThroughApiCommandHandler,
             ResetPasswordThroughApiCommandValidator>();

@@ -44,6 +44,27 @@ public sealed class RequestPasswordRecoveryThroughApiCommandOutput : CommandOutp
 /// </summary>
 public sealed class RegisterThroughApiCommandOutput : CommandOutput;
 
+/// <summary>
+///     Heimdall's answer to a code check, and nothing more: never an address, nor why a code is not valid, which
+///     Heimdall answers alike for every cause.
+/// </summary>
+public sealed class CheckInvitationCodeThroughApiCommandOutput : CommandOutput
+{
+    public bool Valid { get; set; }
+
+    /// <summary>When a valid code stops being accepted, in UTC; <c>null</c> for a code that is not valid.</summary>
+    public DateTime? ExpiresAt { get; set; }
+}
+
+/// <summary>
+///     <see cref="Mode" /> as Heimdall spells it: <c>Closed</c>, <c>InviteOnly</c>, <c>OpenWithInvites</c> or
+///     <c>OpenWithoutInvites</c>.
+/// </summary>
+public sealed class GetRegistrationModeThroughApiCommandOutput : CommandOutput
+{
+    public string Mode { get; set; } = string.Empty;
+}
+
 public sealed class ResetPasswordThroughApiCommandOutput : CommandOutput;
 
 public sealed class VerifyEmailThroughApiCommandOutput : CommandOutput;

@@ -531,8 +531,11 @@ public sealed class HeimdallAuthCommandHandlerTests
         Assert.DoesNotContain("ABCD-EFGH-JKMN", string.Join(' ', result.Errors), StringComparison.Ordinal);
     }
 
-    [UnitFact]
-    public async Task GivenNoCodeAndHeimdallNamesItsRefusal_WhenRegistering_ThenTheGenericRefusalIsKept()
+    [UnitTheory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task GivenNoCodeAndHeimdallNamesItsRefusal_WhenRegistering_ThenTheGenericRefusalIsKept(string? code)
     {
         var gateway = new StubGateway
         {
@@ -541,11 +544,13 @@ public sealed class HeimdallAuthCommandHandlerTests
         var handler = new RegisterThroughApiCommandHandler(gateway, new(ScopeId))
             .Validated(new RegisterThroughApiCommandValidator());
 
+        // A blank code is no code: Heimdall's refusal is not taken for an answer to one.
         var result = await handler.HandleAsync(new()
         {
             Name = "New Person",
             Email = "new@example.test",
-            Password = "a-long-secret"
+            Password = "a-long-secret",
+            InvitationCode = code
         });
 
         Assert.Equal([HeimdallAuthMessages.RequestRejected], result.Errors);
@@ -683,8 +688,12 @@ public sealed class HeimdallAuthCommandHandlerTests
         Assert.Equal([expected], result.Errors);
     }
 
-    [UnitFact]
-    public async Task GivenNoCodeAndHeimdallNamesItsRefusal_WhenSigningInWithGoogle_ThenTheGenericRefusalIsKept()
+    [UnitTheory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task GivenNoCodeAndHeimdallNamesItsRefusal_WhenSigningInWithGoogle_ThenTheGenericRefusalIsKept(
+        string? code)
     {
         var gateway = new StubGateway
         {
@@ -693,7 +702,8 @@ public sealed class HeimdallAuthCommandHandlerTests
         var handler = new GoogleSignInThroughApiCommandHandler(gateway, new(ScopeId))
             .Validated(new GoogleSignInThroughApiCommandValidator());
 
-        var result = await handler.HandleAsync(new() { IdToken = "google-id-token" });
+        // A blank code is no code: Heimdall's refusal is not taken for an answer to one.
+        var result = await handler.HandleAsync(new() { IdToken = "google-id-token", InvitationCode = code });
 
         Assert.Equal([HeimdallAuthMessages.AuthenticationRejected], result.Errors);
     }
@@ -723,6 +733,195 @@ public sealed class HeimdallAuthCommandHandlerTests
         {
             Assert.Equal([HeimdallAuthMessages.InvitationCodeTooLong], result.Errors);
         }
+    }
+
+    [UnitFact]
+    public async Task GivenACode_WhenChecked_ThenItIsSentTrimmedWithTheConfiguredScopeAndHeimdallsAnswerReturned()
+    {
+        var expiresAt = new DateTime(2026, 12, 9, 10, 30, 0, DateTimeKind.Utc);
+        var gateway = new StubGateway
+        {
+            CheckResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallInvitationCheckResult(true, expiresAt))
+        };
+        var handler = new CheckInvitationCodeThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new CheckInvitationCodeThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new() { Code = " ABCD-EFGH-JKMN " });
+
+        Assert.True(result.Success);
+        Assert.True(result.Data?.Valid);
+        Assert.Equal(expiresAt, result.Data?.ExpiresAt);
+        Assert.Equal([HeimdallAuthMessages.InvitationCodeChecked], result.Messages);
+        Assert.Equal(("ABCD-EFGH-JKMN", ScopeId), gateway.CheckRequest);
+    }
+
+    [UnitFact]
+    public async Task GivenACodeHeimdallWouldNotAccept_WhenChecked_ThenNotValidWithNoExpiryIsReturned()
+    {
+        var gateway = new StubGateway
+        {
+            CheckResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallInvitationCheckResult(false, null))
+        };
+        var handler = new CheckInvitationCodeThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new CheckInvitationCodeThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new() { Code = "ABCD-EFGH-JKMN" });
+
+        Assert.True(result.Success);
+        Assert.False(result.Data?.Valid);
+        Assert.Null(result.Data?.ExpiresAt);
+    }
+
+    [UnitFact]
+    public void GivenTheCheckOutput_WhenInspected_ThenItCarriesOnlyValidityAndExpiry()
+    {
+        // FR-ID-52: never an address, nor anything else Heimdall might know of the invitation.
+        var properties = typeof(CheckInvitationCodeThroughApiCommandOutput)
+            .GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+            .Select(property => property.Name)
+            .Order(StringComparer.Ordinal);
+
+        Assert.Equal(["ExpiresAt", "Valid"], properties);
+    }
+
+    [UnitTheory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task GivenNoCode_WhenChecked_ThenTheCodeIsRequiredAndHeimdallIsNotCalled(string? code)
+    {
+        var gateway = new StubGateway();
+        var handler = new CheckInvitationCodeThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new CheckInvitationCodeThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new() { Code = code! });
+
+        Assert.False(result.Success);
+        Assert.Equal([HeimdallAuthMessages.InvitationCodeRequired], result.Errors);
+        Assert.Equal(0, gateway.CheckCalls);
+    }
+
+    [UnitTheory]
+    [InlineData(64, true)]
+    [InlineData(65, false)]
+    public async Task GivenACodeOfSomeLength_WhenChecked_ThenOnlyOneOver64CharactersIsRefused(
+        int length, bool forwarded)
+    {
+        var gateway = new StubGateway
+        {
+            CheckResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallInvitationCheckResult(false, null))
+        };
+        var handler = new CheckInvitationCodeThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new CheckInvitationCodeThroughApiCommandValidator());
+        var code = new string('A', length);
+
+        var result = await handler.HandleAsync(new() { Code = $" {code} " });
+
+        Assert.Equal(forwarded, result.Success);
+        Assert.Equal(forwarded ? 1 : 0, gateway.CheckCalls);
+        if (!forwarded)
+        {
+            Assert.Equal([HeimdallAuthMessages.InvitationCodeTooLong], result.Errors);
+        }
+    }
+
+    [UnitTheory]
+    [InlineData(HeimdallAuthOutcome.Unavailable, HeimdallAuthMessages.ServiceUnavailable)]
+    [InlineData(HeimdallAuthOutcome.InvalidRequest, HeimdallAuthMessages.RequestRejected)]
+    [InlineData(HeimdallAuthOutcome.Rejected, HeimdallAuthMessages.RequestRejected)]
+    public async Task GivenHeimdallFails_WhenACodeIsChecked_ThenTheSafeMessageIsReturnedWithoutTheCode(
+        HeimdallAuthOutcome outcome, string expected)
+    {
+        var gateway = new StubGateway { CheckResult = new(outcome) };
+        var handler = new CheckInvitationCodeThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new CheckInvitationCodeThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new() { Code = "ABCD-EFGH-JKMN" });
+
+        Assert.Equal([expected], result.Errors);
+        Assert.Null(result.Data);
+        Assert.DoesNotContain("ABCD-EFGH-JKMN", string.Join(' ', result.Errors), StringComparison.Ordinal);
+    }
+
+    [UnitFact]
+    public async Task GivenHeimdallRateLimitsACheck_WhenACodeIsChecked_ThenTheMessageAndWaitAreRelayed()
+    {
+        var gateway = new StubGateway
+        {
+            CheckResult = new(HeimdallAuthOutcome.RateLimited)
+            {
+                Message = "Too many requests.",
+                RetryAfterSeconds = 29
+            }
+        };
+        var handler = new CheckInvitationCodeThroughApiCommandHandler(gateway, new(ScopeId))
+            .Validated(new CheckInvitationCodeThroughApiCommandValidator());
+
+        var result = await handler.HandleAsync(new() { Code = "ABCD-EFGH-JKMN" });
+
+        var relayed = Assert.IsAssignableFrom<IHeimdallRelayedRefusal>(result);
+        Assert.Equal(HeimdallAuthOutcome.RateLimited, relayed.Outcome);
+        Assert.Equal(29, relayed.RetryAfterSeconds);
+        Assert.Equal(["Too many requests."], result.Errors);
+    }
+
+    [UnitTheory]
+    [InlineData("Closed")]
+    [InlineData("InviteOnly")]
+    [InlineData("OpenWithInvites")]
+    [InlineData("OpenWithoutInvites")]
+    public async Task GivenAMode_WhenLookedUp_ThenTheConfiguredScopeIsAskedAndItsModeReturned(string mode)
+    {
+        var gateway = new StubGateway
+        {
+            ModeResult = new(HeimdallAuthOutcome.Succeeded, new HeimdallRegistrationModeResult(mode))
+        };
+        var handler = new GetRegistrationModeThroughApiCommandHandler(gateway, new(ScopeId));
+
+        var result = await handler.HandleAsync(new());
+
+        Assert.True(result.Success);
+        Assert.Equal(mode, result.Data?.Mode);
+        Assert.Equal([HeimdallAuthMessages.RegistrationModeReturned], result.Messages);
+        Assert.Equal(ScopeId, gateway.ModeScopeId);
+    }
+
+    [UnitTheory]
+    [InlineData(HeimdallAuthOutcome.Unavailable)]
+    [InlineData(HeimdallAuthOutcome.InvalidRequest)]
+    [InlineData(HeimdallAuthOutcome.Rejected)]
+    [InlineData(HeimdallAuthOutcome.NotFound)]
+    public async Task GivenHeimdallGivesNoMode_WhenLookedUp_ThenTheServiceIsUnavailable(HeimdallAuthOutcome outcome)
+    {
+        // The caller sent nothing to refuse: whatever kept Heimdall from naming Fortuna's mode is Fortuna's.
+        var gateway = new StubGateway { ModeResult = new(outcome) };
+        var handler = new GetRegistrationModeThroughApiCommandHandler(gateway, new(ScopeId));
+
+        var result = await handler.HandleAsync(new());
+
+        Assert.Equal([HeimdallAuthMessages.ServiceUnavailable], result.Errors);
+        Assert.Null(result.Data);
+    }
+
+    [UnitFact]
+    public async Task GivenHeimdallRateLimitsALookup_WhenTheModeIsLookedUp_ThenTheMessageAndWaitAreRelayed()
+    {
+        var gateway = new StubGateway
+        {
+            ModeResult = new(HeimdallAuthOutcome.RateLimited)
+            {
+                Message = "Too many requests.",
+                RetryAfterSeconds = 31
+            }
+        };
+        var handler = new GetRegistrationModeThroughApiCommandHandler(gateway, new(ScopeId));
+
+        var result = await handler.HandleAsync(new());
+
+        var relayed = Assert.IsAssignableFrom<IHeimdallRelayedRefusal>(result);
+        Assert.Equal(HeimdallAuthOutcome.RateLimited, relayed.Outcome);
+        Assert.Equal(31, relayed.RetryAfterSeconds);
+        Assert.Equal(["Too many requests."], result.Errors);
     }
 
     [UnitTheory]
@@ -935,6 +1134,13 @@ public sealed class HeimdallAuthCommandHandlerTests
         public string? RegisterInvitationCode { get; private set; }
         public int RegisterCalls { get; private set; }
         public string? GoogleInvitationCode { get; private set; }
+        public HeimdallAuthResult<HeimdallInvitationCheckResult> CheckResult { get; init; } =
+            new(HeimdallAuthOutcome.Rejected);
+        public (string Code, Guid ScopeId)? CheckRequest { get; private set; }
+        public int CheckCalls { get; private set; }
+        public HeimdallAuthResult<HeimdallRegistrationModeResult> ModeResult { get; init; } =
+            new(HeimdallAuthOutcome.Rejected);
+        public Guid? ModeScopeId { get; private set; }
 
         public Task<HeimdallAuthResult<HeimdallRegistrationResult>> RegisterAsync(
             string name, string email, string password, Guid scopeId, string? invitationCode,
@@ -1036,13 +1242,20 @@ public sealed class HeimdallAuthCommandHandlerTests
                 HeimdallAuthOutcome.Rejected));
 
         public Task<HeimdallAuthResult<HeimdallInvitationCheckResult>> CheckInvitationCodeAsync(
-            string code, Guid scopeId, CancellationToken cancellationToken) =>
-            Task.FromResult(new HeimdallAuthResult<HeimdallInvitationCheckResult>(
-                HeimdallAuthOutcome.Rejected));
+            string code, Guid scopeId, CancellationToken cancellationToken)
+        {
+            CheckCalls++;
+            CheckRequest = (code, scopeId);
+
+            return Task.FromResult(CheckResult);
+        }
 
         public Task<HeimdallAuthResult<HeimdallRegistrationModeResult>> GetRegistrationModeAsync(
-            Guid scopeId, CancellationToken cancellationToken) =>
-            Task.FromResult(new HeimdallAuthResult<HeimdallRegistrationModeResult>(
-                HeimdallAuthOutcome.Rejected));
+            Guid scopeId, CancellationToken cancellationToken)
+        {
+            ModeScopeId = scopeId;
+
+            return Task.FromResult(ModeResult);
+        }
     }
 }

@@ -21,7 +21,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   a code Heimdall refuses, whatever the cause, answers `400` with Heimdall's message ("This invitation code is not
   valid."); an address that already has an account answers `409` with Heimdall's message, and the code is not spent.
   A code over 64 characters is refused with `400` without calling Heimdall. A Google user who already has an account
-  signs in as before. The OpenAPI document lists the new field, `register`'s `201` and `google`'s `403`.
+  signs in as before. Two anonymous routes, rate-limited like sign-in, let a sign-up page prepare:
+  `POST /api/auth/invitations/check` `{ code }` answers `200` `{ valid, expiresAt }` (never an address; `valid: false`
+  alike for every cause), and `GET /api/auth/registration-mode` answers `200` `{ mode }`, one of `Closed`,
+  `InviteOnly`, `OpenWithInvites` or `OpenWithoutInvites`. Both ask about Fortuna's configured scope only; a `scopeId`
+  the caller adds is ignored. A missing, blank or over-64-character code is refused with `400` without calling
+  Heimdall; Heimdall's rate limit is relayed as `429` with its `Retry-After`, and an unreachable Heimdall (or one that
+  names no mode) answers `503`. The OpenAPI document lists the new field, `register`'s `201`, `google`'s `403` and
+  the two routes; the native core answers them, as every `/api/auth/**` route, as unavailable offline.
 
 ### Changed
 

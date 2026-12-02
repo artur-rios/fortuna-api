@@ -42,6 +42,9 @@ public static class HeimdallAuthMessages
     public const string AccountCreated = "Your account is ready. You can sign in now.";
 
     public const string InvitationCodeTooLong = "Invitation code must be at most 64 characters.";
+    public const string InvitationCodeRequired = "Invitation code is required.";
+    public const string InvitationCodeChecked = "Invitation code checked successfully.";
+    public const string RegistrationModeReturned = "Registration mode returned successfully.";
     public const string NameRequired = "Name is required.";
     public const string NameTooLong = "Name must be at most 200 characters.";
     public const string PasswordTooShort = "Password must be at least 8 characters.";
