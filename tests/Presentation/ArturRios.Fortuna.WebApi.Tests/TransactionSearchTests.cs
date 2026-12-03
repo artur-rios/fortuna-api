@@ -2,7 +2,6 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using ArturRios.Fortuna.Data.Configuration;
-using ArturRios.Fortuna.Data.Seeding;
 using ArturRios.Fortuna.Domain.Accounts;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Currencies;
@@ -18,7 +17,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
-using Testcontainers.PostgreSql;
 
 namespace ArturRios.Fortuna.WebApi.Tests;
 
@@ -26,7 +24,7 @@ public sealed class TransactionSearchTests : IAsyncLifetime
 {
     private const string Issuer = "heimdall-tests";
     private const string Audience = "fortuna-tests";
-    private readonly FreshDatabase database = new("postgres:17-alpine");
+    private readonly FreshDatabase database = new();
 
     [FunctionalFact]
     public async Task GivenOwnedForeignOrMissingTransaction_WhenRead_ThenIsolationAndDetailsAreReturned()
@@ -298,6 +296,44 @@ public sealed class TransactionSearchTests : IAsyncLifetime
     }
 
     [FunctionalFact]
+    public async Task GivenLiveAndDeletedTransactions_WhenSearchedDeletedOnly_ThenOnlyTheDeletedAreReturned()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = CreateFactory();
+        using var client = factory.CreateClient();
+        Authorize(client, subject, HeimdallRoles.User);
+        var account = await CreateAccountAsync(client, "Lifecycle", "BRL");
+        var categoryId = await SeedCategoryAsync(subject, "General");
+        var deleted = await RecordAsync(
+            client,
+            categoryId,
+            100m,
+            TransactionDirection.Expense,
+            Today,
+            "Deleted",
+            financialAccountId: account.Id);
+        await RecordAsync(
+            client,
+            categoryId,
+            20m,
+            TransactionDirection.Earning,
+            Today,
+            "Live",
+            financialAccountId: account.Id);
+        await SoftDeleteAsync(deleted.Id);
+
+        var deletedOnly = await client.GetFromJsonAsync<SearchEnvelope>(
+            "/api/transactions?DeletedOnly=true");
+
+        var listed = Assert.Single(deletedOnly!.Data!.Items);
+        Assert.Equal(deleted.Id, listed.Id);
+        Assert.True(listed.IsDeleted);
+        Assert.Equal(1, deletedOnly.Data.TotalItems);
+        // FR-RL-02: a deleted record never counts toward a total.
+        Assert.Empty(deletedOnly.Data.Totals.ByCurrency);
+    }
+
+    [FunctionalFact]
     public async Task GivenTransferRows_WhenSearched_ThenRowsAppearButTotalsExcludeThem()
     {
         var subject = Guid.NewGuid();
@@ -352,15 +388,9 @@ public sealed class TransactionSearchTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.Forbidden, administratorDetail.StatusCode);
     }
 
-    public async Task InitializeAsync()
-    {
-        await database.StartAsync();
-        await using var context = CreateContext();
-        await context.Database.MigrateAsync();
-        await new DatabaseSeeder(context).SeedAsync(CancellationToken.None);
-    }
+    public async ValueTask InitializeAsync() => await database.StartAsync();
 
-    public async Task DisposeAsync() => await database.DisposeAsync();
+    public async ValueTask DisposeAsync() => await database.DisposeAsync();
 
     private async Task<Guid> SeedCategoryAsync(Guid subject, string name)
     {

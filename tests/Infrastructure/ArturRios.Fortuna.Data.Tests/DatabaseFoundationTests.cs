@@ -1,33 +1,32 @@
 using System.Text.Json;
 using ArturRios.Fortuna.Data.Configuration;
-using ArturRios.Fortuna.Domain.Auditing;
 using ArturRios.Fortuna.Data.Currencies;
-using ArturRios.Fortuna.Data.Jobs;
 using ArturRios.Fortuna.Data.Ingestion;
+using ArturRios.Fortuna.Data.Jobs;
 using ArturRios.Fortuna.Data.Lifecycle;
 using ArturRios.Fortuna.Data.Seeding;
 using ArturRios.Fortuna.Data.Users;
-using ArturRios.Fortuna.Domain.Jobs;
+using ArturRios.Fortuna.Domain.Auditing;
 using ArturRios.Fortuna.Domain.Currencies;
 using ArturRios.Fortuna.Domain.Ingestion;
+using ArturRios.Fortuna.Domain.Jobs;
 using ArturRios.Fortuna.Domain.Transactions;
-using ArturRios.Fortuna.Shared.Currencies;
 using ArturRios.Fortuna.Domain.Users;
-using ArturRios.Fortuna.Shared.Users;
+using ArturRios.Fortuna.Shared.Currencies;
 using ArturRios.Fortuna.Shared.Ingestion;
+using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Util.Test.Attributes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
-using Testcontainers.PostgreSql;
 
 namespace ArturRios.Fortuna.Data.Tests;
 
 public sealed class DatabaseFoundationTests : IAsyncLifetime
 {
-    private readonly PostgreSqlContainer database = new PostgreSqlBuilder("postgres:17-alpine").Build();
+    private readonly PostgresTestDatabase database = new();
 
     [FunctionalFact]
     public async Task GivenEmptyDatabase_WhenMigrated_ThenFortunaSchemaAndFoundationTablesExist()
@@ -766,14 +765,9 @@ public sealed class DatabaseFoundationTests : IAsyncLifetime
         Assert.Equal(PostgresErrorCodes.RestrictViolation, exception.SqlState);
     }
 
-    public async Task InitializeAsync()
-    {
-        await database.StartAsync();
-        await using var context = CreateContext();
-        await context.Database.MigrateAsync();
-    }
+    public async ValueTask InitializeAsync() => await database.StartAsync();
 
-    public async Task DisposeAsync() => await database.DisposeAsync();
+    public async ValueTask DisposeAsync() => await database.DisposeAsync();
 
     private AppDbContext CreateContext()
     {

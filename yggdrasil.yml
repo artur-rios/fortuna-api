@@ -10,7 +10,7 @@
 
 checks:
   test:                                  # tests.yml / test: helper tests, build, unit and functional tests, coverage
-    image: mcr.microsoft.com/dotnet/sdk:10.0.402@sha256:747cbade5bfd918a175ac32f8f1d931edec2c7d0d5397a3de72eaef1ac1f66d2
+    image: mcr.microsoft.com/dotnet/sdk:10.0.404@sha256:8c6edfb26c85153f236d26efebd9ad349aec403583f343f201ee67838b23658d
     run: ci/test.sh
     docker: true                         # the functional tests start PostgreSQL with Testcontainers
     credentials:
@@ -19,16 +19,16 @@ checks:
     archive: "docs/coverage-report/**, **/TestResults/*.trx"   # the coverage report and test results, as the workflow uploaded them
 
   docker:                                # tests.yml / docker: the Dockerfile builds
-    image: docker:29.9.2-cli@sha256:5e6baf67325a79f64ed3bed6863954d5e05d0f3d4e57cbdb14809346814bbfdb
+    image: docker:29.10.1-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25
     run: ci/docker.sh
     docker: true                         # docker build, on the CI engine
 
   check:                                 # check-openapi.yml / check: the committed OpenAPI document is current
-    image: mcr.microsoft.com/dotnet/sdk:10.0.402@sha256:747cbade5bfd918a175ac32f8f1d931edec2c7d0d5397a3de72eaef1ac1f66d2
+    image: mcr.microsoft.com/dotnet/sdk:10.0.404@sha256:8c6edfb26c85153f236d26efebd9ad349aec403583f343f201ee67838b23658d
     run: ci/check.sh
 
   audit:                                 # audit.yml / audit: the native core against the RustSec advisories
-    image: rust:1.99.1-bookworm@sha256:48b7f435b8fc6378ce43b44f15e3a47fd8919b2825f835c39bd4bd3da50af5b8
+    image: rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
     run: ci/audit.sh
 
   # The image is the toolchain of Cargo.toml's rust-version (native/fortuna-core), and ci/native-msrv.sh fails when they
@@ -44,7 +44,7 @@ checks:
       - "ci/native-*.sh"
 
   native-build:                          # native-core.yml / build, Linux leg: fmt, clippy, tests, release build, header
-    image: rust:1.99.1-bookworm@sha256:48b7f435b8fc6378ce43b44f15e3a47fd8919b2825f835c39bd4bd3da50af5b8
+    image: rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
     run: ci/native-build.sh
     paths:                               # the same filter
       - "native/**"

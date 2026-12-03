@@ -162,7 +162,13 @@ know, at most once a minute.
 | FR-ID-46 | The system shall answer a registration identically whether or not the address is already registered |
 | FR-ID-47 | The system shall answer `403 Forbidden` when Heimdall reports the scope closed to self-registration, and shall otherwise map failures as UC-76 does |
 | FR-ID-48 | The system shall forward the optional sign-up password on email verification, shall never log, echo or store that confirmation password, and shall answer Heimdall's password-required and password-incorrect outcomes with 422 and 401 and their messages |
-| FR-ID-49 | When a Heimdall trusted caller key is configured, the system shall send it with the end user's address (IPv4-mapped addresses as IPv4) on every request it makes to Heimdall while serving a user's request, shall send neither otherwise, shall never log the key, and shall reject a configured key shorter than 32 characters or containing anything other than visible ASCII, or a comma, at startup without echoing it; the system shall group IPv6 clients by /64 in its own anonymous rate limiter; the system shall answer a Heimdall `429 Too Many Requests` with `429`, Heimdall's message and Heimdall's `Retry-After` when it is a whole number of seconds, and a Heimdall `409 Conflict` with `409` and Heimdall's message, using "Too many attempts. Wait a minute and try again." and "The identity request conflicts with the account's current state." when Heimdall's answer carries no message |
+| FR-ID-49 | When a Heimdall trusted caller key is configured, the system shall send it with the end user's address (IPv4-mapped addresses as IPv4) on every request it makes to Heimdall while serving a user's request, shall send neither otherwise, shall never log the key, and shall reject a configured key shorter than 32 characters or containing anything other than visible ASCII, or a comma, at startup without echoing it; the system shall group IPv6 clients by /64 in its own anonymous rate limiter; the system shall answer a Heimdall `429 Too Many Requests` with `429`, Heimdall's message and Heimdall's `Retry-After` when it is a whole number of seconds, and a Heimdall `409 Conflict` with `409` and Heimdall's message, except where FR-ID-54 answers `503`, using "Too many attempts. Wait a minute and try again." and "The identity request conflicts with the account's current state." when Heimdall's answer carries no message |
+| FR-ID-50 | The system shall accept an optional `invitationCode` on the anonymous register and Google sign-in routes, send it to Heimdall trimmed with the configured Fortuna scope identifier and ignore any scope identifier the caller supplies |
+| FR-ID-51 | The system shall answer a registration that carries an invitation code with `201 Created` and "Your account is ready. You can sign in now." when Heimdall creates the account, shall return no person identifier, and shall keep `202 Accepted` for a registration without a code, so a client can tell an account ready to sign in from one awaiting email confirmation |
+| FR-ID-52 | The system shall check an invitation code on an anonymous, rate-limited route and answer Heimdall's `{ valid, expiresAt }`, never an address, using the configured Fortuna scope |
+| FR-ID-53 | The system shall report the configured scope's registration mode on an anonymous, rate-limited route, answering Heimdall's `{ mode }` (`Closed`, `InviteOnly`, `OpenWithInvites` or `OpenWithoutInvites`) |
+| FR-ID-54 | The system shall relay Heimdall's invitation outcomes with their status and message: `403` "This scope accepts registrations by invitation only." for a codeless request to an `InviteOnly` scope, `400` "This invitation code is not valid." for a code that is not valid whatever the cause, and, for a password registration, `409` "This address already has an account. Sign in instead." with the code not spent; it shall answer a password registration to a closed scope as FR-ID-47 does and a malformed request with `400` without calling Heimdall. A Google sign-up with a code for an address already held shall answer Heimdall's `409` "A person with this email already exists." with the code not spent, and Google in a `Closed` scope, where Heimdall answers that Google sign-in is not available, `401` as UC-76 answers any refused Google sign-in. On the code check and the mode lookup, any Heimdall refusal but its rate limit shall answer `503` without Heimdall's text |
+| FR-ID-55 | The system shall never log, echo or store an invitation code, including when the upstream call fails |
 
 ### 3.2 Currency and Exchange Rates — `CU`
 
@@ -424,6 +430,7 @@ imported; the payment-option and regulatory pages are ignored by design.
 | FR-RL-09 | The system shall return to a user the audit entries concerning their own records |
 | FR-RL-10 | The system shall maintain a creation and a last-update timestamp on every entity |
 | FR-RL-11 | The system shall fix a record's owner at creation and reject any operation that would change it |
+| FR-RL-12 | The system shall list only the soft-deleted transactions, or only the soft-deleted financial accounts, of the acting user on request, so a client can show what is restorable without reading every live record |
 | FR-RL-12 | Account erasure shall remove every owned financial, classification, planning, ingestion, connection, attachment, export and background-job record in one explicit dependency-ordered transaction; any failure shall leave the account entirely intact |
 | FR-RL-13 | Audit entries shall identify an actor only by a random opaque subject reference held in a separate revocable mapping, and account erasure shall append its final non-identifying entry before destroying that mapping |
 
@@ -797,12 +804,14 @@ deliberately not generated. The native equivalents for health and local recovery
 | POST | `/api/local-accounts/recover` | Consume a recovery code to restore access — *anonymous* | FR-ID-12 |
 | POST | `/api/local-accounts/recovery-codes/regenerate` | Issue a new set of recovery codes | FR-ID-13 |
 | POST | `/api/auth/login` | Exchange email/password credentials for a token or two-factor challenge — *anonymous* | FR-ID-17, FR-ID-21 through FR-ID-24, FR-ID-49 |
-| POST | `/api/auth/google` | Exchange a Google ID token for a Heimdall token — *anonymous* | FR-ID-18, FR-ID-21 through FR-ID-24, FR-ID-49 |
+| POST | `/api/auth/google` | Exchange a Google ID token, with the optional invitation code, for a Heimdall token — *anonymous* | FR-ID-18, FR-ID-21 through FR-ID-24, FR-ID-49, FR-ID-50, FR-ID-54, FR-ID-55 |
 | POST | `/api/auth/2fa/verify` | Complete a two-factor challenge — *anonymous* | FR-ID-19, FR-ID-21 through FR-ID-24, FR-ID-49 |
 | POST | `/api/auth/2fa/challenge/resend` | Reissue an outstanding challenge's emailed code without disclosing whether it exists — *anonymous* | FR-ID-44, FR-ID-35, FR-ID-49 |
 | POST | `/api/auth/google/sign-out` | End the caller's Google-authenticated session | FR-ID-20, FR-ID-23, FR-ID-49 |
 | POST | `/api/auth/password-recovery` | Request password-recovery instructions without disclosing registration — *anonymous* | FR-ID-25, FR-ID-35, FR-ID-49 |
-| POST | `/api/auth/register` | Register a connected identity without disclosing whether the address is taken — *anonymous* | FR-ID-45 through FR-ID-47, FR-ID-49 |
+| POST | `/api/auth/register` | Register a connected identity without disclosing whether the address is taken, or with the optional invitation code create it at once — *anonymous* | FR-ID-45 through FR-ID-47, FR-ID-49, FR-ID-50, FR-ID-51, FR-ID-54, FR-ID-55 |
+| POST | `/api/auth/invitations/check` | Check an invitation code and report whether it is valid and when it expires — *anonymous* | FR-ID-52, FR-ID-49, FR-ID-55 |
+| GET | `/api/auth/registration-mode` | Report the configured scope's registration mode — *anonymous* | FR-ID-53, FR-ID-49 |
 | POST | `/api/auth/password-reset` | Set a new password with a reset token — *anonymous* | FR-ID-26, FR-ID-35, FR-ID-49 |
 | POST | `/api/auth/verify-email` | Verify an address with its token, or confirm a sign-up with the token and the optional `password` chosen at sign-up — *anonymous* | FR-ID-26, FR-ID-35, FR-ID-48, FR-ID-49 |
 | POST | `/api/auth/resend-verification` | Resend verification to the authenticated caller | FR-ID-27, FR-ID-33, FR-ID-49 |
@@ -826,7 +835,7 @@ deliberately not generated. The native equivalents for health and local recovery
 | Method | Path | Description | Requirement |
 | --- | --- | --- | --- |
 | POST | `/api/accounts` | Create a financial account | FR-AC-01 |
-| GET | `/api/accounts` | List with filter, sort and pagination | FR-AC-05 |
+| GET | `/api/accounts` | List with filter, sort and pagination; `DeletedOnly` lists only the soft-deleted | FR-AC-05, FR-RL-12 |
 | GET | `/api/accounts/{id}` | Retrieve one | FR-AC-04 |
 | GET | `/api/accounts/{id}/balance` | The derived balance | FR-AC-07 |
 | PUT | `/api/accounts/{id}` | Update name, institution and type | FR-AC-06 |
@@ -867,7 +876,7 @@ deliberately not generated. The native equivalents for health and local recovery
 | Method | Path | Description | Requirement |
 | --- | --- | --- | --- |
 | POST | `/api/transactions` | Record an expense or earning | FR-TX-01 |
-| GET | `/api/transactions` | Search, filter, sort and paginate | FR-TX-10, FR-TX-11 |
+| GET | `/api/transactions` | Search, filter, sort and paginate; `DeletedOnly` lists only the soft-deleted | FR-TX-10, FR-TX-11, FR-RL-12 |
 | GET | `/api/transactions/{id}` | Retrieve one | FR-TX-09 |
 | PUT | `/api/transactions/{id}` | Update | FR-TX-12 |
 | DELETE | `/api/transactions/{id}` · `/hard` · `POST /restore` | Lifecycle | FR-TX-26 |
@@ -1088,7 +1097,7 @@ outcome and time; deleting the mapping makes all retained entries unlinkable.
 | F-14 Export and data portability | FR-EX-01 through FR-EX-15 |
 | F-15 Attachments | FR-AT-01 through FR-AT-11 |
 | F-16 Budgets and goals | FR-PL-01 through FR-PL-07 |
-| F-17 Identity and isolation | FR-ID-01 through FR-ID-08, FR-ID-16 through FR-ID-49 |
+| F-17 Identity and isolation | FR-ID-01 through FR-ID-08, FR-ID-16 through FR-ID-55 |
 | F-18 Desktop offline account | FR-ID-09 through FR-ID-15 |
 | F-19 Asynchronous operations | FR-IM-03, FR-IM-04, FR-IM-05, FR-IM-21, FR-IM-22, FR-CU-05, FR-EX-04, FR-EX-09 |
 | F-20 Two-stage deletion, account erasure and audit | FR-RL-01 through FR-RL-13, FR-IM-23 |

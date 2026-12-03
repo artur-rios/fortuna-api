@@ -16,8 +16,9 @@ Alternative flows are numbered `AF-01` upward **within** each use case, restarti
 Three conventions hold across every use case and are therefore not repeated in each one:
 
 - **Authentication.** Every use case except UC-03, UC-04, UC-05, UC-76's explicitly anonymous
-  exchanges, UC-81's registration, and UC-77's recovery, reset and verification exchanges requires a valid token
-  (`FR-ID-01`, `FR-ID-03`). A request without one is refused with `401 Unauthorized`.
+  exchanges, UC-81's and UC-82's registration, and UC-77's recovery, reset and verification
+  exchanges requires a valid token (`FR-ID-01`, `FR-ID-03`). A request without one is refused with
+  `401 Unauthorized`.
 - **Isolation.** Every use case operates on the acting user's own records (`FR-ID-07`). A request
   naming a record owned by somebody else is refused with `404 Not Found` — the same response as for
   a record that does not exist (`FR-ID-08`), so that no response reveals what another user holds.
@@ -38,7 +39,7 @@ Three conventions hold across every use case and are therefore not repeated in e
 | **Local Account Holder** | The same authority, on a desktop installation authenticated by a Fortuna-owned local account rather than by Heimdall. Wherever a use case says "Account Owner", a Local Account Holder may act identically — except where a network source is required. |
 | **Instance Administrator** | Operates a shared deployment. Configures the instance and reads operational status; appears in these use cases only as the actor a domain request is **refused** for. |
 | **Fortuna Client** | The Flutter application. The caller through which every human actor acts. |
-| **Heimdall API** | External. Exchanges credentials, issues tokens and manages the connected identity through UC-76, UC-77 and UC-81. Tokens are then validated locally by Fortuna on domain request paths. |
+| **Heimdall API** | External. Exchanges credentials, issues tokens and manages the connected identity through UC-76, UC-77, UC-81 and UC-82. Tokens are then validated locally by Fortuna on domain request paths. |
 | **Pluggy** | External. The open-banking aggregator synchronization pulls from. |
 | **Banco Central do Brasil (PTAX)** | External. Publishes the exchange rates the rate synchronization job fetches. |
 | **Job Runner** | Internal. Executes accepted jobs off the request thread; the actor of the flows that no human triggers directly. |
@@ -53,7 +54,7 @@ graph LR
     end
 
     subgraph Identity
-        UC01[UC-01 … UC-06, UC-76 … UC-81<br/>Token access, profile,<br/>credentials and data rights]
+        UC01[UC-01 … UC-06, UC-76 … UC-82<br/>Token access, profile,<br/>credentials and data rights]
     end
 
     subgraph Currency
@@ -132,7 +133,7 @@ graph LR
 | UC-67 … UC-73 | HTTP only (native `501`). Tables, aggregations, drill-down, net position, projections and data-set exports are not computed natively. |
 | UC-74 | HTTP + native read. Natively it returns only the export jobs earlier versions accepted without rendering, reported as failed with the reason. |
 | UC-75 | HTTP + native through transport-specific health functions: anonymous `GET /healthcheck` identifies `Fortuna API` and its published `v1` contract without probing dependencies; `fortuna_health` reports the in-process native boundary. |
-| UC-76 … UC-77, UC-81 | HTTP only. Connected authentication and credential management require Heimdall and have no offline export. |
+| UC-76 … UC-77, UC-81, UC-82 | HTTP only. Connected authentication and credential management require Heimdall and have no offline export. |
 | UC-78 | HTTP + native owner erasure. The administrator route is HTTP-only because an offline installation has no instance administrator. |
 | UC-79 | HTTP + native. Each transport owns its persistence and archive implementation; both return an owner-scoped asynchronous job and a complete, expiring ZIP without credentials or tokens. |
 | UC-80 | HTTP only. Consent governs the hosted Pluggy processor. Native has no external processor, reports the route family unavailable, and leaves manual entry ungated. |
@@ -496,7 +497,7 @@ probe an operation that is not available offline.
 | **Description** | Retrieve one account, or list them with filtering, sorting and pagination |
 | **Preconditions** | The request is authenticated |
 | **Postconditions** | None; the operation is read-only |
-| **Requirements** | FR-AC-04, FR-AC-05 |
+| **Requirements** | FR-AC-04, FR-AC-05, FR-RL-12 |
 
 **Main Flow**
 
@@ -513,6 +514,7 @@ probe an operation that is not available offline.
 | AF-02 | The identifier matches an account owned by another user | `404 Not Found` — the same response |
 | AF-03 | An unsupported sort field or filter is supplied | `400 Bad Request` naming the field |
 | AF-04 | The page size exceeds the configured maximum | It is clamped to the maximum and the applied value is reported |
+| AF-05 | Only the soft-deleted accounts are requested (`DeletedOnly`) | Only those are returned, each marked deleted, whatever `IncludeDeleted` says |
 
 ---
 
@@ -1074,7 +1076,7 @@ probe an operation that is not available offline.
 | **Description** | Find transactions by any combination of criteria, shaped for a spreadsheet-style grid |
 | **Preconditions** | The request is authenticated |
 | **Postconditions** | None; the operation is read-only |
-| **Requirements** | FR-TX-09, FR-TX-10, FR-TX-11 |
+| **Requirements** | FR-TX-09, FR-TX-10, FR-TX-11, FR-RL-12 |
 
 **Main Flow**
 
@@ -1092,6 +1094,7 @@ probe an operation that is not available offline.
 | AF-03 | An unsupported sort field or filter is supplied | `400 Bad Request` naming it |
 | AF-04 | The matched set spans several currencies | Totals are returned per currency unless a display currency is requested, in which case UC-10 applies |
 | AF-05 | Soft-deleted transactions are explicitly requested | They are returned, each marked deleted, and excluded from the totals |
+| AF-06 | Only the soft-deleted transactions are requested (`DeletedOnly`) | Only those whose own record is deleted are returned, whatever `IncludeDeleted` says; the totals stay empty, since no deleted record counts toward one |
 
 ---
 
@@ -2673,7 +2676,7 @@ for it.
 | **Name** | Register through the Fortuna API |
 | **Actors** | Anonymous Fortuna Client, Heimdall API |
 | **Description** | Create a connected identity in Fortuna's Heimdall scope without an administrator |
-| **Preconditions** | The Heimdall base address and Fortuna scope public identifier are configured; the scope has opened self-registration in Heimdall (Heimdall UC-47) |
+| **Preconditions** | The Heimdall base address and Fortuna scope public identifier are configured; the scope's registration mode opens self-registration in Heimdall (`OpenWithInvites` or `OpenWithoutInvites`; Heimdall UC-47) |
 | **Postconditions** | Heimdall holds a pending registration, or has told the address's holder of the attempt; no account exists until the holder confirms with the password chosen at sign-up. Fortuna state is unchanged until the confirmed identity's first authenticated request provisions its profile |
 | **Requirements** | FR-ID-45 through FR-ID-49 |
 
@@ -2693,7 +2696,7 @@ for it.
 | ID | Condition | Outcome |
 | --- | --- | --- |
 | AF-01 | The address is already registered | `202 Accepted` with the same message as a free address |
-| AF-02 | The scope does not accept self-registration | `403 Forbidden` with a message that names no address |
+| AF-02 | The scope does not accept self-registration without a code: `Closed`, or `InviteOnly`, which UC-82 serves | `403 Forbidden` with a message that names no address; for `InviteOnly` the message tells the client to ask for a code (UC-82 AF-05) |
 | AF-03 | A request is malformed | `400 Bad Request`, and Heimdall is not called |
 | AF-04 | Heimdall is unreachable or returns a server error | `503 Service Unavailable`; upstream details are not returned |
 | AF-05 | The confirmation carries no password | `422 Unprocessable Entity`: "Enter the password you chose when you signed up to finish creating your account." |
@@ -2715,6 +2718,57 @@ remains, and once it is spent Heimdall's `429` is answered `429` with Heimdall's
 answers `/api/auth/**` as unavailable offline, which already covers this route. The confirmation password
 is forwarded to Heimdall and is never logged, echoed or stored; a plain verification token (UC-77) ignores
 it.
+
+---
+
+### UC-82: Sign Up by Invitation through the Fortuna API
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-82 |
+| **Name** | Sign Up by Invitation through the Fortuna API |
+| **Actors** | Anonymous Fortuna Client, Heimdall API |
+| **Description** | Create a connected identity in Fortuna's Heimdall scope with an invitation code mailed to the address, by password or by Google, and let a sign-up page learn whether to ask for a code |
+| **Preconditions** | The Heimdall base address and Fortuna scope public identifier are configured; the scope's registration mode accepts invitations in Heimdall (`InviteOnly` or `OpenWithInvites`; Heimdall UC-68) |
+| **Postconditions** | With a valid code, Heimdall holds a verified account and has spent the code; the holder can sign in at once through UC-76. Fortuna state is unchanged until that identity's first authenticated request provisions its profile. A refused request spends no code |
+| **Requirements** | FR-ID-49 through FR-ID-55 |
+
+**Main Flow**
+
+1. An anonymous caller sends a name, an email address, a password and the invitation code, typed or taken
+   from the emailed link, to `POST /api/auth/register`; Fortuna rate-limits the request.
+2. Fortuna validates the request with Heimdall's field rules, trims the code and attaches the configured
+   scope. A caller-supplied scope identifier is ignored.
+3. Fortuna forwards the request to Heimdall, which creates the account verified and spends the code.
+4. Fortuna answers `201 Created` with "Your account is ready. You can sign in now." and no person
+   identifier, so a client tells it from UC-81's `202 Accepted` ("check your email"). The holder signs in
+   through UC-76, and the first authenticated request provisions the Fortuna profile.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | A caller signs up with Google: `POST /api/auth/google` carries the optional `invitationCode` | Fortuna forwards it with the ID token as UC-76 does and answers as UC-76 does; a first sign-in to an `InviteOnly` scope needs the code mailed to the Google account's address (AF-05), and a code that creates the account is spent with it. A Google user who already has an account signs in as before, and a code given then is ignored |
+| AF-02 | A client checks a code: `POST /api/auth/invitations/check` with the code | `200 OK` with `{ valid, expiresAt }`, never an address; an invalid code answers `valid: false` as Heimdall does. Heimdall refuses no code it is asked about, so any refusal from it but its rate limit (AF-10) means Fortuna, or a proxy in front of Heimdall, is misconfigured: `503 Service Unavailable` without Heimdall's text. `400` is Fortuna's own answer to a missing, blank or over-64-character code (AF-08) |
+| AF-03 | A client looks up the mode: `GET /api/auth/registration-mode` | `200 OK` with `{ mode }`, one of `Closed`, `InviteOnly`, `OpenWithInvites` or `OpenWithoutInvites`, for Fortuna's configured scope; the route takes no scope identifier. The caller sends nothing to refuse, so any refusal from Heimdall but its rate limit (AF-10), or a mode it names otherwise, is `503 Service Unavailable` |
+| AF-04 | The code is not valid for any cause Heimdall reports: malformed, unknown, used, revoked, expired, exhausted, for another address or scope, or given to a scope that takes no invitations (`OpenWithoutInvites`) | `400 Bad Request` with Heimdall's message: "This invitation code is not valid." One answer for every cause; no address is revealed and nothing is created |
+| AF-05 | The scope is `InviteOnly` and a sign-up carries no code (a Google user who already has an account signs in as before, AF-01) | `403 Forbidden` with Heimdall's message: "This scope accepts registrations by invitation only." |
+| AF-06 | The address already has an account in the scope | Password registration: `409 Conflict` with Heimdall's message: "This address already has an account. Sign in instead."; the code is not spent. Google sign-up (AF-01): `409 Conflict` with Heimdall's message "A person with this email already exists.", and the code is not spent either |
+| AF-07 | The scope is `Closed` | Password registration: `403 Forbidden` as UC-81 AF-02; the code is not looked at. Google: a `Closed` scope cannot have Google sign-in on (Heimdall FR-RI-03), so Heimdall answers that Google sign-in is not available, which Fortuna answers `401 Unauthorized` "The supplied authentication credentials are invalid." as UC-76 answers any refused Google sign-in |
+| AF-08 | A request is malformed | `400 Bad Request`, and Heimdall is not called |
+| AF-09 | Heimdall is unreachable or returns a server error | `503 Service Unavailable`; upstream details are not returned |
+| AF-10 | Heimdall's own rate limit is spent | `429 Too Many Requests` as UC-81 AF-08 |
+
+UC-82's routes are anonymous and send the trusted-caller headers (FR-ID-49) as every relay does. They draw on
+the one `AuthAnonymous` budget that every anonymous auth route shares (sign-in, Google, two-factor
+verification and its resend, password recovery and reset, email verification, registration, the local
+account's sign-in and recovery, and these two): ten requests per client address per minute, a fixed window
+with no queue, beyond which Fortuna answers `429` without calling Heimdall. A sign-up page therefore reads
+the mode once and checks a code only on demand (when the field is left or the form is sent), never per
+keystroke, or the checks spend the attempts the sign-up itself needs. The invitation code is
+forwarded to Heimdall trimmed, Heimdall canonicalises it, and Fortuna never logs, echoes or stores it,
+including when the upstream call fails. The native core answers `/api/auth/**` as unavailable offline,
+which already covers these routes.
 
 ---
 
@@ -2802,6 +2856,7 @@ it.
 | UC-79: Export All Personal Data | FR-EX-09 through FR-EX-15 |
 | UC-80: Record Processing Consent | FR-ID-38 through FR-ID-43 |
 | UC-81: Register through the Fortuna API | FR-ID-45 through FR-ID-49 |
+| UC-82: Sign Up by Invitation through the Fortuna API | FR-ID-49 through FR-ID-55 |
 
 Every `FR-<AREA>-xx` defined in [System Requirements §3](System%20Requirements%20Document.md)
 appears at least once above. The platform requirements `IR-xx` and the health check requirements

@@ -7,6 +7,191 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.3.0] - 2026-12-02
+
+### Added
+
+- `GET /api/transactions` and `GET /api/accounts` take an optional `DeletedOnly` query parameter (FR-RL-12). When it
+  is `true`, only the soft-deleted records are returned, whatever `IncludeDeleted` says, so a client can list what is
+  restorable without reading every live record. A transaction is listed when its own record is deleted; the search
+  totals stay empty for such a page. The desktop native core honours it on the same two routes.
+- UC-82 (#279): `POST /api/auth/register` and `POST /api/auth/google` take an optional `invitationCode`, the Heimdall
+  invitation mailed to the address. It is sent to Heimdall trimmed, with the configured scope (a blank one is no code),
+  and is never logged, echoed or stored. A code that creates the account answers `201` "Your account is ready. You can
+  sign in now." with no person identifier, so a client tells it from the codeless `202` ("check your email"). A
+  sign-up without a code to an `InviteOnly` scope answers `403` "This scope accepts registrations by invitation only.";
+  a code Heimdall refuses, whatever the cause, answers `400` with Heimdall's message ("This invitation code is not
+  valid."). A password registration for an address that already has an account answers `409` "This address already
+  has an account. Sign in instead.", and the code is not spent; a Google sign-up for one answers `409` "A person with
+  this email already exists.", and Google in a `Closed` scope answers `401` as any refused Google sign-in does.
+  A code over 64 characters is refused with `400` without calling Heimdall. A Google user who already has an account
+  signs in as before. Two anonymous routes let a sign-up page prepare:
+  `POST /api/auth/invitations/check` `{ code }` answers `200` `{ valid, expiresAt }` (never an address; `valid: false`
+  alike for every cause), and `GET /api/auth/registration-mode` answers `200` `{ mode }`, one of `Closed`,
+  `InviteOnly`, `OpenWithInvites` or `OpenWithoutInvites`. Both ask about Fortuna's configured scope only; a `scopeId`
+  the caller adds is ignored. A missing, blank or over-64-character code is refused with `400` without calling
+  Heimdall; Heimdall's rate limit is relayed as `429` with its `Retry-After`, and any other refusal by Heimdall, which
+  refuses no code it is asked about, answers `503`, as an unreachable Heimdall does. Both share the one budget of
+  every anonymous auth route, ten requests a minute per client address, so a client reads the mode once and checks a
+  code on demand, not per keystroke. The OpenAPI document lists the new field, `register`'s `201`, `google`'s `403`
+  and the two routes, with `mode` a non-null string limited to the four names; the native core answers them, as every
+  `/api/auth/**` route, as unavailable offline.
+
+### Changed
+
+- The tests run on xUnit v3: `xunit` 2.9.3 → `xunit.v3.mtp-off` 4.0.3 and `ArturRios.Util.Test` 4.0.0 → 5.0.1, the
+  release built on xUnit v3. The `mtp-off` flavour runs through VSTest, so `dotnet test`, its `Category` filters and
+  the `.trx` logger work as before. Test-only; the HTTP API, the OpenAPI document and the native core are unchanged.
+- The `ArturRios.*` packages are on their newest releases: `ArturRios.Util.WebApi` 5.2.0 → 6.0.0, `ArturRios.Util.Test`
+  5.0.1 → 6.0.0 (test-only), `ArturRios.Data.PostgreSql` 4.0.0 → 4.0.1, `ArturRios.Data.Relational.Core` 5.0.1 →
+  5.0.2, `ArturRios.Jwt` 1.4.1 → 1.4.2, `ArturRios.Mediator` 2.0.1 → 2.0.2 and `ArturRios.Util` 2.2.0 → 2.2.1.
+  `Swashbuckle.AspNetCore` and the `swashbuckle.aspnetcore.cli` tool move from 10.3.1 to 11.0.1, on `Microsoft.OpenApi`
+  3.11.0; the document is still OpenAPI 3.0.4 and `EnumNamesSchemaFilter` still publishes `x-enum-varnames`.
+  `ArturRios.Configuration` comes in at 2.0.0 (it was 1.2.0) through `ArturRios.Util.WebApi`; Fortuna loads no `.env`
+  file through it, so its `.env` precedence change does not apply. These packages also bring `ArturRios.Output` 3.3.1
+  (it was 3.2.0), whose `PaginatedOutput` carries `nextPageToken` and `hasNextPage`: every paginated response now
+  includes `"nextPageToken": null` and `"hasNextPage": false` next to the existing page fields, and the OpenAPI
+  document lists both on each `*PaginatedOutput` schema. The change is additive; no existing field changes.
+- The OpenAPI document is now OpenAPI 3.1 (`3.1.2`), both `docs/openapi/fortuna.json` and the one Swagger serves at
+  `/swagger/v1/swagger.json`. Nullable fields use 3.1's `null` type, since 3.0's `nullable: true` beside a reference
+  was read by client generators such as swagger_parser 2 as never `null`: a nullable scalar or array is
+  `"type": ["null", "string"]` (`"array"`, `"integer"`, ...), and a nullable reference, such as every envelope's
+  `data`, is `anyOf` over the `$ref` and `{"type": "null"}`. The `nullable` keyword is gone. JSON request bodies list
+  `application/json` first, then `text/json` and `application/*+json` (the document used to sort them, putting
+  `application/*+json` first, which a generator then sent); responses list their media types in the API's order, too.
+  The enum names (`x-enum-varnames`) stay on the enum's own schema, not repeated beside each reference to it. Nothing
+  changes on the wire: paths, statuses, bodies, the media types the API accepts and the JSON it answers are as
+  before. The desktop native core reads the 3.1 forms, and its responses are unchanged.
+
+### Fixed
+
+- A JSON request body that the server refuses as it reads it is now answered as the client's mistake, with
+  Kestrel's own status, instead of `500`. This changes the wire on every operation that takes a JSON body. The
+  answer is the usual `DataOutput` envelope, as `application/json`, with a message that says what was wrong:
+  - `413` for a body over the size limit ("The request body is larger than the server accepts.");
+  - `408` for a body that arrived too slowly ("The request body arrived too slowly.");
+  - `400` for a malformed or badly chunked body ("The request could not be read: it is malformed or
+    incomplete.").
+
+  The server logs these as warnings without a stack trace, no longer as unhandled exceptions. Every other
+  unexpected failure is still the generic `500`.
+
+  The three upload routes are unchanged: a form the server cannot read is still a `400` from model binding,
+  naming the cause. The OpenAPI document lists `413`, `408` and `400` with the envelope on the JSON-body
+  operations, and their `500` no longer mentions body refusals. A generated client is unchanged.
+- The OpenAPI document leaves no status a client can receive unstated. Nothing changes on the wire, and the
+  desktop native core and a generated client are unchanged.
+  - **Kestrel's own refusals.** Every operation lists `408`, `414`, `431` and `505`, and its `400` says it can come
+    from Kestrel too. Kestrel answers a malformed or slow request line or header, one over its limits, or an HTTP
+    version it does not speak itself, with no body, before the API sees the request.
+  - **Request bodies.** A `[FromBody]` body Kestrel refuses as it is read (over 30,000,000 bytes, too slow, badly
+    chunked) reaches the exception handler, so its `500` says so; Kestrel's own `413`, `408` and `400` never
+    arrive. On the three upload routes, a form Kestrel refuses fails model binding with a `400` that names the
+    cause. A body cut short ends the connection with no answer.
+  - **The `500`.** It says that a failure escaping the exception handler itself is Kestrel's `500` with no body.
+  - **Traefik.** Every operation lists Traefik's `502` (the API is unreachable, or the connection was refused or
+    reset) and `504` (no connection in time), as the `text/plain` reason phrase Traefik sends.
+  - **Unknown query parameters.** The `400` of the 11 operations under `[AllowedQuery]` names that refusal too.
+  - **Shared helpers.** A handler's statuses no longer include those of another handler it borrows a helper from,
+    only the helper's: `401` is no longer a handler answer on seven `/api/auth/*` routes.
+  - **`info.description`** states what no response can say:
+    - handler statuses are an upper bound;
+    - the failures that end the connection with no answer;
+    - Cloudflare's own pages in environments behind it;
+    - the Development exception page;
+    - the 404 and 405 outside the operations.
+- The OpenAPI document lists, for each operation, only the error statuses its own handler can answer. Before, it
+  listed every status any map of the operation's controller held, the shared map's included. As a result, nearly
+  every operation listed `404`, `409` and `503`; `GET /api/tags`, for one, listed `503` for a storage failure it
+  cannot meet. Now `scripts/error_responses.py` reads from the source the messages each action, its handler, the
+  input's validator and the code they reach name, and keeps them in `OpenApi/handler-messages.json`. The document
+  looks those messages up in the status map the action really resolves with. A handler that relays a Heimdall
+  refusal keeps the relayed outcome's status (`409`, `429` with `Retry-After`). `400` stays on every operation.
+  Across the 145 operations:
+  - `503` is now listed by 40 operations (it was 144), `409` by 65 (143), `404` by 128 (143), `403` by 123 (144)
+    and `422` by 1 (15).
+  - Where only `[RoleRequirement]` still answers `403`, that response is documented as the `ProcessOutput` it
+    sends.
+  - A `401` or `500` that no handler answers lost the handler's body or media type.
+  - The pipeline's responses (binding, authentication, roles, `415`, `429`, `500`, ranges) are as before.
+  - Nothing changes on the wire, and the desktop native core is unchanged.
+- The OpenAPI document lists the error responses every operation can give, each with the body, media type and
+  headers the API really sends. Before, it listed only the success statuses, apart from the detailed health check's
+  `503` and a few on `POST /api/auth/register` and `/api/auth/verify-email`.
+  - **Handler refusals** come from the status map the action resolves its handler's output with: each operation
+    lists the statuses its own handler's messages map to (see the next entry), and `400` for a failure no map
+    holds, with the action's own envelope and a null `data`.
+  - **Model binding:** `400` with `DataOutput<object?>`, whose `errors` names the field, wherever a body, form or
+    query value is bound. Also the upload limit's `400` on the upload routes.
+  - **Authentication and roles:** `401` with no body on every operation. Off the `[AllowAnonymous]` routes it
+    carries `WWW-Authenticate: Bearer`. `403` with a `ProcessOutput` under `[RoleRequirement]`, and a `403` as
+    problem details (`application/problem+json`) on the installation-administrator routes
+    (`POST /api/exchange-rates`, `/api/exchange-rates/sync`).
+  - **Unsupported bodies:** `415` as problem details on every `[FromBody]` route. On the three
+    `multipart/form-data` upload routes it has no body.
+  - **Rate limiting:** `429` with no body and no `Retry-After` on the rate-limited authentication routes. Where
+    `AuthController` relays Heimdall's refusal, its `429` has the envelope and Heimdall's `Retry-After`.
+  - **Unexpected failures:** `500`, as `application/json` only, on every operation.
+  - **Schemas:** each error schema accepts every body that is really written under it. A `ProcessOutput`, or an
+    envelope with `"data": null`, validates against the action's envelope despite `additionalProperties: false`.
+    `ProcessOutput` and `ProblemDetails` are new schemas.
+  - **Ranges:** the three file routes that serve ranges (`GET /api/attachments/{id}`, `/api/exports/{id}`,
+    `/api/me/data-export/{jobId}`) list `206 Partial Content`, with the file's media types and `Content-Range`. They
+    also list `416 Range Not Satisfiable` with no body and `Content-Range: bytes */<length>`. Each file response
+    lists `Content-Disposition`, and the ranged ones list `Accept-Ranges`.
+  - **`text/plain`:** it is no longer listed beside every JSON response. The API never sends it: an envelope asked
+    for as `text/plain` comes back as `application/json`.
+  - **No change outside the document:** nothing changes on the wire. The desktop native core's operation table is
+    unchanged byte for byte, and so are its C header and its responses. A generated client's methods do not change.
+- The OpenAPI document describes the routes that answer a file as files: each lists, on its `200`, the media types
+  the file is really sent as, each `type: string, format: binary`. `POST /api/exports` sent a small export straight
+  away but documented it as a binary string under `application/json`, `text/json` and `text/plain`; it now lists
+  `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`, `application/pdf` and `text/csv`, and keeps
+  the `202` envelope of a queued export. `GET /api/exports/{id}` answers the export's record (JSON) until it is
+  completed and the file after; it documented only the record and now lists the same three file types beside it.
+  `GET /api/me/data-export/{jobId}` likewise lists `application/zip` beside its report, and
+  `GET /api/attachments/{id}`, which documented no body at all, lists `application/pdf`, `image/jpeg` and
+  `image/png`, the types `FORTUNA_UPLOAD_ALLOWED_CONTENT_TYPES` allows by default. A generated client reads the
+  attachment and the direct export as bytes; the record and report reads are unchanged. Nothing changes on the
+  wire, and the desktop native core's responses do not change either.
+- The desktop native core keeps the fields an update may not change, as the HTTP API does (UC-13, UC-32 AF-03,
+  BR-08, NFR-28). On `PUT /api/accounts/{id}` these are `ownerId`, `currencyCode` and `openingBalance`. On
+  `/credit-cards/{id}` and `/investments/{id}` it is `currencyCode`. On `/transactions/{id}` these are
+  `financialAccountId`, `creditCardId`, `currencyCode` and `ownerId`, and on `/recurring-transactions/{id}` it is
+  `ownerId`. Before, the core merged the whole body into the stored record, so a client that writes every key
+  cleared those values offline: an account lost its currency and opening balance, and a transaction lost its account.
+  A value could also change them, where the HTTP API answers `400`. Now a null or absent key leaves the stored value
+  as it is. A value is refused with `400` and the HTTP validator's message, and nothing is written. The HTTP API and
+  the OpenAPI document are unchanged.
+- The OpenAPI document (`docs/openapi/fortuna.json`) now describes what the API answers, so a client generated from it
+  accepts real responses. Nothing changes on the wire: statuses, bodies and JSON are as before.
+  - **Success statuses.** Creates declare `201 Created` (`POST /api/accounts`, `/budgets`, `/categories`,
+    `/connections`, `/credit-cards`, `/goals`, `/installment-plans`, `/investments`, `/local-accounts`,
+    `/recurring-transactions`, `/tags`, `/transactions`, `/transactions/{id}/attachments`, `/transfers`) and queued
+    work declares `202 Accepted` (`POST /api/connections/{id}/sync`, `/import-jobs/{id}/retry`, `/imports/excel`,
+    `/imports/pdf`) instead of `200`. `POST /api/counterparties` declares `201` for a new counterparty and `200` for a
+    reused one, and `POST /api/exchange-rates` `201` for a new rate and `200` for a replaced one.
+  - **Required bodies.** Every JSON request body the API rejects when it is missing is marked `required: true`. The
+    one body that may be omitted, `POST /api/exchange-rates/sync`'s, stays optional.
+  - **Nullable properties.** A property that refers to another schema and can be `null` (every envelope's `data`,
+    which is `null` on a failure, and nullable fields such as `rateSource` or a drill-down's `transaction`) is published
+    as nullable (in OpenAPI 3.1's form, under Changed); it was a bare `$ref`, which said it is never `null`. The
+    desktop native core, which reads the document to shape its responses, resolves the new form exactly like the plain
+    reference, so its responses do not change either.
+- On SQLite (the desktop offline mode), `GET /api/recurring-transactions?SortBy=Amount` now orders the rules by their
+  exact amount whatever the machine's regional format. With Portuguese (Brazil), or any format that writes `1.000,50`,
+  the rules came back as if `9.99` were 999 and `20.0` were 200: 20.00, 9.99, 100.50 instead of 9.99, 20.00, 100.49.
+  The stored amounts were always right and do not change, so existing desktop databases need no migration. Any other
+  ordering by a decimal column on SQLite gets the same fix.
+- The OpenAPI document no longer lists `409` for `POST /api/auth/invitations/check`, `GET /api/auth/registration-mode`
+  and `POST /api/auth/2fa/challenge/resend` (#281), none of which answers it: the first two answer Heimdall's rate
+  limit with `429` and any other refusal with `503`, and the third answers a conflict as it answers a resent code.
+  Nothing changes on the wire. `scripts/error_responses.py` now reads which of Heimdall's refusals each route relays,
+  not only whether it relays one, and follows a validator into the rules a helper beside it adds. So
+  `OpenApi/handler-messages.json` now also lists the over-long invitation code's message for `register`, `google` and
+  the code check, the two-factor factor messages for `2fa/disable` and `2fa/recovery-codes/regenerate`, and the goal
+  field messages for `POST /api/goals` and `PUT /api/goals/{id}`; each is a `400`, which those routes already list.
+
 ## [4.2.0] - 2026-11-10
 
 ### Added
@@ -323,7 +508,8 @@ holders sign in again.
 - A public liveness check that reports the API contract version, an administrator-only detailed health check, and
   Prometheus metrics on a private port.
 
-[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.2.0...HEAD
+[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.3.0...HEAD
+[4.3.0]: https://github.com/artur-rios/fortuna-api/compare/v4.2.0...v4.3.0
 [4.2.0]: https://github.com/artur-rios/fortuna-api/compare/v4.1.0...v4.2.0
 [4.1.0]: https://github.com/artur-rios/fortuna-api/compare/v4.0.1...v4.1.0
 [4.0.1]: https://github.com/artur-rios/fortuna-api/compare/v4.0.0...v4.0.1

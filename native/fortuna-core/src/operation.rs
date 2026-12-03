@@ -606,8 +606,20 @@ fn execute_record_operation(
     let include_deleted = query_bool(request, "includeDeleted");
 
     if operation.method == "GET" && !operation.path.contains("{id}") {
-        return match core.store.list_records(user_id, resource, include_deleted) {
-            Ok(records) => list_result(operation, records, request),
+        // DeletedOnly, as the HTTP host offers it on these two lists, narrows to the
+        // soft-deleted records whatever IncludeDeleted says.
+        let deleted_only = matches!(operation.path, "/api/accounts" | "/api/transactions")
+            && query_bool(request, "DeletedOnly");
+        return match core
+            .store
+            .list_records(user_id, resource, include_deleted || deleted_only)
+        {
+            Ok(mut records) => {
+                if deleted_only {
+                    records.retain(|record| record["isDeleted"].as_bool().unwrap_or(false));
+                }
+                list_result(operation, records, request)
+            }
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
@@ -654,6 +666,9 @@ fn execute_record_operation(
     }
     if operation.method == "PUT" {
         let mut body = request_body(request);
+        if let Err(error) = keep_immutable_fields(resource, &mut body) {
+            return failure(FORTUNA_STATUS_BAD_REQUEST, error);
+        }
         let updated = if classification::names_counterparty(resource) {
             let link = match classification::counterparty_link(&mut body, false) {
                 Ok(link) => link,
@@ -1264,6 +1279,84 @@ fn lower_first(value: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The fields an update body carries but may not change, by resource, each with the message the
+/// HTTP host's update validator answers a value with (UC-13, UC-32 AF-03, BR-08). In validator
+/// order, so the first refused field names the same error the HTTP host lists first.
+const IMMUTABLE_UPDATE_FIELDS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "accounts",
+        &[
+            (
+                "ownerId",
+                "OwnerId cannot be changed after account creation.",
+            ),
+            (
+                "currencyCode",
+                "CurrencyCode cannot be changed after account creation.",
+            ),
+            (
+                "openingBalance",
+                "OpeningBalance cannot be changed after account creation.",
+            ),
+        ],
+    ),
+    (
+        "credit-cards",
+        &[(
+            "currencyCode",
+            "CurrencyCode cannot be changed after card creation.",
+        )],
+    ),
+    (
+        "investments",
+        &[(
+            "currencyCode",
+            "CurrencyCode cannot be changed after investment creation.",
+        )],
+    ),
+    (
+        "transactions",
+        &[
+            ("financialAccountId", TRANSACTION_TARGET_IMMUTABLE),
+            ("creditCardId", TRANSACTION_TARGET_IMMUTABLE),
+            (
+                "currencyCode",
+                "CurrencyCode cannot be supplied; the transaction currency is fixed by its target.",
+            ),
+            ("ownerId", OWNER_FIXED),
+        ],
+    ),
+    ("recurring-transactions", &[("ownerId", OWNER_FIXED)]),
+];
+
+const TRANSACTION_TARGET_IMMUTABLE: &str =
+    "FinancialAccountId and CreditCardId cannot be supplied; the transaction target is fixed.";
+const OWNER_FIXED: &str = "OwnerId cannot be supplied; ownership is fixed.";
+
+/// Holds an update `body` to the fields of `resource` it may change. The HTTP host requires
+/// each [`IMMUTABLE_UPDATE_FIELDS`] entry to be null and never reads it, so a value is refused
+/// with its message, and a null is dropped here: merged, it would clear the stored value the
+/// HTTP host keeps.
+fn keep_immutable_fields(resource: &str, body: &mut Value) -> Result<(), &'static str> {
+    let Some(object) = body.as_object_mut() else {
+        return Ok(());
+    };
+    let fields = IMMUTABLE_UPDATE_FIELDS
+        .iter()
+        .find(|(name, _)| *name == resource)
+        .map_or(&[][..], |(_, fields)| fields);
+    if let Some((_, error)) = fields
+        .iter()
+        .find(|(field, _)| object.get(*field).is_some_and(|value| !value.is_null()))
+    {
+        return Err(error);
+    }
+    for (field, _) in fields {
+        object.remove(*field);
+    }
+    Ok(())
+}
+
 fn resource_for(path: &str) -> &str {
     path.trim_start_matches("/api/")
         .split('/')
@@ -1567,10 +1660,48 @@ fn project_payload(response_schema: &str, value: &Value) -> Value {
     project_schema(payload, value, schemas)
 }
 
+/// The schema that `schema` refers to: through a `$ref`, or through an `anyOf` over a single
+/// reference and the null type, which is how the OpenAPI 3.1 document marks a reference nullable.
+/// Both resolve alike, so marking a reference nullable changes no projection.
+fn referenced<'a>(schema: &Value, schemas: &'a Value) -> Option<&'a Value> {
+    let reference = match schema.get("anyOf").and_then(Value::as_array) {
+        Some(any_of) => {
+            let mut branches = any_of.iter().filter(|branch| !is_null_type(branch));
+            match (branches.next(), branches.next()) {
+                (Some(branch), None) => branch.get("$ref"),
+                _ => None,
+            }
+        }
+        None => schema.get("$ref"),
+    }?;
+    let name = reference.as_str()?.rsplit('/').next().unwrap_or_default();
+    Some(&schemas[name])
+}
+
+/// `{"type": "null"}`, the branch of an `anyOf` that makes it nullable.
+fn is_null_type(schema: &Value) -> bool {
+    schema.get("type").and_then(Value::as_str) == Some("null")
+}
+
+/// The schema's `type` other than `"null"`, and whether `"null"` is one: OpenAPI 3.1 writes a
+/// nullable string as `"type": ["null", "string"]` and a plain one as `"type": "string"`.
+fn schema_type(schema: &Value) -> (Option<&str>, bool) {
+    match schema.get("type") {
+        Some(Value::Array(types)) => (
+            types
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|name| *name != "null"),
+            types.iter().any(|name| name.as_str() == Some("null")),
+        ),
+        Some(name) => (name.as_str(), false),
+        None => (None, false),
+    }
+}
+
 fn project_schema(schema: &Value, value: &Value, schemas: &Value) -> Value {
-    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-        let name = reference.rsplit('/').next().unwrap_or_default();
-        return project_schema(&schemas[name], value, schemas);
+    if let Some(target) = referenced(schema, schemas) {
+        return project_schema(target, value, schemas);
     }
     if let Some(items) = schema.get("items")
         && let Some(values) = value.as_array()
@@ -1613,9 +1744,8 @@ fn normalize_decimal_response(
 }
 
 fn normalize_decimal_schema(schema: &Value, value: &mut Value, schemas: &Value) {
-    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-        let name = reference.rsplit('/').next().unwrap_or_default();
-        normalize_decimal_schema(&schemas[name], value, schemas);
+    if let Some(target) = referenced(schema, schemas) {
+        normalize_decimal_schema(target, value, schemas);
         return;
     }
     if schema.get("format").and_then(Value::as_str) == Some("decimal") {
@@ -1642,14 +1772,16 @@ fn normalize_decimal_schema(schema: &Value, value: &mut Value, schemas: &Value) 
 }
 
 fn schema_default(schema: &Value, schemas: &Value) -> Value {
-    if schema.get("nullable").and_then(Value::as_bool) == Some(true) {
+    // A reference first: a missing field that refers to a schema defaults to that schema's
+    // default whether or not the reference is marked nullable.
+    if let Some(target) = referenced(schema, schemas) {
+        return schema_default(target, schemas);
+    }
+    let (kind, nullable) = schema_type(schema);
+    if nullable {
         return Value::Null;
     }
-    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-        let name = reference.rsplit('/').next().unwrap_or_default();
-        return schema_default(&schemas[name], schemas);
-    }
-    match schema.get("type").and_then(Value::as_str) {
+    match kind {
         Some("array") => Value::Array(Vec::new()),
         Some("boolean") => Value::Bool(false),
         Some("integer") | Some("number") => Value::Number(0.into()),
@@ -1676,4 +1808,219 @@ pub(crate) fn success<T: Serialize>(
 
 pub(crate) fn failure(status: c_int, error: impl Into<String>) -> (c_int, String) {
     (status, serialize(&DataOutput::<Value>::failure(error)))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{
+        NATIVE_OPERATIONS, NOT_IMPLEMENTED_OPERATIONS, normalize_decimal_schema, openapi_document,
+        project_schema, referenced, schema_default,
+    };
+
+    fn schemas() -> serde_json::Value {
+        json!({
+            "Money": {
+                "properties": {
+                    "amount": {"format": "decimal", "type": "string"},
+                    "currencyCode": {"type": ["null", "string"]}
+                },
+                "type": "object"
+            }
+        })
+    }
+
+    fn reference() -> serde_json::Value {
+        json!({"$ref": "#/components/schemas/Money"})
+    }
+
+    fn nullable_reference() -> serde_json::Value {
+        json!({"anyOf": [{"$ref": "#/components/schemas/Money"}, {"type": "null"}]})
+    }
+
+    #[test]
+    fn given_nullable_reference_when_projecting_then_it_resolves_like_the_plain_reference() {
+        let schemas = schemas();
+        let value = json!({"amount": "1.50", "currencyCode": "BRL", "extra": true});
+
+        let projected = project_schema(&nullable_reference(), &value, &schemas);
+
+        assert_eq!(project_schema(&reference(), &value, &schemas), projected);
+        assert_eq!(json!({"amount": "1.50", "currencyCode": "BRL"}), projected);
+    }
+
+    #[test]
+    fn given_null_branch_first_when_projecting_then_it_resolves_like_the_plain_reference() {
+        let schemas = schemas();
+        let value = json!({"amount": "1.50", "extra": true});
+        let null_first =
+            json!({"anyOf": [{"type": "null"}, {"$ref": "#/components/schemas/Money"}]});
+
+        let projected = project_schema(&null_first, &value, &schemas);
+
+        assert_eq!(project_schema(&reference(), &value, &schemas), projected);
+        assert_eq!(json!({"amount": "1.50", "currencyCode": null}), projected);
+    }
+
+    #[test]
+    fn given_nullable_reference_when_defaulting_a_missing_field_then_its_default_is_kept() {
+        let schemas = schemas();
+
+        let default = schema_default(&nullable_reference(), &schemas);
+
+        assert_eq!(schema_default(&reference(), &schemas), default);
+        assert_eq!(json!({"amount": "", "currencyCode": null}), default);
+    }
+
+    #[test]
+    fn given_null_in_a_type_array_when_defaulting_then_the_default_is_null() {
+        let schemas = schemas();
+
+        for nullable in [
+            json!({"type": ["null", "string"]}),
+            json!({"type": ["string", "null"]}),
+            json!({"type": ["null", "array"], "items": {"type": "string"}}),
+            json!({"type": ["null", "integer"], "format": "int32"}),
+            json!({"type": ["null", "boolean"]}),
+            json!({"type": ["null", "object"]}),
+        ] {
+            assert_eq!(serde_json::Value::Null, schema_default(&nullable, &schemas));
+        }
+    }
+
+    #[test]
+    fn given_a_type_without_null_when_defaulting_then_its_type_decides_the_default() {
+        let schemas = schemas();
+
+        assert_eq!(
+            json!([]),
+            schema_default(&json!({"type": "array"}), &schemas)
+        );
+        assert_eq!(
+            json!([]),
+            schema_default(&json!({"type": ["array"]}), &schemas)
+        );
+        assert_eq!(
+            json!(false),
+            schema_default(&json!({"type": "boolean"}), &schemas)
+        );
+        assert_eq!(
+            json!(0),
+            schema_default(&json!({"type": "integer"}), &schemas)
+        );
+        assert_eq!(
+            json!(""),
+            schema_default(&json!({"type": "string"}), &schemas)
+        );
+        assert_eq!(json!(""), schema_default(&json!({}), &schemas));
+    }
+
+    #[test]
+    fn given_nullable_reference_when_normalizing_decimals_then_nested_amounts_are_normalized() {
+        let schemas = schemas();
+        let mut plain = json!({"amount": "1.500", "currencyCode": "BRL"});
+        let mut nullable = plain.clone();
+
+        normalize_decimal_schema(&reference(), &mut plain, &schemas);
+        normalize_decimal_schema(&nullable_reference(), &mut nullable, &schemas);
+
+        assert_eq!(plain, nullable);
+        assert_eq!(json!({"amount": "1.5", "currencyCode": "BRL"}), nullable);
+    }
+
+    #[test]
+    fn given_nullable_decimal_when_normalizing_then_a_value_is_normalized_and_null_is_kept() {
+        let schemas = schemas();
+        let decimal = json!({"format": "decimal", "type": ["null", "string"]});
+        let mut value = json!("2.500");
+        let mut null = serde_json::Value::Null;
+
+        normalize_decimal_schema(&decimal, &mut value, &schemas);
+        normalize_decimal_schema(&decimal, &mut null, &schemas);
+
+        assert_eq!(json!("2.5"), value);
+        assert_eq!(serde_json::Value::Null, null);
+    }
+
+    #[test]
+    fn given_checked_in_envelope_when_resolving_its_data_then_the_payload_schema_is_found() {
+        let schemas = &openapi_document()["components"]["schemas"];
+        let data = &schemas["CreateFinancialAccountCommandOutputDataOutput"]["properties"]["data"];
+
+        let resolved = referenced(data, schemas);
+
+        assert!(data.get("anyOf").is_some(), "data is {data}");
+        assert_eq!(
+            Some(&schemas["CreateFinancialAccountCommandOutput"]),
+            resolved
+        );
+    }
+
+    #[test]
+    fn given_file_routes_when_generated_then_each_projects_its_envelope_or_nothing() {
+        // These routes answer a file, documented as its own media types beside the JSON envelope
+        // or alone. build.rs keys an operation's projection on the first success status whose
+        // first media type refers to a schema. A file's media types sort after application/json
+        // and are listed after the envelope's, so that stays the envelope where the route also
+        // answers one, and nothing for a bare file.
+        let schema = |method: &str, path: &str| {
+            NATIVE_OPERATIONS
+                .iter()
+                .chain(
+                    NOT_IMPLEMENTED_OPERATIONS
+                        .iter()
+                        .map(|entry| &entry.operation),
+                )
+                .find(|operation| operation.method == method && operation.path == path)
+                .map(|operation| operation.response_schema)
+        };
+
+        assert_eq!(
+            Some("RequestDataExportCommandOutputDataOutput"),
+            schema("POST", "/api/exports")
+        );
+        assert_eq!(
+            Some("RetrieveDataExportQueryOutputDataOutput"),
+            schema("GET", "/api/exports/{id}")
+        );
+        assert_eq!(
+            Some("PersonalDataExportQueryOutputDataOutput"),
+            schema("GET", "/api/me/data-export/{jobId}")
+        );
+        assert_eq!(Some(""), schema("GET", "/api/attachments/{id}"));
+    }
+
+    #[test]
+    fn given_error_responses_when_generated_then_every_projection_is_a_success_schema() {
+        // The document lists each operation's error responses (ProcessOutput, ProblemDetails, the
+        // envelope with a null data) beside its success. build.rs reads only the success statuses, so
+        // no operation may be projected through a schema only an error response uses.
+        let operations = NATIVE_OPERATIONS.iter().chain(
+            NOT_IMPLEMENTED_OPERATIONS
+                .iter()
+                .map(|entry| &entry.operation),
+        );
+        let schemas = &openapi_document()["components"]["schemas"];
+
+        for operation in operations {
+            assert!(
+                !matches!(
+                    operation.response_schema,
+                    "ProcessOutput" | "ProblemDetails" | "ObjectDataOutput"
+                ),
+                "{} {} projects {}",
+                operation.method,
+                operation.path,
+                operation.response_schema
+            );
+            assert!(
+                operation.response_schema.is_empty()
+                    || schemas.get(operation.response_schema).is_some(),
+                "{} {} projects a missing schema",
+                operation.method,
+                operation.path
+            );
+        }
+    }
 }

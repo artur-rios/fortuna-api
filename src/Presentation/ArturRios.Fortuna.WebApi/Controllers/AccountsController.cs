@@ -4,9 +4,9 @@ using ArturRios.Fortuna.Domain.Security;
 using ArturRios.Fortuna.Query.Input;
 using ArturRios.Fortuna.Query.Output;
 using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.WebApi.Filters;
 using ArturRios.Output;
 using ArturRios.Util.WebApi.Security.Attributes;
-using ArturRios.Fortuna.WebApi.Filters;
 using Microsoft.AspNetCore.Mvc;
 
 namespace ArturRios.Fortuna.WebApi.Controllers;
@@ -46,6 +46,8 @@ public sealed class AccountsController : FortunaController
 
     [HttpPost]
     [RoleRequirement((int)HeimdallRoles.User)]
+    [ProducesResponseType(typeof(DataOutput<CreateFinancialAccountCommandOutput?>),
+        StatusCodes.Status201Created)]
     public async Task<ActionResult<DataOutput<CreateFinancialAccountCommandOutput?>>> Create(
         [FromBody] CreateFinancialAccountCommand command)
     {
@@ -126,8 +128,8 @@ public sealed class AccountsController : FortunaController
 
     [HttpGet]
     [AllowedQuery(
-        "PageNumber", "PageSize", "Name", "Institution", "AccountType", "CurrencyCode", "IncludeDeleted", "SortBy",
-        "Descending")]
+        "PageNumber", "PageSize", "Name", "Institution", "AccountType", "CurrencyCode", "IncludeDeleted", "DeletedOnly",
+        "SortBy", "Descending")]
     [RoleRequirement((int)HeimdallRoles.User)]
     public async Task<ActionResult<PaginatedOutput<FinancialAccountOutput>>> List(
         [FromQuery] ListFinancialAccountsQuery query)

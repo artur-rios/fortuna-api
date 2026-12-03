@@ -5,7 +5,6 @@ using System.Text;
 using System.Text.Json;
 using ArturRios.Fortuna.Command.Input;
 using ArturRios.Fortuna.Data.Configuration;
-using ArturRios.Fortuna.Data.Seeding;
 using ArturRios.Fortuna.Domain.Accounts;
 using ArturRios.Fortuna.Domain.Attachments;
 using ArturRios.Fortuna.Domain.Classification;
@@ -14,8 +13,8 @@ using ArturRios.Fortuna.Domain.Jobs;
 using ArturRios.Fortuna.Domain.Security;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Domain.Users;
-using ArturRios.Fortuna.Shared.Exports;
 using ArturRios.Fortuna.Shared.Attachments;
+using ArturRios.Fortuna.Shared.Exports;
 using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.WebApi.Security;
@@ -27,7 +26,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
-using Testcontainers.PostgreSql;
 
 namespace ArturRios.Fortuna.WebApi.Tests;
 
@@ -38,7 +36,7 @@ public sealed class DataExportTests : IAsyncLifetime
     private static readonly DateOnly Today = new(2026, 9, 8);
     private static readonly DateTimeOffset Now = new(
         2026, 9, 8, 12, 0, 0, TimeSpan.Zero);
-    private readonly FreshDatabase database = new("postgres:17-alpine");
+    private readonly FreshDatabase database = new();
     private readonly string storageRoot = Path.Combine(
         Path.GetTempPath(), "fortuna-export-tests", Guid.NewGuid().ToString("N"));
 
@@ -57,6 +55,8 @@ public sealed class DataExportTests : IAsyncLifetime
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.StartsWith("text/csv", response.Content.Headers.ContentType!.ToString());
+        Assert.True(CommittedOpenApiDocument.DocumentsFile(
+            "POST /api/exports", 200, response.Content.Headers.ContentType!.MediaType!));
         Assert.Contains("currencyCode", text);
         Assert.Contains("Owner BRL", text);
         Assert.Contains("Owner USD", text);
@@ -102,6 +102,10 @@ public sealed class DataExportTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, excel.StatusCode);
         Assert.Equal("PK", Encoding.ASCII.GetString(
             (await excel.Content.ReadAsByteArrayAsync())[..2]));
+        Assert.True(CommittedOpenApiDocument.DocumentsFile(
+            "POST /api/exports", 200, excel.Content.Headers.ContentType!.MediaType!));
+        Assert.True(CommittedOpenApiDocument.DocumentsFile(
+            "POST /api/exports", 200, pdf.Content.Headers.ContentType!.MediaType!));
         Assert.Equal(HttpStatusCode.OK, pdf.StatusCode);
         Assert.StartsWith("%PDF-1.4", Encoding.ASCII.GetString(
             await pdf.Content.ReadAsByteArrayAsync()));
@@ -182,8 +186,14 @@ public sealed class DataExportTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, pending.StatusCode);
         Assert.Equal((int)DataExportStatus.Pending,
             pendingJson.RootElement.GetProperty("data").GetProperty("status").GetInt32());
+        Assert.Contains(CommittedOpenApiDocument.Content("GET /api/exports/{id}", 200), media =>
+            media.Key == pending.Content.Headers.ContentType!.MediaType &&
+            media.Value.GetProperty("$ref").GetString() ==
+            "#/components/schemas/RetrieveDataExportQueryOutputDataOutput");
         Assert.Equal(HttpStatusCode.OK, completed.StatusCode);
         Assert.StartsWith("text/csv", completed.Content.Headers.ContentType!.ToString());
+        Assert.True(CommittedOpenApiDocument.DocumentsFile(
+            "GET /api/exports/{id}", 200, completed.Content.Headers.ContentType!.MediaType!));
         Assert.Contains("completed export", await completed.Content.ReadAsStringAsync());
         Assert.Equal("attachment; filename=export.csv; filename*=UTF-8''export.csv",
             completed.Content.Headers.ContentDisposition!.ToString());
@@ -233,15 +243,9 @@ public sealed class DataExportTests : IAsyncLifetime
         Assert.Contains(DataExportMessages.Expired, await expired.Content.ReadAsStringAsync());
     }
 
-    public async Task InitializeAsync()
-    {
-        await database.StartAsync();
-        await using var context = CreateContext();
-        await context.Database.MigrateAsync();
-        await new DatabaseSeeder(context).SeedAsync(CancellationToken.None);
-    }
+    public async ValueTask InitializeAsync() => await database.StartAsync();
 
-    public async Task DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         await database.DisposeAsync();
         if (Directory.Exists(storageRoot))

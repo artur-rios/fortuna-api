@@ -49,8 +49,8 @@ category at a time:
 dotnet test src/ArturRios.Fortuna.sln -m:1 --filter "Category=Unit"
 ```
 
-CI runs the unit and functional categories as separate steps and fails first if any test carries neither, since
-neither step would run it.
+CI runs every test once, each test project in a process of its own and side by side (the Web API tests in three
+processes), and fails first if any test carries neither category, since neither filter above would run it.
 
 Merged line coverage is gated at 90%, enforced in CI and reproducibly on a developer machine. That
 is a floor, not a target — the standard is to test everything that can be tested. Every use case
@@ -70,8 +70,12 @@ locally:
 python3 -m unittest discover -s scripts -p "test_*.py"   # the helper scripts' own tests
 python3 scripts/check_blank_lines.py                     # a blank line above every return, break and yield
 python3 scripts/vulnerabilities.py                       # fail on any vulnerable NuGet package, transitive included
+dotnet format src/ArturRios.Fortuna.sln --verify-no-changes  # the code matches .editorconfig; drop the flag to fix it
 python3 scripts/openapi.py --check                       # docs/openapi/fortuna.json matches the code
 ```
+
+`git config blame.ignoreRevsFile .git-blame-ignore-revs` makes `git blame` skip the commit that
+formatted the whole solution, listed in [.git-blame-ignore-revs](./.git-blame-ignore-revs).
 
 When the native core or the OpenAPI document changes, CI also runs `cargo fmt --check`,
 `cargo clippy -- -D warnings`, the tests on the declared minimum Rust version, and checks that the

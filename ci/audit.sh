@@ -13,7 +13,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # renovate: datasource=crate depName=cargo-audit
-CARGO_AUDIT_VERSION=0.22.2
+CARGO_AUDIT_VERSION=0.23.0
 
 # cargo-audit goes in a directory of its own, not the user's cargo home: the check runs as whoever the CI engine
 # runs it as, with no promise about a writable home.

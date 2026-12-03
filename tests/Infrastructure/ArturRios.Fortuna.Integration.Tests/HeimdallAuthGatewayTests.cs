@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using ArturRios.Fortuna.Integration.Security;
+using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Security;
 using ArturRios.Util.Test.Attributes;
 using Microsoft.Extensions.Logging;
@@ -148,7 +149,7 @@ public sealed class HeimdallAuthGatewayTests
             Json(HttpStatusCode.TooManyRequests, "{\"errors\":[\"Too many requests.\"]}"), value));
 
         var result = await Gateway(handler).RegisterAsync(
-            "New Person", "new@example.test", "a-long-secret", ScopeId, CancellationToken.None);
+            "New Person", "new@example.test", "a-long-secret", ScopeId, null, CancellationToken.None);
 
         Assert.Equal(HeimdallAuthOutcome.RateLimited, result.Outcome);
         Assert.Equal(expected, result.RetryAfterSeconds);
@@ -220,7 +221,7 @@ public sealed class HeimdallAuthGatewayTests
     {
         var handler = new RecordingHandler(_ => Json(HttpStatusCode.Conflict, "{}"));
 
-        var result = await Gateway(handler).GoogleSignInAsync("id-token", ScopeId, CancellationToken.None);
+        var result = await Gateway(handler).GoogleSignInAsync("id-token", ScopeId, null, CancellationToken.None);
 
         Assert.Equal(HeimdallAuthOutcome.Conflict, result.Outcome);
         Assert.Null(result.Message);
@@ -252,7 +253,7 @@ public sealed class HeimdallAuthGatewayTests
         var gateway = Gateway(new ThrowingHandler());
 
         var result = await gateway.GoogleSignInAsync(
-            "id-token", ScopeId, CancellationToken.None);
+            "id-token", ScopeId, null, CancellationToken.None);
 
         Assert.Equal(HeimdallAuthOutcome.Unavailable, result.Outcome);
     }
@@ -290,7 +291,7 @@ public sealed class HeimdallAuthGatewayTests
         var handler = new RecordingHandler(_ => Json(HttpStatusCode.Accepted, "{\"data\":{}}"));
 
         var result = await Gateway(handler).RegisterAsync(
-            "New Person", "new@example.test", "a-long-secret", ScopeId, CancellationToken.None);
+            "New Person", "new@example.test", "a-long-secret", ScopeId, null, CancellationToken.None);
 
         Assert.Equal(HeimdallAuthOutcome.Succeeded, result.Outcome);
         Assert.Equal("/api/auth/register", handler.Path);
@@ -313,9 +314,429 @@ public sealed class HeimdallAuthGatewayTests
         var handler = new RecordingHandler(_ => Json(status, "{\"errors\":[\"upstream\"]}"));
 
         var result = await Gateway(handler).RegisterAsync(
-            "New Person", "new@example.test", "a-long-secret", ScopeId, CancellationToken.None);
+            "New Person", "new@example.test", "a-long-secret", ScopeId, null, CancellationToken.None);
 
         Assert.Equal(expected, result.Outcome);
+    }
+
+    [UnitFact]
+    public async Task GivenRegistrationWithoutACode_WhenForwarded_ThenTheBodyNamesNoInvitationCode()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.Accepted, "{\"data\":{}}"));
+
+        await Gateway(handler).RegisterAsync(
+            "New Person", "new@example.test", "a-long-secret", ScopeId, null, CancellationToken.None);
+
+        Assert.Equal(
+            $"{{\"name\":\"New Person\",\"email\":\"new@example.test\",\"password\":\"a-long-secret\"," +
+            $"\"scopeId\":\"{ScopeId}\"}}",
+            handler.Body);
+    }
+
+    [UnitFact]
+    public async Task GivenRegistrationWithACode_WhenForwarded_ThenTheCodeTravelsInTheBody()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.Created,
+            "{\"data\":{\"personId\":\"00000000-0000-0000-0000-000000000099\"}}"));
+
+        await Gateway(handler).RegisterAsync(
+            "New Person", "new@example.test", "a-long-secret", ScopeId, "ABCD-EFGH-JKMN",
+            CancellationToken.None);
+
+        Assert.Equal("/api/auth/register", handler.Path);
+        Assert.Equal(
+            $"{{\"name\":\"New Person\",\"email\":\"new@example.test\",\"password\":\"a-long-secret\"," +
+            $"\"scopeId\":\"{ScopeId}\",\"invitationCode\":\"ABCD-EFGH-JKMN\"}}",
+            handler.Body);
+    }
+
+    [UnitTheory]
+    [InlineData(HttpStatusCode.Created, "{\"data\":{\"personId\":\"00000000-0000-0000-0000-000000000099\"}}", true)]
+    [InlineData(HttpStatusCode.Accepted, "{\"data\":{}}", false)]
+    [InlineData(HttpStatusCode.Accepted, "{\"data\":{\"personId\":null}}", false)]
+    public async Task GivenHeimdallAcceptsARegistration_WhenForwarded_ThenItSaysWhetherTheAccountWasCreated(
+        HttpStatusCode status, string body, bool accountCreated)
+    {
+        var handler = new RecordingHandler(_ => Json(status, body));
+
+        var result = await Gateway(handler).RegisterAsync(
+            "New Person", "new@example.test", "a-long-secret", ScopeId, "ABCD-EFGH-JKMN",
+            CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.Succeeded, result.Outcome);
+        Assert.Equal(new HeimdallRegistrationResult(accountCreated), result.Data);
+    }
+
+    [UnitTheory]
+    [InlineData("{\"data\":null,\"errors\":[\"This scope accepts registrations by invitation only.\"]}",
+        HeimdallAuthOutcome.InvitationRequired)]
+    [InlineData("{\"data\":null,\"errors\":[\" This scope accepts registrations by invitation only. \"]}",
+        HeimdallAuthOutcome.InvitationRequired)]
+    [InlineData("{\"data\":null,\"errors\":[\"This instance is not accepting new accounts.\"]}",
+        HeimdallAuthOutcome.Closed)]
+    [InlineData("{\"data\":null,\"errors\":[\"this scope accepts registrations by invitation only.\"]}",
+        HeimdallAuthOutcome.Closed)]
+    [InlineData("{}", HeimdallAuthOutcome.Closed)]
+    [InlineData("Forbidden", HeimdallAuthOutcome.Closed)]
+    public async Task GivenHeimdallForbidsARegistration_WhenForwarded_ThenOnlyItsInviteOnlyAnswerAsksForACode(
+        string body, HeimdallAuthOutcome expected)
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.Forbidden, body));
+
+        var result = await Gateway(handler).RegisterAsync(
+            "New Person", "new@example.test", "a-long-secret", ScopeId, null, CancellationToken.None);
+
+        Assert.Equal(expected, result.Outcome);
+        Assert.Null(result.Message);
+        Assert.Null(result.Data);
+    }
+
+    [UnitFact]
+    public async Task GivenHeimdallRefusesARegistrationsCode_WhenForwarded_ThenItsMessageIsKept()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.BadRequest,
+            "{\"data\":null,\"messages\":[],\"errors\":[\"This invitation code is not valid.\"]}"));
+
+        var result = await Gateway(handler).RegisterAsync(
+            "New Person", "new@example.test", "a-long-secret", ScopeId, "ABCD-EFGH-JKMN",
+            CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.InvalidRequest, result.Outcome);
+        Assert.Equal("This invitation code is not valid.", result.Message);
+        Assert.Null(result.Data);
+    }
+
+    [UnitTheory]
+    [InlineData("{}", "application/json")]
+    [InlineData("Bad Request", "text/plain")]
+    public async Task GivenAMalformedRegistrationWithoutHeimdallsMessage_WhenForwarded_ThenNoMessageIsCarried(
+        string body, string mediaType)
+    {
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent(body, Encoding.UTF8, mediaType)
+        });
+
+        var result = await Gateway(handler).RegisterAsync(
+            "New Person", "new@example.test", "a-long-secret", ScopeId, null, CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.InvalidRequest, result.Outcome);
+        Assert.Null(result.Message);
+    }
+
+    [UnitFact]
+    public async Task GivenGoogleSignInWithoutACode_WhenForwarded_ThenTheBodyNamesNoInvitationCode()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK,
+            "{\"data\":{\"token\":\"issued\",\"expiresAt\":\"2026-09-09T13:00:00Z\",\"emailVerified\":true}}"));
+
+        var result = await Gateway(handler).GoogleSignInAsync(
+            "id-token", ScopeId, null, CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.Succeeded, result.Outcome);
+        Assert.Equal("/api/auth/google", handler.Path);
+        Assert.Equal($"{{\"idToken\":\"id-token\",\"scopeId\":\"{ScopeId}\"}}", handler.Body);
+    }
+
+    [UnitFact]
+    public async Task GivenGoogleSignInWithACode_WhenForwarded_ThenTheCodeTravelsInTheBody()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK,
+            "{\"data\":{\"token\":\"issued\",\"expiresAt\":\"2026-09-09T13:00:00Z\",\"emailVerified\":true}}"));
+
+        var result = await Gateway(handler).GoogleSignInAsync(
+            "id-token", ScopeId, "ABCD-EFGH-JKMN", CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.Succeeded, result.Outcome);
+        Assert.Equal("issued", result.Data?.Token);
+        Assert.Equal(
+            $"{{\"idToken\":\"id-token\",\"scopeId\":\"{ScopeId}\",\"invitationCode\":\"ABCD-EFGH-JKMN\"}}",
+            handler.Body);
+    }
+
+    [UnitFact]
+    public async Task GivenHeimdallAsksAGoogleSignUpForACode_WhenForwarded_ThenInvitationRequiredIsReturned()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.Forbidden,
+            "{\"data\":null,\"errors\":[\"This scope accepts registrations by invitation only.\"]}"));
+
+        var result = await Gateway(handler).GoogleSignInAsync(
+            "id-token", ScopeId, null, CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.InvitationRequired, result.Outcome);
+    }
+
+    [UnitFact]
+    public async Task GivenHeimdallRefusesAGoogleSignUpsCode_WhenForwarded_ThenItsMessageIsKept()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.BadRequest,
+            "{\"data\":null,\"errors\":[\"This invitation code is not valid.\"]}"));
+
+        var result = await Gateway(handler).GoogleSignInAsync(
+            "id-token", ScopeId, "ABCD-EFGH-JKMN", CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.InvalidRequest, result.Outcome);
+        Assert.Equal("This invitation code is not valid.", result.Message);
+    }
+
+    [UnitFact]
+    public async Task GivenACodeWithSurroundingSpaces_WhenRegistering_ThenItIsSentTrimmed()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.Created, "{\"data\":{}}"));
+
+        await Gateway(handler).RegisterAsync(
+            "New Person", "new@example.test", "a-long-secret", ScopeId, "  ABCD-EFGH-JKMN \t",
+            CancellationToken.None);
+
+        Assert.Equal(
+            $"{{\"name\":\"New Person\",\"email\":\"new@example.test\",\"password\":\"a-long-secret\"," +
+            $"\"scopeId\":\"{ScopeId}\",\"invitationCode\":\"ABCD-EFGH-JKMN\"}}",
+            handler.Body);
+    }
+
+    [UnitTheory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData(" \t\n")]
+    public async Task GivenABlankCode_WhenRegistering_ThenTheBodyNamesNoInvitationCode(string code)
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.Accepted, "{\"data\":{}}"));
+
+        await Gateway(handler).RegisterAsync(
+            "New Person", "new@example.test", "a-long-secret", ScopeId, code, CancellationToken.None);
+
+        Assert.Equal(
+            $"{{\"name\":\"New Person\",\"email\":\"new@example.test\",\"password\":\"a-long-secret\"," +
+            $"\"scopeId\":\"{ScopeId}\"}}",
+            handler.Body);
+    }
+
+    [UnitFact]
+    public async Task GivenACodeWithSurroundingSpaces_WhenSigningInWithGoogle_ThenItIsSentTrimmed()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK,
+            "{\"data\":{\"token\":\"issued\",\"expiresAt\":\"2026-09-09T13:00:00Z\",\"emailVerified\":true}}"));
+
+        await Gateway(handler).GoogleSignInAsync("id-token", ScopeId, " ABCD-EFGH-JKMN  ", CancellationToken.None);
+
+        Assert.Equal(
+            $"{{\"idToken\":\"id-token\",\"scopeId\":\"{ScopeId}\",\"invitationCode\":\"ABCD-EFGH-JKMN\"}}",
+            handler.Body);
+    }
+
+    [UnitTheory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData(" \t\n")]
+    public async Task GivenABlankCode_WhenSigningInWithGoogle_ThenTheBodyNamesNoInvitationCode(string code)
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK,
+            "{\"data\":{\"token\":\"issued\",\"expiresAt\":\"2026-09-09T13:00:00Z\",\"emailVerified\":true}}"));
+
+        await Gateway(handler).GoogleSignInAsync("id-token", ScopeId, code, CancellationToken.None);
+
+        Assert.Equal($"{{\"idToken\":\"id-token\",\"scopeId\":\"{ScopeId}\"}}", handler.Body);
+    }
+
+    [UnitFact]
+    public async Task GivenACodeWithSurroundingSpaces_WhenChecked_ThenItIsSentTrimmed()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK,
+            "{\"data\":{\"valid\":false,\"expiresAt\":null}}"));
+
+        await Gateway(handler).CheckInvitationCodeAsync(" ABCD-EFGH-JKMN ", ScopeId, CancellationToken.None);
+
+        Assert.Equal($"{{\"code\":\"ABCD-EFGH-JKMN\",\"scopeId\":\"{ScopeId}\"}}", handler.Body);
+    }
+
+    [UnitFact]
+    public async Task GivenNoCode_WhenChecked_ThenHeimdallsAnswerIsReturnedRatherThanAnException()
+    {
+        // The route refuses a missing code before it gets here; the gateway still must not throw on one.
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.BadRequest,
+            "{\"data\":null,\"errors\":[\"Code is required.\"]}"));
+
+        var result = await Gateway(handler).CheckInvitationCodeAsync(null!, ScopeId, CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.InvalidRequest, result.Outcome);
+        Assert.Equal($"{{\"code\":null,\"scopeId\":\"{ScopeId}\"}}", handler.Body);
+    }
+
+    [UnitFact]
+    public async Task GivenFortunasInviteOnlyMessage_WhenHeimdallForbidsWithIt_ThenInvitationRequiredIsReturned()
+    {
+        // The one copy of Heimdall's AuthMessages.RegistrationByInvitationOnly, as Fortuna relays it.
+        Assert.Equal("This scope accepts registrations by invitation only.",
+            HeimdallAuthMessages.RegistrationByInvitationOnly);
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.Forbidden,
+            $"{{\"data\":null,\"errors\":[\"{HeimdallAuthMessages.RegistrationByInvitationOnly}\"]}}"));
+
+        var result = await Gateway(handler).RegisterAsync(
+            "New Person", "new@example.test", "a-long-secret", ScopeId, null, CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.InvitationRequired, result.Outcome);
+    }
+
+    [UnitFact]
+    public async Task GivenAnInvitationCodeCheck_WhenForwarded_ThenExactShapeIsUsedAndTheAnswerIsParsed()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK,
+            "{\"data\":{\"valid\":true,\"expiresAt\":\"2026-12-09T10:30:00Z\"}}"));
+
+        var result = await Gateway(handler).CheckInvitationCodeAsync(
+            "ABCD-EFGH-JKMN", ScopeId, CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.Succeeded, result.Outcome);
+        Assert.Equal(
+            new HeimdallInvitationCheckResult(true, new DateTime(2026, 12, 9, 10, 30, 0, DateTimeKind.Utc)),
+            result.Data);
+        Assert.Equal(DateTimeKind.Utc, result.Data!.ExpiresAt!.Value.Kind);
+        Assert.Equal("/api/auth/invitations/check", handler.Path);
+        Assert.Equal(HttpMethod.Post, handler.Method);
+        Assert.Equal($"{{\"code\":\"ABCD-EFGH-JKMN\",\"scopeId\":\"{ScopeId}\"}}", handler.Body);
+        Assert.Equal(string.Empty, handler.Query);
+        Assert.Null(handler.Authorization);
+    }
+
+    [UnitFact]
+    public async Task GivenACodeHeimdallWouldNotAccept_WhenChecked_ThenNotValidWithNoExpiryIsReturned()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK,
+            "{\"data\":{\"valid\":false,\"expiresAt\":null}}"));
+
+        var result = await Gateway(handler).CheckInvitationCodeAsync(
+            "ABCD-EFGH-JKMN", ScopeId, CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.Succeeded, result.Outcome);
+        Assert.Equal(new HeimdallInvitationCheckResult(false, null), result.Data);
+    }
+
+    [UnitTheory]
+    [InlineData(HttpStatusCode.BadRequest, HeimdallAuthOutcome.InvalidRequest)]
+    [InlineData(HttpStatusCode.TooManyRequests, HeimdallAuthOutcome.RateLimited)]
+    [InlineData(HttpStatusCode.InternalServerError, HeimdallAuthOutcome.Unavailable)]
+    public async Task GivenHeimdallRefusesACheck_WhenForwarded_ThenTheOutcomeIsMapped(
+        HttpStatusCode status, HeimdallAuthOutcome expected)
+    {
+        var handler = new RecordingHandler(_ => Json(status, "{\"errors\":[\"upstream\"]}"));
+
+        var result = await Gateway(handler).CheckInvitationCodeAsync(
+            "ABCD-EFGH-JKMN", ScopeId, CancellationToken.None);
+
+        Assert.Equal(expected, result.Outcome);
+        Assert.Null(result.Data);
+    }
+
+    [UnitTheory]
+    [InlineData("Closed")]
+    [InlineData("InviteOnly")]
+    [InlineData("OpenWithInvites")]
+    [InlineData("OpenWithoutInvites")]
+    public async Task GivenARegistrationModeLookup_WhenForwarded_ThenTheScopeIsAQueryParameterAndTheModeIsParsed(
+        string mode)
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK, $"{{\"data\":{{\"mode\":\"{mode}\"}}}}"));
+
+        var result = await Gateway(handler).GetRegistrationModeAsync(ScopeId, CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.Succeeded, result.Outcome);
+        Assert.Equal(new HeimdallRegistrationModeResult(Enum.Parse<RegistrationMode>(mode)), result.Data);
+        Assert.Equal(HttpMethod.Get, handler.Method);
+        Assert.Equal("/api/auth/registration-mode", handler.Path);
+        Assert.Equal($"?scopeId={ScopeId}", handler.Query);
+        Assert.Equal(string.Empty, handler.Body);
+        Assert.Null(handler.Authorization);
+    }
+
+    [UnitTheory]
+    [InlineData("{\"data\":{}}")]
+    [InlineData("{\"data\":{\"mode\":null}}")]
+    [InlineData("{\"data\":{\"mode\":\" \"}}")]
+    public async Task GivenARegistrationModeWithoutAMode_WhenForwarded_ThenItIsUnavailable(string body)
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK, body));
+
+        var result = await Gateway(handler).GetRegistrationModeAsync(ScopeId, CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.Unavailable, result.Outcome);
+        Assert.Null(result.Data);
+    }
+
+    [UnitTheory]
+    [InlineData("Open")]
+    [InlineData("inviteonly")]
+    [InlineData("Invite Only")]
+    [InlineData(" InviteOnly ")]
+    [InlineData("OpenToEveryone")]
+    [InlineData("1")]
+    [InlineData("Closed, InviteOnly")]
+    public async Task GivenARegistrationModeFortunaDoesNotKnow_WhenForwarded_ThenItIsUnavailable(string mode)
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK, $"{{\"data\":{{\"mode\":\"{mode}\"}}}}"));
+
+        var result = await Gateway(handler).GetRegistrationModeAsync(ScopeId, CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.Unavailable, result.Outcome);
+        Assert.Null(result.Data);
+    }
+
+    [UnitFact]
+    public async Task GivenSignUpsThatCannotReachHeimdall_WhenLogged_ThenNeitherTheLineNorItsExceptionCarriesTheCode()
+    {
+        var logger = new ListLogger();
+        var gateway = new HeimdallAuthGateway(
+            new HttpClient(new ThrowingHandler("SECRET-CODE-5 offline"))
+            {
+                BaseAddress = new Uri("https://heimdall.example.test/")
+            },
+            logger);
+
+        await gateway.RegisterAsync(
+            "New Person", "new@example.test", "a-long-secret", ScopeId, "SECRET-CODE-5", CancellationToken.None);
+        await gateway.GoogleSignInAsync("id-token", ScopeId, "SECRET-CODE-5", CancellationToken.None);
+
+        Assert.Equal(2, logger.Entries.Count);
+        Assert.DoesNotContain("SECRET-CODE", string.Join(' ', logger.Messages), StringComparison.Ordinal);
+    }
+
+    [UnitFact]
+    public async Task GivenInvitationRequestsThatFail_WhenLogged_ThenTheCodeIsNotWritten()
+    {
+        var logger = new ListLogger();
+        var gateway = new HeimdallAuthGateway(
+            new HttpClient(new RecordingHandler(_ => Json(HttpStatusCode.BadRequest,
+                "{\"errors\":[\"This invitation code is not valid.\"]}")))
+            {
+                BaseAddress = new Uri("https://heimdall.example.test/")
+            },
+            logger);
+
+        await gateway.RegisterAsync(
+            "New Person", "new@example.test", "a-long-secret", ScopeId, "SECRET-CODE-1", CancellationToken.None);
+        await gateway.GoogleSignInAsync("id-token", ScopeId, "SECRET-CODE-2", CancellationToken.None);
+        await gateway.CheckInvitationCodeAsync("SECRET-CODE-3", ScopeId, CancellationToken.None);
+        var log = string.Join(' ', logger.Messages);
+
+        Assert.Equal(3, logger.Entries.Count);
+        Assert.DoesNotContain("SECRET-CODE", log, StringComparison.Ordinal);
+        Assert.DoesNotContain("This invitation code is not valid.", log, StringComparison.Ordinal);
+    }
+
+    [UnitFact]
+    public async Task GivenHeimdallIsUnreachable_WhenACodeIsChecked_ThenUnavailableIsReturnedAndTheCodeIsNotLogged()
+    {
+        var logger = new ListLogger();
+        var gateway = new HeimdallAuthGateway(
+            new HttpClient(new ThrowingHandler("SECRET-CODE-4 offline"))
+            {
+                BaseAddress = new Uri("https://heimdall.example.test/")
+            },
+            logger);
+
+        var result = await gateway.CheckInvitationCodeAsync("SECRET-CODE-4", ScopeId, CancellationToken.None);
+
+        Assert.Equal(HeimdallAuthOutcome.Unavailable, result.Outcome);
+        Assert.DoesNotContain("SECRET-CODE", string.Join(' ', logger.Messages), StringComparison.Ordinal);
     }
 
     [UnitFact]
@@ -336,7 +757,7 @@ public sealed class HeimdallAuthGatewayTests
         var handler = new RecordingHandler(_ => Json(HttpStatusCode.TooManyRequests, "{}"));
 
         var result = await Gateway(handler).RegisterAsync(
-            "New Person", "new@example.test", "a-long-secret", ScopeId, CancellationToken.None);
+            "New Person", "new@example.test", "a-long-secret", ScopeId, null, CancellationToken.None);
 
         Assert.Equal(HeimdallAuthOutcome.RateLimited, result.Outcome);
     }
@@ -415,7 +836,7 @@ public sealed class HeimdallAuthGatewayTests
     {
         var handler = new RecordingHandler(_ => Json(HttpStatusCode.Forbidden, "{\"errors\":[\"off\"]}"));
 
-        var result = await Gateway(handler).GoogleSignInAsync("id-token", ScopeId, CancellationToken.None);
+        var result = await Gateway(handler).GoogleSignInAsync("id-token", ScopeId, null, CancellationToken.None);
 
         Assert.Equal(HeimdallAuthOutcome.Rejected, result.Outcome);
     }
@@ -432,7 +853,7 @@ public sealed class HeimdallAuthGatewayTests
             logger);
 
         await gateway.RegisterAsync(
-            "New Person", "new@example.test", "a-long-secret", ScopeId, CancellationToken.None);
+            "New Person", "new@example.test", "a-long-secret", ScopeId, null, CancellationToken.None);
         var log = string.Join(' ', logger.Messages);
 
         Assert.DoesNotContain("a-long-secret", log, StringComparison.Ordinal);
@@ -616,6 +1037,7 @@ public sealed class HeimdallAuthGatewayTests
         : HttpMessageHandler
     {
         public string Path { get; private set; } = string.Empty;
+        public string Query { get; private set; } = string.Empty;
         public string Body { get; private set; } = string.Empty;
         public AuthenticationHeaderValue? Authorization { get; private set; }
         public HttpMethod? Method { get; private set; }
@@ -625,6 +1047,7 @@ public sealed class HeimdallAuthGatewayTests
             CancellationToken cancellationToken)
         {
             Path = request.RequestUri!.AbsolutePath;
+            Query = request.RequestUri.Query;
             Method = request.Method;
             Body = request.Content is null
                 ? string.Empty
@@ -645,9 +1068,12 @@ public sealed class HeimdallAuthGatewayTests
 
     private sealed class ListLogger : ILogger<HeimdallAuthGateway>
     {
-        public List<(string? Template, string Message)> Entries { get; } = [];
+        public List<(string? Template, string Message, string? Exception)> Entries { get; } = [];
 
-        public IEnumerable<string> Messages => Entries.Select(entry => entry.Message);
+        // The rendered line and, when one was logged with it, the exception's full text (message, inner
+        // exceptions, stack): whatever a sink could write is what must not carry a secret.
+        public IEnumerable<string> Messages =>
+            Entries.Select(entry => entry.Exception is null ? entry.Message : $"{entry.Message} {entry.Exception}");
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
@@ -663,7 +1089,7 @@ public sealed class HeimdallAuthGatewayTests
             var template = state is IEnumerable<KeyValuePair<string, object?>> values
                 ? values.FirstOrDefault(value => value.Key == "{OriginalFormat}").Value as string
                 : null;
-            Entries.Add((template, formatter(state, exception)));
+            Entries.Add((template, formatter(state, exception), exception?.ToString()));
         }
     }
 }

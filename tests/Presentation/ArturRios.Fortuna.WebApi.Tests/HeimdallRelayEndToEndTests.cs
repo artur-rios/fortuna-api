@@ -3,11 +3,13 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using ArturRios.Fortuna.Integration.Security;
+using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Security;
 using ArturRios.Fortuna.WebApi.Security;
 using ArturRios.Util.Test.Attributes;
@@ -18,6 +20,11 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Http;
+using Serilog;
+using Serilog.AspNetCore;
+using Serilog.Core;
+using Serilog.Events;
+using Serilog.Extensions.Logging;
 
 namespace ArturRios.Fortuna.WebApi.Tests;
 
@@ -26,19 +33,14 @@ namespace ArturRios.Fortuna.WebApi.Tests;
 ///     forwarded-headers handling, typed client, caller headers handler and gateway, against a fake
 ///     Heimdall that answers as the real one does.
 /// </summary>
-public sealed class HeimdallRelayEndToEndTests : IDisposable
+public sealed class HeimdallRelayEndToEndTests
 {
     private const string CallerKey = "caller-key-with-at-least-32-characters-0123";
     private const string Proxy = "10.1.2.3";
     private const string EndUser = "203.0.113.50";
     private const string DefaultHeimdallBaseUrl = "https://heimdall.example.test/";
-
-    private static readonly string[] OverriddenSettings =
-    [
-        "FORTUNA_HEIMDALL_CALLER_KEY",
-        "FORTUNA_FORWARDED_KNOWN_NETWORKS",
-        "FORTUNA_FORWARDED_KNOWN_PROXIES"
-    ];
+    private static readonly Guid ConfiguredScope = Guid.Parse("00000000-0000-0000-0000-000000000076");
+    private static readonly Guid OtherScope = Guid.Parse("11111111-2222-3333-4444-555555555555");
 
     [FunctionalFact]
     public async Task GivenACallerKeyBehindATrustedProxy_WhenHeimdallRateLimits_ThenTheUserIsNamedAndTheWaitRelayed()
@@ -225,6 +227,309 @@ public sealed class HeimdallRelayEndToEndTests : IDisposable
         Assert.Empty(heimdall.Values("X-Real-IP"));
     }
 
+    [FunctionalFact]
+    public async Task GivenACodeThatCreatesTheAccount_WhenRegistering_ThenCreatedIsAnsweredWithoutThePerson()
+    {
+        // Given — Heimdall creates the account at once and names the person, as it answers a code.
+        const string personId = "0c7f3a52-5d3e-4a54-9a0e-6f1c2b3d4e5f";
+        var heimdall = new FakeHeimdall(() => new HttpResponseMessage(HttpStatusCode.Created)
+        {
+            Content = new StringContent(
+                $"{{\"data\":{{\"personId\":\"{personId}\"}}," +
+                "\"messages\":[\"Your account is ready. You can sign in now.\"],\"errors\":[],\"success\":true}",
+                Encoding.UTF8,
+                "application/json")
+        });
+        await using var factory = CreateFactory(heimdall, CallerKey);
+        using var client = factory.CreateClient();
+
+        // When
+        using var response = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "New Person",
+            email = "new@example.test",
+            password = "a-long-secret",
+            invitationCode = " ABCD-EFGH-JKMN "
+        });
+        var body = await response.Content.ReadAsStringAsync();
+
+        // Then — Heimdall had the trimmed code; the client hears "sign in now", and of no person.
+        Assert.Contains("\"invitationCode\":\"ABCD-EFGH-JKMN\"", Assert.Single(heimdall.Bodies),
+            StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        Assert.Contains("Your account is ready. You can sign in now.", body, StringComparison.Ordinal);
+        Assert.DoesNotContain(personId, body, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("personId", body, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [FunctionalFact]
+    public async Task GivenCodesHeimdallRefuses_WhenSigningUp_ThenItsAnswerIsRelayedAndNoLogLineCarriesACode()
+    {
+        // Given — Heimdall's one answer to a code it will not take: not valid, for whatever cause, a scope
+        // that takes no invitations included.
+        var heimdall = new FakeHeimdall(() => new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent(
+                "{\"data\":null,\"messages\":[],\"errors\":[\"This invitation code is not valid.\"],\"success\":false}",
+                Encoding.UTF8,
+                "application/json")
+        });
+        var log = new CollectingSink();
+        await using var factory = CreateFactory(heimdall, CallerKey, log: log.Logger);
+        using var client = factory.CreateClient();
+
+        // When
+        using var register = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "New Person",
+            email = "new@example.test",
+            password = "a-long-secret",
+            invitationCode = " NEVER-LOGGED-CODE-1 "
+        });
+        using var google = await client.PostAsJsonAsync("/api/auth/google", new
+        {
+            idToken = "id-token",
+            invitationCode = "NEVER-LOGGED-CODE-2"
+        });
+
+        // Then — both answered with Heimdall's message…
+        Assert.Equal(HttpStatusCode.BadRequest, register.StatusCode);
+        Assert.Contains("This invitation code is not valid.", await register.Content.ReadAsStringAsync(),
+            StringComparison.Ordinal);
+        Assert.Equal(HttpStatusCode.BadRequest, google.StatusCode);
+        Assert.Contains("This invitation code is not valid.", await google.Content.ReadAsStringAsync(),
+            StringComparison.Ordinal);
+        Assert.Contains("\"invitationCode\":\"NEVER-LOGGED-CODE-1\"", heimdall.Bodies[0], StringComparison.Ordinal);
+        // …the requests and the refusals were logged, and no line, property or exception holds a code.
+        Assert.Contains(log.Lines, line =>
+            line.Contains("SourceContext=\"Serilog.AspNetCore.RequestLoggingMiddleware\"", StringComparison.Ordinal) &&
+            line.Contains("RequestPath=\"/api/auth/register\"", StringComparison.Ordinal) &&
+            line.Contains("StatusCode=400", StringComparison.Ordinal));
+        Assert.Contains(log.Lines, line => line.Contains("api/auth/google", StringComparison.Ordinal) &&
+                                           line.Contains("failed with status 400", StringComparison.Ordinal));
+        Assert.DoesNotContain(log.Lines, line => line.Contains("NEVER-LOGGED-CODE", StringComparison.Ordinal));
+    }
+
+    [FunctionalFact]
+    public async Task GivenHeimdallIsUnreachable_WhenSigningUpWithACode_ThenUnavailableAndNoLogLineCarriesTheCode()
+    {
+        // Given — the transport fails. The framework's HttpClient logging writes the exception in full (at
+        // Information, which Fortuna's configuration holds back by default); the code is only ever in the body.
+        var heimdall = new FakeHeimdall(() => throw new HttpRequestException(
+            "Connection refused (heimdall.example.test:443)",
+            new SocketException((int)SocketError.ConnectionRefused)));
+        var log = new CollectingSink();
+        await using var factory = CreateFactory(heimdall, CallerKey, log: log.Logger);
+        using var client = factory.CreateClient();
+
+        // When
+        using var register = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            name = "New Person",
+            email = "new@example.test",
+            password = "a-long-secret",
+            invitationCode = "NEVER-LOGGED-CODE-3"
+        });
+        using var google = await client.PostAsJsonAsync("/api/auth/google", new
+        {
+            idToken = "id-token",
+            invitationCode = "NEVER-LOGGED-CODE-3"
+        });
+
+        // Then
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, register.StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, google.StatusCode);
+        Assert.All(heimdall.Bodies, body => Assert.Contains("\"invitationCode\":\"NEVER-LOGGED-CODE-3\"", body,
+            StringComparison.Ordinal));
+        Assert.Contains(log.Lines, line => line.Contains("could not be completed", StringComparison.Ordinal));
+        Assert.Contains(log.Lines, line => line.Contains("Connection refused", StringComparison.Ordinal));
+        Assert.DoesNotContain(log.Lines, line => line.Contains("NEVER-LOGGED-CODE", StringComparison.Ordinal));
+        Assert.DoesNotContain("NEVER-LOGGED-CODE", await register.Content.ReadAsStringAsync(),
+            StringComparison.Ordinal);
+    }
+
+    [FunctionalFact]
+    public async Task GivenACallerSuppliedScope_WhenCheckingACode_ThenHeimdallGetsFortunasScopeAndNoLineTheCode()
+    {
+        // Given — Heimdall's answer to a code it would accept.
+        var heimdall = new FakeHeimdall(() => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                "{\"data\":{\"valid\":true,\"expiresAt\":\"2026-12-09T10:30:00Z\"}," +
+                "\"messages\":[],\"errors\":[],\"success\":true}",
+                Encoding.UTF8,
+                "application/json")
+        });
+        var log = new CollectingSink();
+        await using var factory = CreateFactory(heimdall, CallerKey, log: log.Logger);
+        using var client = factory.CreateClient();
+
+        // When — the caller names another scope, in the body and in the query.
+        using var response = await client.PostAsJsonAsync($"/api/auth/invitations/check?scopeId={OtherScope}", new
+        {
+            code = " NEVER-LOGGED-CODE-5 ",
+            scopeId = OtherScope
+        });
+        var body = await response.Content.ReadAsStringAsync();
+
+        // Then — Heimdall was asked about Fortuna's scope only, by a trusted caller, with the trimmed code…
+        Assert.Equal($"{{\"code\":\"NEVER-LOGGED-CODE-5\",\"scopeId\":\"{ConfiguredScope}\"}}",
+            Assert.Single(heimdall.Bodies));
+        Assert.Equal(["/api/auth/invitations/check"], heimdall.Targets);
+        Assert.Equal([CallerKey], heimdall.Values(HeimdallCallerHeadersHandler.CallerKeyHeader));
+        // …the client got its answer and never the code, and no line holds the code.
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("\"valid\":true", body, StringComparison.Ordinal);
+        Assert.Contains("\"expiresAt\":\"2026-12-09T10:30:00Z\"", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("NEVER-LOGGED-CODE", body, StringComparison.Ordinal);
+        Assert.DoesNotContain(OtherScope.ToString(), heimdall.Bodies[0], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(log.Lines, line =>
+            line.Contains("RequestPath=\"/api/auth/invitations/check\"", StringComparison.Ordinal));
+        Assert.DoesNotContain(log.Lines, line => line.Contains("NEVER-LOGGED-CODE", StringComparison.Ordinal));
+    }
+
+    [FunctionalFact]
+    public async Task GivenACallerSuppliedScope_WhenLookingUpTheMode_ThenHeimdallIsAskedForFortunasScope()
+    {
+        // Given
+        var heimdall = new FakeHeimdall(() => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                "{\"data\":{\"mode\":\"InviteOnly\"},\"messages\":[],\"errors\":[],\"success\":true}",
+                Encoding.UTF8,
+                "application/json")
+        });
+        await using var factory = CreateFactory(heimdall, CallerKey);
+        using var client = factory.CreateClient();
+
+        // When
+        using var response = await client.GetAsync($"/api/auth/registration-mode?scopeId={OtherScope}");
+        var body = await response.Content.ReadAsStringAsync();
+
+        // Then
+        Assert.Equal([$"/api/auth/registration-mode?scopeId={ConfiguredScope}"], heimdall.Targets);
+        Assert.Equal([CallerKey], heimdall.Values(HeimdallCallerHeadersHandler.CallerKeyHeader));
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("\"mode\":\"InviteOnly\"", body, StringComparison.Ordinal);
+    }
+
+    [FunctionalFact]
+    public async Task GivenHeimdallIsUnreachable_WhenCheckingACode_ThenUnavailableAndNoLogLineCarriesTheCode()
+    {
+        // Given
+        var heimdall = new FakeHeimdall(() => throw new HttpRequestException(
+            "Connection refused (heimdall.example.test:443)",
+            new SocketException((int)SocketError.ConnectionRefused)));
+        var log = new CollectingSink();
+        await using var factory = CreateFactory(heimdall, CallerKey, log: log.Logger);
+        using var client = factory.CreateClient();
+
+        // When
+        using var check = await client.PostAsJsonAsync("/api/auth/invitations/check", new
+        {
+            code = "NEVER-LOGGED-CODE-6"
+        });
+        using var mode = await client.GetAsync("/api/auth/registration-mode");
+
+        // Then
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, check.StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, mode.StatusCode);
+        Assert.Contains("NEVER-LOGGED-CODE-6", heimdall.Bodies[0], StringComparison.Ordinal);
+        Assert.Contains(log.Lines, line => line.Contains("Connection refused", StringComparison.Ordinal));
+        Assert.DoesNotContain(log.Lines, line => line.Contains("NEVER-LOGGED-CODE", StringComparison.Ordinal));
+        Assert.DoesNotContain("NEVER-LOGGED-CODE", await check.Content.ReadAsStringAsync(),
+            StringComparison.Ordinal);
+    }
+
+    [FunctionalTheory]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.Conflict)]
+    public async Task GivenHeimdallRefusesACheck_WhenCheckingACode_ThenUnavailableWithoutItsTextOrTheCode(
+        HttpStatusCode status)
+    {
+        // Given — Heimdall answers any code valid: false, so a refusal means Fortuna, or a proxy in front
+        // of Heimdall, is misconfigured.
+        var heimdall = new FakeHeimdall(() => HeimdallError(status, "Upstream refusal text."));
+        await using var factory = CreateFactory(heimdall, CallerKey);
+        using var client = factory.CreateClient();
+
+        // When
+        using var response = await client.PostAsJsonAsync("/api/auth/invitations/check", new
+        {
+            code = "NEVER-ECHOED-CODE-7"
+        });
+        var body = await response.Content.ReadAsStringAsync();
+
+        // Then
+        Assert.Equal(1, heimdall.Calls);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Contains(HeimdallAuthMessages.ServiceUnavailable, body, StringComparison.Ordinal);
+        Assert.DoesNotContain("Upstream refusal text.", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("NEVER-ECHOED-CODE", body, StringComparison.Ordinal);
+    }
+
+    [FunctionalTheory]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.Conflict)]
+    public async Task GivenHeimdallRefusesAModeLookup_WhenLookingUpTheMode_ThenUnavailableWithoutItsText(
+        HttpStatusCode status)
+    {
+        // Given
+        var heimdall = new FakeHeimdall(() => HeimdallError(status, "Upstream refusal text."));
+        await using var factory = CreateFactory(heimdall, CallerKey);
+        using var client = factory.CreateClient();
+
+        // When
+        using var response = await client.GetAsync("/api/auth/registration-mode");
+        var body = await response.Content.ReadAsStringAsync();
+
+        // Then
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Contains(HeimdallAuthMessages.ServiceUnavailable, body, StringComparison.Ordinal);
+        Assert.DoesNotContain("Upstream refusal text.", body, StringComparison.Ordinal);
+    }
+
+    [FunctionalTheory]
+    [InlineData(HttpStatusCode.Conflict, "A person with this email already exists.", HttpStatusCode.Conflict,
+        "A person with this email already exists.")]
+    [InlineData(HttpStatusCode.Forbidden, "Google sign-in is not available for this scope.",
+        HttpStatusCode.Unauthorized, HeimdallAuthMessages.AuthenticationRejected)]
+    public async Task GivenHeimdallRefusesAGoogleSignUpWithACode_WhenSigningUp_ThenItIsAnsweredAsUc82States(
+        HttpStatusCode heimdallStatus, string heimdallMessage, HttpStatusCode expectedStatus, string expectedMessage)
+    {
+        // Given — Heimdall's answers to a Google sign-up with a code for an address the scope already holds
+        // (AuthMessages.EmailAlreadyExists, 409), and to Google in a Closed scope, where Google sign-in can't be
+        // on (AuthMessages.GoogleSignInUnavailable, 403). Neither is the password registration's answer.
+        var heimdall = new FakeHeimdall(() => HeimdallError(heimdallStatus, heimdallMessage));
+        await using var factory = CreateFactory(heimdall, CallerKey);
+        using var client = factory.CreateClient();
+
+        // When
+        using var response = await client.PostAsJsonAsync("/api/auth/google", new
+        {
+            idToken = "id-token",
+            invitationCode = "NEVER-ECHOED-CODE-8"
+        });
+        var body = await response.Content.ReadAsStringAsync();
+
+        // Then
+        Assert.Equal(expectedStatus, response.StatusCode);
+        Assert.Contains(expectedMessage, body, StringComparison.Ordinal);
+        Assert.DoesNotContain("NEVER-ECHOED-CODE", body, StringComparison.Ordinal);
+    }
+
+    private static HttpResponseMessage HeimdallError(HttpStatusCode status, string message) =>
+        new(status)
+        {
+            Content = new StringContent(
+                $"{{\"data\":null,\"messages\":[],\"errors\":[\"{message}\"],\"success\":false}}",
+                Encoding.UTF8,
+                "application/json")
+        };
+
     [Ipv6LoopbackFact]
     public async Task GivenPlainHttpHeimdallOnIpv6Loopback_WhenTheAppsClientSends_ThenTheServerAnswers()
     {
@@ -247,22 +552,12 @@ public sealed class HeimdallRelayEndToEndTests : IDisposable
         Assert.Equal(1, heimdall.Connections);
     }
 
-    public void Dispose()
-    {
-        foreach (var setting in OverriddenSettings)
-        {
-            Environment.SetEnvironmentVariable(setting, null);
-        }
-
-        // The test run's settings name this default; other classes read it from the environment.
-        Environment.SetEnvironmentVariable("FORTUNA_HEIMDALL_BASE_URL", DefaultHeimdallBaseUrl);
-    }
-
     private static WebApplicationFactory<Program> CreateFactory(
         FakeHeimdall? heimdall,
         string? callerKey,
         string heimdallBaseUrl = DefaultHeimdallBaseUrl,
-        X509Certificate2? trustedCertificate = null)
+        X509Certificate2? trustedCertificate = null,
+        Serilog.ILogger? log = null)
     {
         foreach (var setting in ValidSettings(callerKey, heimdallBaseUrl))
         {
@@ -281,6 +576,14 @@ public sealed class HeimdallRelayEndToEndTests : IDisposable
                     // Replaces only the network under the typed client the app registered.
                     services.AddHttpClient<IHeimdallAuthGateway, HeimdallAuthGateway>()
                         .ConfigurePrimaryHttpMessageHandler(() => heimdall);
+                }
+                if (log is not null)
+                {
+                    // Every line the app writes during a request: whatever logs through the framework's
+                    // loggers (the gateway, the middleware, ASP.NET Core itself) and Serilog's request log.
+                    services.AddSingleton<Microsoft.Extensions.Logging.ILoggerFactory>(
+                        new SerilogLoggerFactory(log));
+                    services.Configure<RequestLoggingOptions>(options => options.Logger = log);
                 }
                 if (trustedCertificate is not null)
                 {
@@ -343,22 +646,55 @@ public sealed class HeimdallRelayEndToEndTests : IDisposable
     {
         // Copied on arrival: the gateway disposes each request once it has its answer.
         private readonly List<(string Name, string Value)> _headers = [];
+        private readonly List<string> _bodies = [];
+        private readonly List<string> _targets = [];
 
         public int Calls { get; private set; }
+
+        /// <summary>Each request's body, in the order they arrived.</summary>
+        public IReadOnlyList<string> Bodies => _bodies;
+
+        /// <summary>Each request's path and query, in the order they arrived.</summary>
+        public IReadOnlyList<string> Targets => _targets;
 
         public IReadOnlyList<string> Values(string header) =>
             _headers.Where(entry => entry.Name == header).Select(entry => entry.Value).ToList();
 
-        protected override Task<HttpResponseMessage> SendAsync(
+        protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
             Calls++;
+            _targets.Add(request.RequestUri?.PathAndQuery ?? string.Empty);
             _headers.AddRange(request.Headers.SelectMany(
                 header => header.Value.Select(value => (header.Key, value))));
+            _bodies.Add(request.Content is null
+                ? string.Empty
+                : await request.Content.ReadAsStringAsync(cancellationToken));
 
-            return Task.FromResult(answer());
+            return answer();
         }
+    }
+
+    /// <summary>
+    ///     Keeps every event the app logs, at every level, as the text a sink could write of it: the rendered
+    ///     message, each property and the exception in full.
+    /// </summary>
+    private sealed class CollectingSink : ILogEventSink
+    {
+        private readonly ConcurrentQueue<LogEvent> _events = new();
+
+        public CollectingSink() =>
+            Logger = new LoggerConfiguration().MinimumLevel.Verbose().WriteTo.Sink(this).CreateLogger();
+
+        public Serilog.ILogger Logger { get; }
+
+        public IReadOnlyList<string> Lines => _events.Select(logEvent =>
+            string.Join(' ', new[] { logEvent.RenderMessage() }
+                .Concat(logEvent.Properties.Select(property => $"{property.Key}={property.Value}"))
+                .Append(logEvent.Exception?.ToString() ?? string.Empty))).ToList();
+
+        public void Emit(LogEvent logEvent) => _events.Enqueue(logEvent);
     }
 
     /// <summary>
@@ -496,7 +832,10 @@ public sealed class HeimdallRelayEndToEndTests : IDisposable
     /// <summary>A functional fact, skipped with its reason where the host has no IPv6 loopback.</summary>
     private sealed class Ipv6LoopbackFactAttribute : FunctionalFactAttribute
     {
-        public Ipv6LoopbackFactAttribute()
+        public Ipv6LoopbackFactAttribute(
+            [CallerFilePath] string? sourceFilePath = null,
+            [CallerLineNumber] int sourceLineNumber = -1)
+            : base(sourceFilePath: sourceFilePath, sourceLineNumber: sourceLineNumber)
         {
             if (Skip is null && !HasIpv6Loopback())
             {

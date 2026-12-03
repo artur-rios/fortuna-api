@@ -1,3 +1,4 @@
+using ArturRios.Fortuna.Shared.Security;
 using ArturRios.Mediator.Command;
 
 namespace ArturRios.Fortuna.Command.Output;
@@ -39,9 +40,32 @@ public sealed class RequestPasswordRecoveryThroughApiCommandOutput : CommandOutp
 
 /// <summary>
 ///     Deliberately empty: any field describing what happened would say whether the address was
-///     already registered (UC-81 AF-01).
+///     already registered (UC-81 AF-01). An account a code created (UC-82) is told by the message
+///     and status alone; Heimdall's person identifier is never passed on.
 /// </summary>
 public sealed class RegisterThroughApiCommandOutput : CommandOutput;
+
+/// <summary>
+///     Heimdall's answer to a code check, and nothing more: never an address, nor why a code is not valid, which
+///     Heimdall answers alike for every cause.
+/// </summary>
+public sealed class CheckInvitationCodeThroughApiCommandOutput : CommandOutput
+{
+    public bool Valid { get; set; }
+
+    /// <summary>When a valid code stops being accepted, in UTC; <c>null</c> for a code that is not valid.</summary>
+    public DateTime? ExpiresAt { get; set; }
+}
+
+/// <summary>
+///     <see cref="Mode" /> by its name as Heimdall spells it: <c>Closed</c>, <c>InviteOnly</c>, <c>OpenWithInvites</c>
+///     or <c>OpenWithoutInvites</c>. An enum rather than a string so that the OpenAPI document names the four, never
+///     null, and a client generated from it gets a closed set.
+/// </summary>
+public sealed class GetRegistrationModeThroughApiCommandOutput : CommandOutput
+{
+    public RegistrationMode Mode { get; set; }
+}
 
 public sealed class ResetPasswordThroughApiCommandOutput : CommandOutput;
 
