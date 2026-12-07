@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+
+- The native core's `serde_json` dependency is upgraded to 1.0.157, which patches RUSTSEC-2026-0649 (deserializing a
+  `RawValue` from a map skipped JSON validation) and RUSTSEC-2026-0650 (parsing a `Value` from untrusted input could
+  overflow the stack), and clears the `audit` check.
+
 ## [4.3.0] - 2026-12-02
 
 ### Added
