@@ -11,6 +11,9 @@ set -euo pipefail
 # The repository's root, wherever this is run from.
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+# shellcheck source=ci/lib/rust.sh
+. ci/lib/rust.sh
+
 manifest=native/fortuna-core/Cargo.toml
 
 msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' "$manifest")
@@ -27,6 +30,9 @@ case $installed in
     exit 1
     ;;
 esac
+
+# The yggdrasil package cache, when there is one: Cargo's downloads and sccache's compiled crates.
+rust_cache
 
 # Test on the declared minimum supported Rust version
 cargo test --manifest-path "$manifest" --locked
