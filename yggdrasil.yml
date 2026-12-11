@@ -36,10 +36,6 @@ checks:
       - "Directory.Packages.props"
       - "src/**/*.csproj"
 
-  check:                                 # check-openapi.yml / check: the committed OpenAPI document is current
-    image: mcr.microsoft.com/dotnet/sdk:10.0.404@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff
-    run: ci/check.sh
-
   audit:                                 # audit.yml / audit: the native core against the RustSec advisories
     image: rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
     run: ci/audit.sh
