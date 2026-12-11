@@ -37,12 +37,16 @@ python3 scripts/vulnerabilities.py
 dotnet format "$SOLUTION" --verify-no-changes --no-restore
 
 # Build
-dotnet build "$SOLUTION" --configuration Release --no-restore -m:1
+dotnet build "$SOLUTION" --configuration Release --no-restore
+
+# Check the committed OpenAPI document is current (what the `check` check runs, ci/check.sh). It builds the Web API
+# project again, which the build above has just done, and generates the document from it.
+python3 scripts/openapi.py --check
 
 # Check every test has a category. The run below takes every test, but the documented way to run one suite
 # (`--filter "Category=Unit"` or `"Category=Functional"`) selects by Category trait, so a test without one would be
 # missed by both. List the tests outside both categories and fail on any.
-uncategorized=$(dotnet test "$SOLUTION" --configuration Release --no-build -m:1 --list-tests \
+uncategorized=$(dotnet test "$SOLUTION" --configuration Release --no-build --list-tests \
   --filter "Category!=Unit&Category!=Functional" | sed -n 's/^    //p')
 if [ -n "$uncategorized" ]; then
   echo "ci/test.sh: these tests have no Category trait (Unit or Functional), so neither category filter runs them:" >&2

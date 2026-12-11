@@ -9,7 +9,7 @@
 # stays for its Windows build, which GitHub Actions still runs, path-filtered and never required).
 
 checks:
-  test:                                  # tests.yml / test: helper tests, build, unit and functional tests, coverage
+  test:                                  # tests.yml / test: helper tests, build, OpenAPI document, unit and functional tests, coverage
     image: mcr.microsoft.com/dotnet/sdk:10.0.404@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff
     run: ci/test.sh
     docker: true                         # the functional tests start PostgreSQL with Testcontainers
@@ -22,6 +22,15 @@ checks:
     image: docker:29.10.1-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25
     run: ci/docker.sh
     docker: true                         # docker build, on the CI engine
+    paths:                               # everything the Dockerfile COPYs (.dockerignore drops tests, docs and scripts)
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".config/dotnet-tools.json"
+      - "Directory.Build.props"
+      - "Directory.Packages.props"
+      - "src/**"
+      - "docker/**"
+      - "ci/docker.sh"
 
   check:                                 # check-openapi.yml / check: the committed OpenAPI document is current
     image: mcr.microsoft.com/dotnet/sdk:10.0.404@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff
@@ -40,8 +49,10 @@ checks:
     paths:                               # the workflow's path filter: what the native core is built from
       - "native/**"
       - "docs/openapi/fortuna.json"      # build.rs generates the operation table and the C header from it
+      - "src/Infrastructure/ArturRios.Fortuna.Data/Seeding/iso_4217.json"   # operation.rs include_str!s it
       - ".github/workflows/native-core.yml"
       - "ci/native-*.sh"
+      - "ci/lib/rust.sh"
 
   native-build:                          # native-core.yml / build, Linux leg: fmt, clippy, tests, release build, header
     image: rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
@@ -49,5 +60,7 @@ checks:
     paths:                               # the same filter
       - "native/**"
       - "docs/openapi/fortuna.json"
+      - "src/Infrastructure/ArturRios.Fortuna.Data/Seeding/iso_4217.json"
       - ".github/workflows/native-core.yml"
       - "ci/native-*.sh"
+      - "ci/lib/rust.sh"

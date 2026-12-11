@@ -14,9 +14,15 @@ set -euo pipefail
 # The repository's root, wherever this is run from.
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+# shellcheck source=ci/lib/rust.sh
+. ci/lib/rust.sh
+
 manifest=native/fortuna-core/Cargo.toml
 
 rustup component add clippy rustfmt
+
+# The yggdrasil package cache, when there is one: Cargo's downloads and sccache's compiled crates.
+rust_cache
 
 # Check formatting
 cargo fmt --manifest-path "$manifest" -- --check
@@ -36,7 +42,7 @@ git -c safe.directory="$PWD" diff --exit-code -- native/fortuna-core/include/for
 
 # Compile C and C++ header consumers
 smoke=$(mktemp -d)
-trap 'rm -rf "$smoke"' EXIT
+trap 'rm -rf "$smoke"; rust_cache_stop' EXIT
 release=native/fortuna-core/target/release
 cc native/fortuna-core/tests/header_smoke.c -L "$release" -lfortuna_core -o "$smoke/fortuna-header-c"
 c++ -x c++ native/fortuna-core/tests/header_smoke.c -L "$release" -lfortuna_core -o "$smoke/fortuna-header-cpp"
