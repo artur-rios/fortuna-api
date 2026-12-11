@@ -9,6 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
+- GHSA-jhxf-6qff-p2jg (a denial of service in `Microsoft.Bcl.Cryptography` up to 10.0.15, which failed NuGet's
+  restore audit with `NU1903`): `ArturRios.Jwt` 1.5.0 → 1.5.1, `ArturRios.Util.WebApi` 6.0.2 → 6.0.3 and, test-only,
+  `ArturRios.Util.Test` 6.1.2 → 6.1.3. They require the fixed 10.0.16 themselves, in place of the 10.0.2 that
+  `Microsoft.IdentityModel.Tokens` asks for, so no pin is needed.
+
 - The native core's `serde_json` dependency is upgraded to 1.0.157, which patches RUSTSEC-2026-0649 (deserializing a
   `RawValue` from a map skipped JSON validation) and RUSTSEC-2026-0650 (parsing a `Value` from untrusted input could
   overflow the stack), and clears the `audit` check.
