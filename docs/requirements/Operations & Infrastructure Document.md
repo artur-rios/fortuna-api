@@ -109,7 +109,7 @@ to write a row.
 ```
 fortuna-api/
 ├── .github/workflows/            native-core.yml (the Windows build; Jenkins runs the other checks)
-├── ci/                           the scripts of the Jenkins checks (test, docker, check, audit, native-*)
+├── ci/                           the scripts of the Jenkins checks (test, docker, audit, native-*)
 ├── docker/                       local, development, homologation and production .env.example
 ├── docs/
 │   ├── initial/                  Brainstorm, Project Overview, Technology Stack, Workflow, Business Rules
@@ -545,14 +545,16 @@ process is described in [CONTRIBUTING.md](../../CONTRIBUTING.md#releasing).
 on every pull request into `develop` and `main` and on every commit to either branch; each check is a
 script under `ci/` that also runs on a developer machine. The checks that report required results run
 with no path filters — a filter would let a change to an unlisted path merge without evidence that
-anything still passes. Only the two native checks, which run only when the native core or the OpenAPI
-document it is generated from changes, are path-filtered: Jenkins reports a skipped one as passed.
+anything still passes. Two kinds are path-filtered, and Jenkins reports a skipped one as passed: the
+two native checks, which run only when the native core or the OpenAPI document it is generated from
+changes, and `docker`, which runs only when what the image build reads besides the sources changes (the
+Dockerfile, its context, the project and package files): `test` compiles every source change in the
+same Release configuration, and the deploy to development builds the image.
 
 | Check | `ci/` script | Stages |
 | --- | --- | --- |
-| `test` | `test.sh` | Test the helper scripts → check for a blank line above every `return`, `break` and `yield` → restore → scan for vulnerable dependencies → check formatting (`dotnet format --verify-no-changes`) → build once in Release → unit suite (`Category=Unit`) → functional suite (`Category=Functional`, on a Testcontainers PostgreSQL) → merge the coverage reports and fail below the floor (the report is kept with the build) |
+| `test` | `test.sh` | Test the helper scripts → check for a blank line above every `return`, `break` and `yield` → restore → scan for vulnerable dependencies → check formatting (`dotnet format --verify-no-changes`) → build once in Release → regenerate the OpenAPI document from the code and fail if the committed one differs (IR-14) → unit suite (`Category=Unit`) → functional suite (`Category=Functional`, on a Testcontainers PostgreSQL) → merge the coverage reports and fail below the floor (the report is kept with the build) |
 | `docker` | `docker.sh` | Build the container image |
-| `check` | `check.sh` | Regenerate the OpenAPI document from the code and fail if the committed one differs (IR-14) |
 | `native-msrv` | `native-msrv.sh` | Test the native core on the declared minimum Rust version (IR-21 … IR-25) |
 | `native-build` | `native-build.sh` | Format-check, lint and test the Rust boundary on Linux → build the release dynamic library → reject generated-header drift → compile the C and C++ header consumers (IR-21 … IR-25) |
 | `audit` | `audit.sh` | Check the native core's Cargo dependencies against the RustSec advisory database — on every pull request, so a newly published advisory fails it without any change here |

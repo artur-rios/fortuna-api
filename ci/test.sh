@@ -39,8 +39,8 @@ dotnet format "$SOLUTION" --verify-no-changes --no-restore
 # Build
 dotnet build "$SOLUTION" --configuration Release --no-restore
 
-# Check the committed OpenAPI document is current (what the `check` check runs, ci/check.sh). It builds the Web API
-# project again, which the build above has just done, and generates the document from it.
+# Check the committed OpenAPI document is current (IR-14). It builds the Web API project again, which the build
+# above has just done, and generates the document from it.
 python3 scripts/openapi.py --check
 
 # Check every test has a category. The run below takes every test, but the documented way to run one suite
