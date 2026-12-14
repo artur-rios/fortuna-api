@@ -4,6 +4,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Testcontainers.PostgreSql;
 
+[assembly: AssemblyFixture(typeof(ArturRios.Fortuna.Data.Tests.PostgresServerCleanup))]
+
 namespace ArturRios.Fortuna.Data.Tests;
 
 /// <summary>
@@ -18,8 +20,8 @@ namespace ArturRios.Fortuna.Data.Tests;
 ///     image is the major version production runs.
 ///     <para>
 ///         The server starts when the first PostgreSQL test asks for a database, not with the assembly, so a run of
-///         the unit tests alone needs no Docker. It is removed when the test process exits (Ryuk, Testcontainers'
-///         reaper, is off in CI).
+///         the unit tests alone needs no Docker. <see cref="PostgresServerCleanup" /> removes it after the last test
+///         (Ryuk, Testcontainers' reaper, is off in CI).
 ///     </para>
 /// </remarks>
 public sealed class PostgresServer
@@ -35,23 +37,21 @@ public sealed class PostgresServer
     // A database can only be copied while nobody is connected to it, so copies are made one at a time.
     private readonly SemaphoreSlim copying = new(1, 1);
 
-    static PostgresServer()
-    {
-        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
-        {
-            if (Shared.IsValueCreated && Shared.Value.IsCompletedSuccessfully)
-            {
-                Shared.Value.Result.container.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            }
-        };
-    }
-
     private PostgresServer()
     {
     }
 
     /// <summary>The run's server, started and its template migrated by the first caller.</summary>
     public static Task<PostgresServer> GetAsync() => Shared.Value;
+
+    /// <summary>Removes the server's container, if a test started it.</summary>
+    internal static async ValueTask RemoveAsync()
+    {
+        if (Shared.IsValueCreated && Shared.Value.IsCompletedSuccessfully)
+        {
+            await (await Shared.Value).container.DisposeAsync();
+        }
+    }
 
     private static async Task<PostgresServer> StartAsync()
     {
@@ -116,6 +116,16 @@ public sealed class PostgresServer
         await using var command = new NpgsqlCommand(sql, connection);
         await command.ExecuteNonQueryAsync();
     }
+}
+
+/// <summary>Removes the shared server's container once every test of the assembly has run.</summary>
+/// <remarks>
+///     Part of the test run, not of the process's exit: xUnit gives a test process a few seconds to exit, then kills it
+///     and fails the run (<c>TestPipelineException</c>), and on a busy machine removing the container can take longer.
+/// </remarks>
+public sealed class PostgresServerCleanup : IAsyncDisposable
+{
+    public ValueTask DisposeAsync() => PostgresServer.RemoveAsync();
 }
 
 /// <summary>A copy of the migrated template for one test or one fixture, dropped when it is disposed.</summary>
