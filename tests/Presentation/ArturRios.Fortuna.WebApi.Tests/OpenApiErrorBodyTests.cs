@@ -49,7 +49,7 @@ public sealed class OpenApiErrorBodyTests
                 ["FORTUNA_HEIMDALL_BASE_URL"] = "https://heimdall.example.test",
                 ["FORTUNA_HEIMDALL_JWKS_URL"] = TestHeimdallKeySet.Url,
                 ["FORTUNA_LOCAL_TOKEN_SECRET"] = "fortuna-tests-local-token-secret-with-enough-entropy",
-                ["FORTUNA_HEIMDALL_SCOPE_ID"] = "00000000-0000-0000-0000-000000000155"
+                ["FORTUNA_HEIMDALL_SCOPE_ID"] = TestHeimdallKeySet.ScopeIdText
             };
             foreach (var setting in settings)
             {
@@ -172,7 +172,7 @@ public sealed class OpenApiErrorBodyTests
 
     private static void Authorize(HttpClient client, HeimdallRoles role)
     {
-        var identity = new FortunaIdentity(Guid.NewGuid(), (int)role, Guid.NewGuid(), []) { DisplayName = "Probe" };
+        var identity = new FortunaIdentity(Guid.NewGuid(), (int)role, TestHeimdallKeySet.ScopeId, []) { DisplayName = "Probe" };
         var configuration = new JwtConfiguration(3600, "heimdall-tests", "fortuna-tests", string.Empty,
             new FortunaIdentityMapper().ToClaims(identity));
         client.DefaultRequestHeaders.Authorization =

@@ -63,7 +63,7 @@ public sealed class AuthenticationTests
         var identity = new FortunaIdentity(
             Guid.NewGuid(),
             (int)HeimdallRoles.User,
-            Guid.NewGuid(),
+            TestHeimdallKeySet.ScopeId,
             ["fortuna.read", "fortuna.write"])
         {
             DisplayName = "Ada Lovelace"
@@ -168,7 +168,7 @@ public sealed class AuthenticationTests
         await using var factory = CreateFactory();
         using var client = factory.CreateClient();
         var subject = Guid.NewGuid();
-        var scope = Guid.NewGuid();
+        var scope = TestHeimdallKeySet.ScopeId;
         Authorize(client, TokenFor(subject, HeimdallRoles.User, scopeId: scope,
             permissions: ["fortuna.read", "fortuna.write"]));
 
@@ -180,6 +180,71 @@ public sealed class AuthenticationTests
         Assert.Equal((int)HeimdallRoles.User, actor.RoleId);
         Assert.Equal(scope, actor.ScopeId);
         Assert.Equal(["fortuna.read", "fortuna.write"], actor.Permissions);
+    }
+
+    [FunctionalFact]
+    public async Task GivenAUserTokenForAnotherScope_WhenProtectedEndpointIsRequested_ThenUnauthorizedIsReturned()
+    {
+        await using var factory = CreateFactory();
+        using var client = factory.CreateClient();
+        Authorize(client, TokenFor(Guid.NewGuid(), HeimdallRoles.User, scopeId: Guid.NewGuid()));
+
+        var response = await client.GetAsync("/__tests/authentication/actor", CancellationToken.None);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [FunctionalFact]
+    public async Task GivenAUserTokenWithoutAScope_WhenProtectedEndpointIsRequested_ThenUnauthorizedIsReturned()
+    {
+        await using var factory = CreateFactory();
+        using var client = factory.CreateClient();
+        Authorize(client, TokenFor(Guid.NewGuid(), HeimdallRoles.User, withoutScope: true));
+
+        var response = await client.GetAsync("/__tests/authentication/actor", CancellationToken.None);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [FunctionalTheory]
+    [InlineData(true, HttpStatusCode.OK)]
+    [InlineData(false, HttpStatusCode.Unauthorized)]
+    public async Task GivenAScopeAdminToken_WhenProtectedEndpointIsRequested_ThenOnlyAnOwnerOfFortunasScopeIsAdmitted(
+        bool ownsFortunasScope, HttpStatusCode expected)
+    {
+        await using var factory = CreateFactory();
+        using var client = factory.CreateClient();
+        Guid[] owned = ownsFortunasScope ? [Guid.NewGuid(), TestHeimdallKeySet.ScopeId] : [Guid.NewGuid()];
+        Authorize(client, TokenFor(Guid.NewGuid(), HeimdallRoles.ScopeAdmin, ownedScopeIds: owned));
+
+        var response = await client.GetAsync("/__tests/authentication/actor", CancellationToken.None);
+
+        Assert.Equal(expected, response.StatusCode);
+    }
+
+    [FunctionalFact]
+    public async Task GivenASystemAdminTokenWithoutAScope_WhenProtectedEndpointIsRequested_ThenTheActorIsAdmitted()
+    {
+        await using var factory = CreateFactory();
+        using var client = factory.CreateClient();
+        Authorize(client, TokenFor(Guid.NewGuid(), HeimdallRoles.SystemAdmin));
+
+        var response = await client.GetAsync("/__tests/authentication/actor", CancellationToken.None);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [FunctionalFact]
+    public async Task GivenALocalAccountToken_WhenProtectedEndpointIsRequested_ThenNoScopeIsRequired()
+    {
+        await using var factory = CreateFactory();
+        using var client = factory.CreateClient();
+        var issued = factory.Services.GetRequiredService<ILocalAuthTokenIssuer>().Issue(Guid.NewGuid(), "Local User");
+        Authorize(client, issued.Token);
+
+        var response = await client.GetAsync("/__tests/authentication/actor", CancellationToken.None);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
     }
 
     /// <summary>
@@ -265,18 +330,27 @@ public sealed class AuthenticationTests
         string audience = Audience,
         double lifetimeSeconds = 3600,
         Guid? scopeId = null,
-        IReadOnlyCollection<string>? permissions = null)
+        IReadOnlyCollection<string>? permissions = null,
+        bool withoutScope = false,
+        IReadOnlyCollection<Guid>? ownedScopeIds = null)
     {
-        var identity = new FortunaIdentity(subject, (int)role, scopeId, permissions ?? [])
+        // Heimdall names a User's scope in every token it issues them: by default, Fortuna's.
+        var scope = withoutScope ? null : scopeId ?? (role == HeimdallRoles.User ? TestHeimdallKeySet.ScopeId : null);
+        var identity = new FortunaIdentity(subject, (int)role, scope, permissions ?? [])
         {
             DisplayName = "Test User"
         };
+        var tokenClaims = new FortunaIdentityMapper().ToClaims(identity);
+
+        if (ownedScopeIds is not null)
+        {
+            tokenClaims[HeimdallScopeRule.OwnedScopesClaim] = string.Join(",", ownedScopeIds);
+        }
 
         if (lifetimeSeconds < 0)
         {
             var now = DateTime.UtcNow;
-            var claims = new FortunaIdentityMapper().ToClaims(identity)
-                .Select(claim => new Claim(claim.Key, claim.Value));
+            var claims = tokenClaims.Select(claim => new Claim(claim.Key, claim.Value));
             var descriptor = new SecurityTokenDescriptor
             {
                 Subject = new ClaimsIdentity(claims),
@@ -299,7 +373,7 @@ public sealed class AuthenticationTests
             issuer,
             audience,
             string.Empty,
-            new FortunaIdentityMapper().ToClaims(identity));
+            tokenClaims);
 
         return key is null
             ? TestHeimdallKeySet.Sign(configuration)
@@ -331,7 +405,7 @@ public sealed class AuthenticationTests
         ,
         ["FORTUNA_HEIMDALL_JWKS_URL"] = TestHeimdallKeySet.Url,
         ["FORTUNA_LOCAL_TOKEN_SECRET"] = "fortuna-tests-local-token-secret-with-enough-entropy",
-        ["FORTUNA_HEIMDALL_SCOPE_ID"] = "00000000-0000-0000-0000-000000000076"
+        ["FORTUNA_HEIMDALL_SCOPE_ID"] = TestHeimdallKeySet.ScopeIdText
     };
 
     private sealed class StubUserProfileProvisioner : IUserProfileProvisioner

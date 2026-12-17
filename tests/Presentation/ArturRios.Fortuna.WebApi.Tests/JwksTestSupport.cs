@@ -65,7 +65,7 @@ internal static class JwksTestSupport
         ["FORTUNA_LOCAL_AUTH_RECOVERY_CODE_COUNT"] = "10",
         ["FORTUNA_HEIMDALL_BASE_URL"] = "https://heimdall.example.test",
         ["FORTUNA_HEIMDALL_JWKS_URL"] = JwksUrl,
-        ["FORTUNA_HEIMDALL_SCOPE_ID"] = "00000000-0000-0000-0000-000000000076",
+        ["FORTUNA_HEIMDALL_SCOPE_ID"] = TestHeimdallKeySet.ScopeIdText,
         ["FORTUNA_LOCAL_TOKEN_SECRET"] = LocalSecret,
         ["FORTUNA_LOCAL_TOKEN_ISSUER"] = null
     };

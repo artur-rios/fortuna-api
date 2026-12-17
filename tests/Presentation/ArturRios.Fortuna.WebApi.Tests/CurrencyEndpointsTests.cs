@@ -123,7 +123,7 @@ public sealed class CurrencyEndpointsTests : IAsyncLifetime
         var identity = new FortunaIdentity(
             Guid.NewGuid(),
             (int)HeimdallRoles.User,
-            Guid.NewGuid(),
+            TestHeimdallKeySet.ScopeId,
             [])
         {
             DisplayName = "Currency User"

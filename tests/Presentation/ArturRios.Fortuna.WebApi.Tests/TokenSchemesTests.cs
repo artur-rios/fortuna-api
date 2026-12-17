@@ -617,7 +617,7 @@ public sealed class TokenSchemesTests : IDisposable
     }
 
     private static Dictionary<string, string> Claims(Guid subject, bool localClaim) =>
-        new FortunaIdentityMapper().ToClaims(new FortunaIdentity(subject, (int)HeimdallRoles.User, null, [])
+        new FortunaIdentityMapper().ToClaims(new FortunaIdentity(subject, (int)HeimdallRoles.User, TestHeimdallKeySet.ScopeId, [])
         {
             DisplayName = "Test User",
             IsLocal = localClaim

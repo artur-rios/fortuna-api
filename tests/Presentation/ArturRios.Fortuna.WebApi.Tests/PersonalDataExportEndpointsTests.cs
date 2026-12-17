@@ -253,7 +253,7 @@ public sealed class PersonalDataExportEndpointsTests : IAsyncLifetime
 
     private static void Authorize(HttpClient client, Guid subject, HeimdallRoles role = HeimdallRoles.User)
     {
-        var identity = new FortunaIdentity(subject, (int)role, Guid.NewGuid(), [])
+        var identity = new FortunaIdentity(subject, (int)role, TestHeimdallKeySet.ScopeId, [])
         {
             DisplayName = "Portable Owner"
         };
