@@ -7,6 +7,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Operators: Heimdall's email to Fortuna's people (sign-up confirmation, verification, password reset,
+  second-factor codes, registration invitations and the rest) can come from Fortuna instead of Heimdall. In each
+  environment, list Fortuna's address for Heimdall's client in Hermes (`HERMES_CLIENTS__<n>__SENDERS__<i>`), then,
+  as a Heimdall System Admin, set the scope's sender to `Fortuna` at that address (IR-28; Operations &
+  Infrastructure Document, 6.1). It needs Hermes 1.2.0, heimdall-api 8.5.0 and heimdall-ui 4.7.0; nothing in
+  Fortuna changes (#301).
+
 ### Security
 
 - GHSA-jhxf-6qff-p2jg (a denial of service in `Microsoft.Bcl.Cryptography` up to 10.0.15, which failed NuGet's

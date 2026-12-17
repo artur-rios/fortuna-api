@@ -168,6 +168,7 @@ fortuna-api/
 | IR-25 | Native CI shall build and test the library on Windows and Linux, reject generated-header drift, and publish both platform artifacts on every pull request into and every commit to `develop` and `main` that changes the native core or the OpenAPI document it is generated from |
 | IR-26 | The native core shall own a namespaced SQLite schema independent from EF migrations; monetary values in it shall use SQLite `TEXT` and arbitrary-precision JSON serialization |
 | IR-27 | The hosted API shall expose Prometheus metrics only on a dedicated private listener, selected by the connection's local port and never by a request header, outside authentication and the OpenAPI document |
+| IR-28 | In each environment, the email Heimdall sends Fortuna's people shall come from Fortuna: Fortuna's scope in Heimdall has the sender `Fortuna` at Fortuna's address on that environment's mail domain, an address that environment's Hermes lists for Heimdall's client ([6.1](#61-fortunas-scope-in-heimdall)) |
 
 ---
 
@@ -519,6 +520,36 @@ The managed HTTP host remains an alternative local deployment: it selects `SQLit
 applies the EF SQLite migration set. The native and managed SQLite schemas are separate persistence
 implementations and are not interchangeable files.
 
+### 6.1 Fortuna's scope in Heimdall
+
+Fortuna is one scope in each environment's Heimdall, created there once; its public identifier is
+`FORTUNA_HEIMDALL_SCOPE_ID` ([3](#3-configuration)). People never see Heimdall: they sign up, sign in and
+reset their password on Fortuna's own pages, and the email Heimdall sends them comes from Fortuna (IR-28).
+That is every email Heimdall sends a User of the scope or an address invited to it: the sign-up
+confirmation, the registration-attempt notice, email verification, password reset, second-factor codes,
+the email-change notice, the restriction-lift notice and registration invitations, including those the
+owner sends from Heimdall's UI. Email to Scope Admins and System Admins still comes from Heimdall.
+
+| Setting | Value |
+| --- | --- |
+| Link bases (`EmailVerificationUrl`, `PasswordResetUrl`, `RegistrationInvitationUrl`) | Pages of fortuna-ui, listed under *Emailed links* in [its Operations & Infrastructure Document](https://git.techcraftsmen.net/artur-rios/fortuna-ui/src/branch/develop/docs/requirements/Operations%20%26%20Infrastructure%20Document.md) |
+| Sender (`senderName`, `senderAddress`) | `Fortuna` at Fortuna's address on the environment's mail domain: `fortuna@example.com` in production. Homologation's Mailgun sandbox sends only from its own domain, so there the address is `fortuna@` that sandbox domain |
+
+Set the sender in each environment, homologation first, in this order:
+
+1. **List the address for Heimdall's client in that environment's Hermes** (Hermes 1.2.0 or later):
+   `HERMES_CLIENTS__<n>__SENDERS__<i>=Fortuna <fortuna@example.com>`, where `<n>` is Heimdall's place in
+   Hermes' `HERMES_CLIENTS` list and `<i>` the next free place in that client's `SENDERS`. Then redeploy
+   hermes-api, which reads its clients once, at startup.
+2. **As a Heimdall System Admin, set the scope's sender** to the name `Fortuna` and that address, in the
+   scope's email settings in Heimdall's UI (heimdall-api 8.5.0 and heimdall-ui 4.7.0 or later). Only a System
+   Admin may change it, and Heimdall refuses an address Hermes does not list for its client.
+
+An environment whose Hermes has no Mailgun credentials logs its email instead of sending it, but Heimdall
+still checks the address against that Hermes, so the order is the same there. If the address is later
+removed from Hermes, Heimdall sends the email from its own sender instead, with a warning naming the scope,
+so the person still gets it: list the address again, or clear the scope's sender.
+
 ---
 
 ## 7. Build & Delivery
@@ -593,3 +624,4 @@ and a continuous integration run answer the same question, and so that raising i
 | In-process desktop native core and C ABI | IR-21 … IR-26 | — |
 | Health and monitoring | FR-HC-01 … FR-HC-17 | UC-75 |
 | Metrics | IR-27 | — |
+| Email sent as Fortuna | IR-28 | — |
