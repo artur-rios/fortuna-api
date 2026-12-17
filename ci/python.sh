@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Sourced by ci/test.sh and ci/check.sh (not run on its own): makes sure `python3` is on the PATH.
+# Sourced by ci/test.sh (not run on its own): makes sure `python3` is on the PATH.
 #
 # The repository's checks run Python helpers (scripts/*.py: the vulnerability scan, the coverage gate, the OpenAPI
 # document check). The GitHub runner had python3 already; the pinned .NET SDK image has none, and a check may run as

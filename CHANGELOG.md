@@ -7,6 +7,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.4.0] - 2026-12-17
+
+### Added
+
+- Operators: Heimdall's email to Fortuna's people (sign-up confirmation, verification, password reset,
+  second-factor codes, registration invitations and the rest) can come from Fortuna instead of Heimdall. In each
+  environment, list Fortuna's address for Heimdall's client in Hermes (`HERMES_CLIENTS__<n>__SENDERS__<i>`), then,
+  as a Heimdall System Admin, set the scope's sender to `Fortuna` at that address (IR-28; Operations &
+  Infrastructure Document, 6.1). It needs Hermes 1.2.0, heimdall-api 8.5.0 and heimdall-ui 4.7.0; nothing in
+  Fortuna changes (#301).
+
+### Fixed
+
+- A person signed in through Heimdall was refused with `401` on every request (#303): Fortuna required the audience
+  `fortuna`, but Heimdall gives every token its `HEIMDALL_AUTH_TOKEN_AUDIENCE`, `heimdall`. **Operators:** set
+  `FORTUNA_AUTH_TOKEN_AUDIENCE` to Heimdall's `HEIMDALL_AUTH_TOKEN_AUDIENCE` (`heimdall`) when you deploy this release,
+  not before it; the example env files now say so.
+
+### Security
+
+- A token Heimdall issued is admitted only for Fortuna's scope (`FORTUNA_HEIMDALL_SCOPE_ID`, FR-ID-56): a User's when
+  its `scopeId` names it, a Scope Admin's when its `ownedScopeIds` include it, and a System Admin's, Fortuna's instance
+  administrator, as before. Any other answers `401`, and a Warning names the token's scopes and Fortuna's. Heimdall
+  gives every scope's tokens the same issuer and audience, so without this check a person of any of its scopes could
+  have used Fortuna once the audience is Heimdall's. Local-account tokens are unchanged.
+
+- GHSA-jhxf-6qff-p2jg (a denial of service in `Microsoft.Bcl.Cryptography` up to 10.0.15, which failed NuGet's
+  restore audit with `NU1903`): `ArturRios.Jwt` 1.5.0 → 1.5.1, `ArturRios.Util.WebApi` 6.0.2 → 6.0.3 and, test-only,
+  `ArturRios.Util.Test` 6.1.2 → 6.1.3. They require the fixed 10.0.16 themselves, in place of the 10.0.2 that
+  `Microsoft.IdentityModel.Tokens` asks for, so no pin is needed.
+
+- The native core's `serde_json` dependency is upgraded to 1.0.157, which patches RUSTSEC-2026-0649 (deserializing a
+  `RawValue` from a map skipped JSON validation) and RUSTSEC-2026-0650 (parsing a `Value` from untrusted input could
+  overflow the stack), and clears the `audit` check.
+
 ## [4.3.0] - 2026-12-02
 
 ### Added
@@ -508,7 +543,8 @@ holders sign in again.
 - A public liveness check that reports the API contract version, an administrator-only detailed health check, and
   Prometheus metrics on a private port.
 
-[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.3.0...HEAD
+[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.4.0...HEAD
+[4.4.0]: https://github.com/artur-rios/fortuna-api/compare/v4.3.0...v4.4.0
 [4.3.0]: https://github.com/artur-rios/fortuna-api/compare/v4.2.0...v4.3.0
 [4.2.0]: https://github.com/artur-rios/fortuna-api/compare/v4.1.0...v4.2.0
 [4.1.0]: https://github.com/artur-rios/fortuna-api/compare/v4.0.1...v4.1.0

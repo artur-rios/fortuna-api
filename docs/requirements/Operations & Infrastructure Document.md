@@ -109,7 +109,7 @@ to write a row.
 ```
 fortuna-api/
 ├── .github/workflows/            native-core.yml (the Windows build; Jenkins runs the other checks)
-├── ci/                           the scripts of the Jenkins checks (test, docker, check, audit, native-*)
+├── ci/                           the scripts of the Jenkins checks (test, docker, audit, native-*)
 ├── docker/                       local, development, homologation and production .env.example
 ├── docs/
 │   ├── initial/                  Brainstorm, Project Overview, Technology Stack, Workflow, Business Rules
@@ -168,6 +168,7 @@ fortuna-api/
 | IR-25 | Native CI shall build and test the library on Windows and Linux, reject generated-header drift, and publish both platform artifacts on every pull request into and every commit to `develop` and `main` that changes the native core or the OpenAPI document it is generated from |
 | IR-26 | The native core shall own a namespaced SQLite schema independent from EF migrations; monetary values in it shall use SQLite `TEXT` and arbitrary-precision JSON serialization |
 | IR-27 | The hosted API shall expose Prometheus metrics only on a dedicated private listener, selected by the connection's local port and never by a request header, outside authentication and the OpenAPI document |
+| IR-28 | In each environment, the email Heimdall sends Fortuna's people shall come from Fortuna: Fortuna's scope in Heimdall has the sender `Fortuna` at Fortuna's address on that environment's mail domain, an address that environment's Hermes lists for Heimdall's client ([6.1](#61-fortunas-scope-in-heimdall)) |
 
 ---
 
@@ -182,7 +183,7 @@ process at startup rather than surfacing as a failure later (IR-08).
 | Runtime | `ASPNETCORE_ENVIRONMENT` | `Development` in the local and development environments; `Production` in homologation and production. Governs Swagger, the developer exception page and EF diagnostics. |
 | Database | `FORTUNA_DATA_CONNECTIONSTRING`, `FORTUNA_DATA_DATABASETYPE` | `PostgreSql` plus a server connection string for shared deployments; `SQLite` plus either `Data Source=/path/fortuna.db` or the file path alone for desktop offline mode. PostgreSQL credentials are **secret**. |
 | Migrations | `FORTUNA_RUN_MIGRATIONS` | Whether the entrypoint applies pending migrations before starting. `false` when they are applied out of band. |
-| Token validation | `FORTUNA_HEIMDALL_JWKS_URL`, `FORTUNA_AUTH_TOKEN_ISSUER`, `FORTUNA_AUTH_TOKEN_AUDIENCE` | Heimdall's tokens are ES256, verified with the public keys Heimdall publishes at the required `FORTUNA_HEIMDALL_JWKS_URL` (HTTP or HTTPS; inside yggdrasil `http://heimdall-api.<environment>:8080/.well-known/jwks.json`, over the internal network). The key set is fetched when a token under Heimdall's issuer names a key Fortuna does not know, at most once a minute; that request waits for the fetch (at most five seconds), and a failed fetch keeps the keys already known. Each key verifies its own algorithm only, and only these keys verify a Heimdall token: its former HS256 tokens are answered `401`. `FORTUNA_AUTH_TOKEN_SECRET` and `FORTUNA_AUTH_TOKEN_SECRET_PREVIOUS`, which held Heimdall's former HS256 secret, were removed in 4.0.0 and are no longer read; while either is still set, startup logs a warning naming it, never its value. Under yggdrasil the compose file no longer passes either variable to the container, so the warning never appears there: check the store with `ygg vars list <scope> --keys`. |
+| Token validation | `FORTUNA_HEIMDALL_JWKS_URL`, `FORTUNA_AUTH_TOKEN_ISSUER`, `FORTUNA_AUTH_TOKEN_AUDIENCE` | Heimdall's tokens are ES256, verified with the public keys Heimdall publishes at the required `FORTUNA_HEIMDALL_JWKS_URL` (HTTP or HTTPS; inside yggdrasil `http://heimdall-api.<environment>:8080/.well-known/jwks.json`, over the internal network). The key set is fetched when a token under Heimdall's issuer names a key Fortuna does not know, at most once a minute; that request waits for the fetch (at most five seconds), and a failed fetch keeps the keys already known. Each key verifies its own algorithm only, and only these keys verify a Heimdall token: its former HS256 tokens are answered `401`. The issuer and audience are Heimdall's own `HEIMDALL_AUTH_TOKEN_ISSUER` and `HEIMDALL_AUTH_TOKEN_AUDIENCE` (`heimdall` and `heimdall` in every environment): Heimdall gives every scope's tokens the same audience, so Fortuna also admits a Heimdall token only for `FORTUNA_HEIMDALL_SCOPE_ID` (FR-ID-56), and logs a refused one with its scopes and Fortuna's. `FORTUNA_AUTH_TOKEN_SECRET` and `FORTUNA_AUTH_TOKEN_SECRET_PREVIOUS`, which held Heimdall's former HS256 secret, were removed in 4.0.0 and are no longer read; while either is still set, startup logs a warning naming it, never its value. Under yggdrasil the compose file no longer passes either variable to the container, so the warning never appears there: check the store with `ygg vars list <scope> --keys`. |
 | Local tokens | `FORTUNA_LOCAL_TOKEN_SECRET`, `FORTUNA_LOCAL_TOKEN_ISSUER` | Fortuna's own HS256 key (required, at least 32 characters, never shared) and issuer (default `fortuna-local`, different from `FORTUNA_AUTH_TOKEN_ISSUER`) for local-account tokens. A token is a local-account token when it names this issuer. **Secret.** |
 | Test secret hashing | `FORTUNA_INSECURE_TEST_SECRET_HASHING` | Unset: local-account secrets and recovery codes are derived at the production Argon2id cost (600 MB and 16 lanes for secrets). `true` selects the cheapest cost Argon2id accepts, for the test suite only (`tests/default.runsettings` sets it). Startup refuses it anywhere but Development (unset `ASPNETCORE_ENVIRONMENT` counts as Production), and no secret stored under it verifies once it is removed: **never set it in a deployment.** |
 | Token lifetime | `FORTUNA_AUTH_TOKEN_EXPIRATION_IN_SECONDS` | Bounds the window in which a token revoked at Heimdall is still accepted here (NFR-14). |
@@ -519,6 +520,36 @@ The managed HTTP host remains an alternative local deployment: it selects `SQLit
 applies the EF SQLite migration set. The native and managed SQLite schemas are separate persistence
 implementations and are not interchangeable files.
 
+### 6.1 Fortuna's scope in Heimdall
+
+Fortuna is one scope in each environment's Heimdall, created there once; its public identifier is
+`FORTUNA_HEIMDALL_SCOPE_ID` ([3](#3-configuration)). People never see Heimdall: they sign up, sign in and
+reset their password on Fortuna's own pages, and the email Heimdall sends them comes from Fortuna (IR-28).
+That is every email Heimdall sends a User of the scope or an address invited to it: the sign-up
+confirmation, the registration-attempt notice, email verification, password reset, second-factor codes,
+the email-change notice, the restriction-lift notice and registration invitations, including those the
+owner sends from Heimdall's UI. Email to Scope Admins and System Admins still comes from Heimdall.
+
+| Setting | Value |
+| --- | --- |
+| Link bases (`EmailVerificationUrl`, `PasswordResetUrl`, `RegistrationInvitationUrl`) | Pages of fortuna-ui, listed under *Emailed links* in [its Operations & Infrastructure Document](https://git.techcraftsmen.net/artur-rios/fortuna-ui/src/branch/develop/docs/requirements/Operations%20%26%20Infrastructure%20Document.md) |
+| Sender (`senderName`, `senderAddress`) | `Fortuna` at Fortuna's address on the environment's mail domain: `fortuna@example.com` in production. Homologation's Mailgun sandbox sends only from its own domain, so there the address is `fortuna@` that sandbox domain |
+
+Set the sender in each environment, homologation first, in this order:
+
+1. **List the address for Heimdall's client in that environment's Hermes** (Hermes 1.2.0 or later):
+   `HERMES_CLIENTS__<n>__SENDERS__<i>=Fortuna <fortuna@example.com>`, where `<n>` is Heimdall's place in
+   Hermes' `HERMES_CLIENTS` list and `<i>` the next free place in that client's `SENDERS`. Then redeploy
+   hermes-api, which reads its clients once, at startup.
+2. **As a Heimdall System Admin, set the scope's sender** to the name `Fortuna` and that address, in the
+   scope's email settings in Heimdall's UI (heimdall-api 8.5.0 and heimdall-ui 4.7.0 or later). Only a System
+   Admin may change it, and Heimdall refuses an address Hermes does not list for its client.
+
+An environment whose Hermes has no Mailgun credentials logs its email instead of sending it, but Heimdall
+still checks the address against that Hermes, so the order is the same there. If the address is later
+removed from Hermes, Heimdall sends the email from its own sender instead, with a warning naming the scope,
+so the person still gets it: list the address again, or clear the scope's sender.
+
 ---
 
 ## 7. Build & Delivery
@@ -545,14 +576,16 @@ process is described in [CONTRIBUTING.md](../../CONTRIBUTING.md#releasing).
 on every pull request into `develop` and `main` and on every commit to either branch; each check is a
 script under `ci/` that also runs on a developer machine. The checks that report required results run
 with no path filters — a filter would let a change to an unlisted path merge without evidence that
-anything still passes. Only the two native checks, which run only when the native core or the OpenAPI
-document it is generated from changes, are path-filtered: Jenkins reports a skipped one as passed.
+anything still passes. Two kinds are path-filtered, and Jenkins reports a skipped one as passed: the
+two native checks, which run only when the native core or the OpenAPI document it is generated from
+changes, and `docker`, which runs only when what the image build reads besides the sources changes (the
+Dockerfile, its context, the project and package files): `test` compiles every source change in the
+same Release configuration, and the deploy to development builds the image.
 
 | Check | `ci/` script | Stages |
 | --- | --- | --- |
-| `test` | `test.sh` | Test the helper scripts → check for a blank line above every `return`, `break` and `yield` → restore → scan for vulnerable dependencies → check formatting (`dotnet format --verify-no-changes`) → build once in Release → unit suite (`Category=Unit`) → functional suite (`Category=Functional`, on a Testcontainers PostgreSQL) → merge the coverage reports and fail below the floor (the report is kept with the build) |
+| `test` | `test.sh` | Test the helper scripts → check for a blank line above every `return`, `break` and `yield` → restore → scan for vulnerable dependencies → check formatting (`dotnet format --verify-no-changes`) → build once in Release → regenerate the OpenAPI document from the code and fail if the committed one differs (IR-14) → unit suite (`Category=Unit`) → functional suite (`Category=Functional`, on a Testcontainers PostgreSQL) → merge the coverage reports and fail below the floor (the report is kept with the build) |
 | `docker` | `docker.sh` | Build the container image |
-| `check` | `check.sh` | Regenerate the OpenAPI document from the code and fail if the committed one differs (IR-14) |
 | `native-msrv` | `native-msrv.sh` | Test the native core on the declared minimum Rust version (IR-21 … IR-25) |
 | `native-build` | `native-build.sh` | Format-check, lint and test the Rust boundary on Linux → build the release dynamic library → reject generated-header drift → compile the C and C++ header consumers (IR-21 … IR-25) |
 | `audit` | `audit.sh` | Check the native core's Cargo dependencies against the RustSec advisory database — on every pull request, so a newly published advisory fails it without any change here |
@@ -591,3 +624,4 @@ and a continuous integration run answer the same question, and so that raising i
 | In-process desktop native core and C ABI | IR-21 … IR-26 | — |
 | Health and monitoring | FR-HC-01 … FR-HC-17 | UC-75 |
 | Metrics | IR-27 | — |
+| Email sent as Fortuna | IR-28 | — |

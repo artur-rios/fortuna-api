@@ -209,7 +209,7 @@ public sealed class LocalRecoveryCodeRegenerationTests : IAsyncLifetime
 
     private static string HeimdallToken()
     {
-        var identity = new FortunaIdentity(Guid.NewGuid(), (int)HeimdallRoles.User, Guid.NewGuid(), [])
+        var identity = new FortunaIdentity(Guid.NewGuid(), (int)HeimdallRoles.User, TestHeimdallKeySet.ScopeId, [])
         {
             DisplayName = "Heimdall User"
         };

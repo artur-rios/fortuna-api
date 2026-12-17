@@ -240,7 +240,7 @@ public sealed class ClientAddressLoggingTests
         ["FORTUNA_HEIMDALL_BASE_URL"] = "https://heimdall.example.test",
         ["FORTUNA_HEIMDALL_JWKS_URL"] = TestHeimdallKeySet.Url,
         ["FORTUNA_LOCAL_TOKEN_SECRET"] = "fortuna-tests-local-token-secret-with-enough-entropy",
-        ["FORTUNA_HEIMDALL_SCOPE_ID"] = "00000000-0000-0000-0000-000000000076",
+        ["FORTUNA_HEIMDALL_SCOPE_ID"] = TestHeimdallKeySet.ScopeIdText,
         ["FORTUNA_RATES_SOURCE_BASE_URL"] = null,
         ["FORTUNA_RATES_SYNC_CRON"] = null,
         ["FORTUNA_RATES_CURRENCIES"] = null,

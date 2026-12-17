@@ -239,7 +239,7 @@ public sealed class RecurringTransactionDefinitionTests : IAsyncLifetime
 
     private static void Authorize(HttpClient client, Guid subject, HeimdallRoles role)
     {
-        var identity = new FortunaIdentity(subject, (int)role, Guid.NewGuid(), []) { DisplayName = "Rule Owner" };
+        var identity = new FortunaIdentity(subject, (int)role, TestHeimdallKeySet.ScopeId, []) { DisplayName = "Rule Owner" };
         var configuration = new JwtConfiguration(
             3600, Issuer, Audience, string.Empty, new FortunaIdentityMapper().ToClaims(identity));
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue(

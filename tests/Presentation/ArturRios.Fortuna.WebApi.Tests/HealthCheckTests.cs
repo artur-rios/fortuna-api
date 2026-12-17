@@ -255,7 +255,7 @@ public sealed class HealthCheckTests : IAsyncLifetime
 
     private static void Authorize(HttpClient client, HeimdallRoles role)
     {
-        var identity = new FortunaIdentity(Guid.NewGuid(), (int)role, Guid.NewGuid(), [])
+        var identity = new FortunaIdentity(Guid.NewGuid(), (int)role, TestHeimdallKeySet.ScopeId, [])
         {
             DisplayName = "Health Caller"
         };

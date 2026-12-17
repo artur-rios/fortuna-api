@@ -400,7 +400,7 @@ public sealed class CreditCardViewTests : IAsyncLifetime
 
     private static void Authorize(HttpClient client, Guid subject, HeimdallRoles role)
     {
-        var identity = new FortunaIdentity(subject, (int)role, Guid.NewGuid(), [])
+        var identity = new FortunaIdentity(subject, (int)role, TestHeimdallKeySet.ScopeId, [])
         {
             DisplayName = "Account Owner"
         };

@@ -5,6 +5,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Testcontainers.PostgreSql;
 
+[assembly: AssemblyFixture(typeof(ArturRios.Fortuna.WebApi.Tests.FreshDatabaseServerCleanup))]
+
 namespace ArturRios.Fortuna.WebApi.Tests;
 
 /// <summary>
@@ -21,8 +23,8 @@ namespace ArturRios.Fortuna.WebApi.Tests;
 ///         nothing in it outlives the container. The image is the major version production runs.
 ///     </para>
 ///     <para>
-///         Ryuk, Testcontainers' reaper, is off in CI (yggdrasil's scripts/run-check.sh), so the container is removed
-///         when the test process exits.
+///         Ryuk, Testcontainers' reaper, is off in CI (yggdrasil's scripts/run-check.sh), so
+///         <see cref="FreshDatabaseServerCleanup" /> removes the container after the last test.
 ///     </para>
 /// </remarks>
 public sealed class FreshDatabase
@@ -35,17 +37,6 @@ public sealed class FreshDatabase
 
     private readonly string name = "test_" + Guid.NewGuid().ToString("N");
     private string? connectionString;
-
-    static FreshDatabase()
-    {
-        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
-        {
-            if (Server.IsValueCreated && Server.Value.IsCompletedSuccessfully)
-            {
-                Server.Value.Result.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            }
-        };
-    }
 
     /// <summary>
     ///     Creates the database as a copy of the migrated template, with the reference currencies seeded unless
@@ -71,6 +62,15 @@ public sealed class FreshDatabase
 
         NpgsqlConnection.ClearPool(new NpgsqlConnection(connectionString));
         await ExecuteAsync(await ServerConnectionStringAsync(), $"DROP DATABASE \"{name}\" WITH (FORCE)");
+    }
+
+    /// <summary>Removes the shared server's container, if a test started it.</summary>
+    internal static async ValueTask RemoveServerAsync()
+    {
+        if (Server.IsValueCreated && Server.Value.IsCompletedSuccessfully)
+        {
+            await (await Server.Value).DisposeAsync();
+        }
     }
 
     private static async Task<string> ServerConnectionStringAsync() => (await Server.Value).GetConnectionString();
@@ -115,4 +115,14 @@ public sealed class FreshDatabase
         await using var command = new NpgsqlCommand(sql, connection);
         await command.ExecuteNonQueryAsync();
     }
+}
+
+/// <summary>Removes the shared server's container once every test of the assembly has run.</summary>
+/// <remarks>
+///     Part of the test run, not of the process's exit: xUnit gives a test process a few seconds to exit, then kills it
+///     and fails the run (<c>TestPipelineException</c>), and on a busy machine removing the container can take longer.
+/// </remarks>
+public sealed class FreshDatabaseServerCleanup : IAsyncDisposable
+{
+    public ValueTask DisposeAsync() => FreshDatabase.RemoveServerAsync();
 }

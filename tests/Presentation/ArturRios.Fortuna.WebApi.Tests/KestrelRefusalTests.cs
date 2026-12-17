@@ -214,7 +214,7 @@ public sealed class KestrelRefusalTests
             ["FORTUNA_HEIMDALL_BASE_URL"] = "https://heimdall.example.test",
             ["FORTUNA_HEIMDALL_JWKS_URL"] = TestHeimdallKeySet.Url,
             ["FORTUNA_LOCAL_TOKEN_SECRET"] = "fortuna-tests-local-token-secret-with-enough-entropy",
-            ["FORTUNA_HEIMDALL_SCOPE_ID"] = "00000000-0000-0000-0000-000000000155",
+            ["FORTUNA_HEIMDALL_SCOPE_ID"] = TestHeimdallKeySet.ScopeIdText,
             ["FORTUNA_UPLOAD_MAX_BYTES"] = "1024"
         };
         foreach (var setting in settings)
@@ -232,7 +232,7 @@ public sealed class KestrelRefusalTests
 
     private static string Token()
     {
-        var identity = new FortunaIdentity(Guid.NewGuid(), (int)HeimdallRoles.User, Guid.NewGuid(), [])
+        var identity = new FortunaIdentity(Guid.NewGuid(), (int)HeimdallRoles.User, TestHeimdallKeySet.ScopeId, [])
         {
             DisplayName = "Kestrel"
         };
