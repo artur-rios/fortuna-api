@@ -635,7 +635,7 @@ public sealed class HeimdallRelayEndToEndTests
         ["FORTUNA_HEIMDALL_BASE_URL"] = heimdallBaseUrl,
         ["FORTUNA_HEIMDALL_JWKS_URL"] = TestHeimdallKeySet.Url,
         ["FORTUNA_LOCAL_TOKEN_SECRET"] = "fortuna-tests-local-token-secret-with-enough-entropy",
-        ["FORTUNA_HEIMDALL_SCOPE_ID"] = "00000000-0000-0000-0000-000000000076",
+        ["FORTUNA_HEIMDALL_SCOPE_ID"] = TestHeimdallKeySet.ScopeIdText,
         ["FORTUNA_HEIMDALL_CALLER_KEY"] = callerKey,
         ["FORTUNA_FORWARDED_KNOWN_NETWORKS"] = "10.0.0.0/8",
         ["FORTUNA_FORWARDED_KNOWN_PROXIES"] = null

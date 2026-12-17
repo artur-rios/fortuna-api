@@ -159,16 +159,18 @@ probe an operation that is not available offline.
 | **Description** | Establish who is calling, from a token Heimdall issued, without Fortuna calling Heimdall |
 | **Preconditions** | The caller holds a token issued by Heimdall for the Fortuna scope |
 | **Postconditions** | The acting user is resolved and every subsequent operation in the request is scoped to them; no state is modified |
-| **Requirements** | FR-ID-01, FR-ID-02, FR-ID-03, FR-ID-04, FR-ID-07, FR-ID-08, FR-ID-16 |
+| **Requirements** | FR-ID-01, FR-ID-02, FR-ID-03, FR-ID-04, FR-ID-07, FR-ID-08, FR-ID-16, FR-ID-56 |
 
 **Main Flow**
 
 1. The client sends a request carrying the token as a bearer credential.
 2. The system verifies the token's signature against the configured signing key.
 3. The system verifies the issuer, the audience and the expiration.
-4. The system reads the subject, role and scope permission claims.
-5. The system resolves the acting user from the subject claim and scopes the request to their records.
-6. The request proceeds to its own use case.
+4. The system verifies that the token is for Fortuna's scope: a User's `scopeId` names it, a Scope Admin's
+   `ownedScopeIds` include it, and a System Admin's token is for every scope (FR-ID-56).
+5. The system reads the subject, role and scope permission claims.
+6. The system resolves the acting user from the subject claim and scopes the request to their records.
+7. The request proceeds to its own use case.
 
 **Alternative Flows**
 
@@ -180,6 +182,7 @@ probe an operation that is not available offline.
 | AF-04 | The token is valid but names a record owned by another user | `404 Not Found` — indistinguishable from a record that does not exist |
 | AF-05 | The token carries the instance administrator role and the request targets a financial record | `403 Forbidden`; administering the instance confers no access to its contents |
 | AF-06 | The signing key is not configured | The API refuses to start rather than accept unverified tokens |
+| AF-07 | The token is for another Heimdall scope, or a User's token names no scope | `401 Unauthorized`; the token's scopes and Fortuna's are logged |
 
 ---
 
@@ -2776,7 +2779,7 @@ which already covers these routes.
 
 | Use Case | Requirements |
 | --- | --- |
-| UC-01: Authenticate a Request with a Heimdall Token | FR-ID-01, FR-ID-02, FR-ID-03, FR-ID-04, FR-ID-07, FR-ID-08, FR-ID-16 |
+| UC-01: Authenticate a Request with a Heimdall Token | FR-ID-01, FR-ID-02, FR-ID-03, FR-ID-04, FR-ID-07, FR-ID-08, FR-ID-16, FR-ID-56 |
 | UC-02: Provision a User Profile on First Access | FR-ID-05, FR-ID-06 |
 | UC-03: Create a Desktop Local Account | FR-ID-09, FR-ID-10, FR-ID-15 |
 | UC-04: Authenticate with a Local Account | FR-ID-11, FR-ID-14 |

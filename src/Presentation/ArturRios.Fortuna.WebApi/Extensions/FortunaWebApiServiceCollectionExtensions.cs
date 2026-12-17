@@ -185,7 +185,11 @@ public static class FortunaWebApiServiceCollectionExtensions
                 {
                     OnMessageReceived = context =>
                         HeimdallKeyRefresh.BeforeValidationAsync(context, options.AuthTokenIssuer, jwks),
-                    OnTokenValidated = context => LocalIdentityRule.OnTokenValidatedAsync(context, options)
+                    OnTokenValidated = async context =>
+                    {
+                        await LocalIdentityRule.OnTokenValidatedAsync(context, options);
+                        HeimdallScopeRule.OnTokenValidated(context, options);
+                    }
                 };
             });
         LogBearerTokenSettings(Log.Logger, options);

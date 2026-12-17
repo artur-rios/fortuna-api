@@ -147,7 +147,7 @@ public sealed class UserProfileProvisioningTests : IAsyncLifetime
 
     private static string TokenFor(Guid subject, string displayName)
     {
-        var identity = new FortunaIdentity(subject, (int)HeimdallRoles.User, Guid.NewGuid(), [])
+        var identity = new FortunaIdentity(subject, (int)HeimdallRoles.User, TestHeimdallKeySet.ScopeId, [])
         {
             DisplayName = displayName
         };

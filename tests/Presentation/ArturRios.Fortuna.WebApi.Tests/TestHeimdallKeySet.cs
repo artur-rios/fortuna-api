@@ -20,6 +20,16 @@ internal static class TestHeimdallKeySet
 {
     private const string KeySetPath = "/.well-known/jwks.json";
 
+    /// <summary>
+    /// Fortuna's scope in the tests' Heimdall: the <c>FORTUNA_HEIMDALL_SCOPE_ID</c> of <c>default.runsettings</c>,
+    /// which every test host that sets the variable sets to the same value. A User's token names it, as Heimdall's
+    /// tokens for Fortuna's people do.
+    /// </summary>
+    public const string ScopeIdText = "00000000-0000-0000-0000-000000000076";
+
+    /// <summary><see cref="ScopeIdText" /> as a <see cref="Guid" />.</summary>
+    public static Guid ScopeId { get; } = Guid.Parse(ScopeIdText);
+
     /// <summary>The key Heimdall signs with during this test run.</summary>
     public static JwtKey Key { get; } = JwksTestSupport.NewKey();
 

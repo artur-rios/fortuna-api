@@ -164,7 +164,7 @@ public sealed class ExchangeRateSynchronizationTests : IAsyncLifetime
         var identity = new FortunaIdentity(
             Guid.NewGuid(),
             (int)role,
-            Guid.NewGuid(),
+            TestHeimdallKeySet.ScopeId,
             [])
         {
             DisplayName = "Rate User"

@@ -16,7 +16,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Infrastructure Document, 6.1). It needs Hermes 1.2.0, heimdall-api 8.5.0 and heimdall-ui 4.7.0; nothing in
   Fortuna changes (#301).
 
+### Fixed
+
+- A person signed in through Heimdall was refused with `401` on every request (#303): Fortuna required the audience
+  `fortuna`, but Heimdall gives every token its `HEIMDALL_AUTH_TOKEN_AUDIENCE`, `heimdall`. **Operators:** set
+  `FORTUNA_AUTH_TOKEN_AUDIENCE` to Heimdall's `HEIMDALL_AUTH_TOKEN_AUDIENCE` (`heimdall`) when you deploy this release,
+  not before it; the example env files now say so.
+
 ### Security
+
+- A token Heimdall issued is admitted only for Fortuna's scope (`FORTUNA_HEIMDALL_SCOPE_ID`, FR-ID-56): a User's when
+  its `scopeId` names it, a Scope Admin's when its `ownedScopeIds` include it, and a System Admin's, Fortuna's instance
+  administrator, as before. Any other answers `401`, and a Warning names the token's scopes and Fortuna's. Heimdall
+  gives every scope's tokens the same issuer and audience, so without this check a person of any of its scopes could
+  have used Fortuna once the audience is Heimdall's. Local-account tokens are unchanged.
 
 - GHSA-jhxf-6qff-p2jg (a denial of service in `Microsoft.Bcl.Cryptography` up to 10.0.15, which failed NuGet's
   restore audit with `NU1903`): `ArturRios.Jwt` 1.5.0 → 1.5.1, `ArturRios.Util.WebApi` 6.0.2 → 6.0.3 and, test-only,

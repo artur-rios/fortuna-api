@@ -33,7 +33,7 @@ public sealed class LocalIdentityRuleTests
 
     private static Dictionary<string, string> IdentityClaims(bool localClaim) =>
         new FortunaIdentityMapper().ToClaims(
-            new FortunaIdentity(Guid.NewGuid(), (int)HeimdallRoles.User, null, []) { IsLocal = localClaim });
+            new FortunaIdentity(Guid.NewGuid(), (int)HeimdallRoles.User, TestHeimdallKeySet.ScopeId, []) { IsLocal = localClaim });
 
     private static bool IsLocal(LocalIdentityRule rule, Dictionary<string, string> claims) =>
         Assert.IsType<FortunaIdentity>(new FortunaIdentityMapper(rule).FromClaims(claims)).IsLocal;
