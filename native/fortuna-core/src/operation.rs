@@ -19,6 +19,7 @@ use super::classification::{self, CounterpartyLink, CounterpartyRename};
 use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
 use super::recurrence;
 use super::search;
+use super::transfer::{self, LegStep};
 use super::validation;
 use super::{
     AUTHENTICATED, AuthenticateRequest, Core, DataOutput, FORTUNA_STATUS_ACCEPTED,
@@ -308,6 +309,9 @@ fn execute_authenticated(
     }
     if operation.path == "/api/exchange-rates/convert" {
         return convert_figure(core, request, user_id);
+    }
+    if operation.path.starts_with("/api/transfers") {
+        return transfer::execute(core, operation, request, user_id, &timestamp);
     }
     execute_record_operation(core, operation, request, user_id, &timestamp)
 }
@@ -651,6 +655,9 @@ fn execute_record_operation(
     }
     if operation.method == "POST" && !operation.path.contains("{id}") {
         let mut body = request_body(request);
+        if resource == "transactions" {
+            transfer::drop_leg_fields(&mut body);
+        }
         if let Err(response) = validate(resource, &body, true) {
             return response;
         }
@@ -710,6 +717,14 @@ fn execute_record_operation(
         if let Err(response) = validate(resource, &body, false) {
             return response;
         }
+        if resource == "transactions" {
+            transfer::drop_leg_fields(&mut body);
+            match transfer::leg_update_refusal(core, user_id, id, &body) {
+                Ok(None) => {}
+                Ok(Some(error)) => return failure(FORTUNA_STATUS_BAD_REQUEST, error),
+                Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+            }
+        }
         if resource == "counterparties" {
             return rename_counterparty(core, operation, &body, user_id, id, timestamp);
         }
@@ -756,10 +771,12 @@ fn execute_record_operation(
         && (operation.path.ends_with("/{id}") || operation.path.ends_with("/hard"))
     {
         let hard = operation.path.ends_with("/hard");
-        return match core
-            .store
-            .set_deleted(user_id, resource, id, true, hard, timestamp)
-        {
+        let step = if hard {
+            LegStep::HardDelete
+        } else {
+            LegStep::Delete
+        };
+        return match lifecycle(core, user_id, resource, id, step, timestamp) {
             Ok(DeletionOutcome::Changed) => success(
                 FORTUNA_STATUS_OK,
                 serde_json::json!({"id": id, "isDeleted": true, "hardDeleted": hard}),
@@ -774,10 +791,7 @@ fn execute_record_operation(
         };
     }
     if operation.method == "POST" && operation.path.ends_with("/restore") {
-        return match core
-            .store
-            .set_deleted(user_id, resource, id, false, false, timestamp)
-        {
+        return match lifecycle(core, user_id, resource, id, LegStep::Restore, timestamp) {
             Ok(DeletionOutcome::Changed) => success(
                 FORTUNA_STATUS_OK,
                 serde_json::json!({"id": id, "isDeleted": false, "hardDeleted": false}),
@@ -792,6 +806,30 @@ fn execute_record_operation(
         };
     }
     nested_operation(core, operation, request, user_id, id, timestamp)
+}
+
+/// Takes a lifecycle `step` on record `id` of `resource`; a transfer leg takes the other leg and
+/// its transfer with it (UC-35 AF-01).
+fn lifecycle(
+    core: &Core,
+    user_id: Uuid,
+    resource: &str,
+    id: Uuid,
+    step: LegStep,
+    timestamp: &str,
+) -> Result<DeletionOutcome, persistence::StoreError> {
+    if resource == "transactions"
+        && let Some(outcome) = transfer::leg_lifecycle(core, user_id, id, step, timestamp)?
+    {
+        return Ok(outcome);
+    }
+    let (deleted, hard) = match step {
+        LegStep::Delete => (true, false),
+        LegStep::Restore => (false, false),
+        LegStep::HardDelete => (true, true),
+    };
+    core.store
+        .set_deleted(user_id, resource, id, deleted, hard, timestamp)
 }
 
 fn nested_operation(
@@ -1305,7 +1343,7 @@ fn route_string(request: &OperationRequest, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn route_uuid(request: &OperationRequest, name: &str) -> Option<Uuid> {
+pub(crate) fn route_uuid(request: &OperationRequest, name: &str) -> Option<Uuid> {
     route_string(request, name).and_then(|value| Uuid::parse_str(&value).ok())
 }
 
@@ -1317,7 +1355,7 @@ pub(crate) fn query_value<'a>(request: &'a OperationRequest, name: &str) -> Opti
         .or_else(|| request.query.get(&lower_first(name)))
 }
 
-fn query_bool(request: &OperationRequest, name: &str) -> bool {
+pub(crate) fn query_bool(request: &OperationRequest, name: &str) -> bool {
     request
         .query
         .get(name)
@@ -1668,7 +1706,7 @@ fn decimal_field(body: &Value, name: &str) -> Option<Decimal> {
     body.get(name).and_then(value_decimal)
 }
 
-fn value_decimal(value: &Value) -> Option<Decimal> {
+pub(crate) fn value_decimal(value: &Value) -> Option<Decimal> {
     Decimal::from_str(
         value
             .as_str()
@@ -1677,7 +1715,7 @@ fn value_decimal(value: &Value) -> Option<Decimal> {
     .ok()
 }
 
-fn decimal_number(value: Decimal) -> Number {
+pub(crate) fn decimal_number(value: Decimal) -> Number {
     Number::from_str(&value.normalize().to_string()).expect("decimal is a JSON number")
 }
 
@@ -1897,7 +1935,7 @@ fn list_result(
     }
 }
 
-fn project_payload(response_schema: &str, value: &Value) -> Value {
+pub(crate) fn project_payload(response_schema: &str, value: &Value) -> Value {
     if response_schema.is_empty() {
         return value.clone();
     }

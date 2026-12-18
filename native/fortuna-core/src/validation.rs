@@ -44,6 +44,56 @@ const TRANSACTION_FIELDS: &[(&str, Shape)] = &[
     ("ownerId", Shape::OptionalUuid),
 ];
 
+const TRANSFER_FIELDS: &[(&str, Shape)] = &[
+    ("originFinancialAccountId", Shape::Uuid),
+    ("destinationFinancialAccountId", Shape::OptionalUuid),
+    ("destinationStatementId", Shape::OptionalUuid),
+    ("amount", Shape::Decimal),
+    ("occurredOn", Shape::Date),
+    ("ownerId", Shape::OptionalUuid),
+];
+
+/// The errors `RecordTransferCommandValidator` answers a transfer body with, or none.
+pub(crate) fn transfer_errors(body: &Value, today: NaiveDate) -> Vec<String> {
+    let malformed = malformed_fields(body, TRANSFER_FIELDS);
+    if !malformed.is_empty() {
+        return malformed;
+    }
+    let mut errors = Vec::new();
+    if !present_uuid(body, "originFinancialAccountId") {
+        errors.push("OriginFinancialAccountId is required.");
+    }
+    if present_uuid(body, "destinationFinancialAccountId")
+        == present_uuid(body, "destinationStatementId")
+    {
+        errors.push(
+            "Exactly one of DestinationFinancialAccountId or DestinationStatementId is required.",
+        );
+    }
+    let uuid_of = |name: &str| text(body, name).and_then(|value| Uuid::from_str(value).ok());
+    let origin = uuid_of("originFinancialAccountId").unwrap_or_default();
+    if uuid_of("destinationFinancialAccountId").is_some_and(|destination| destination == origin) {
+        errors.push("Origin and destination financial accounts must be different.");
+    }
+    let amount = body.get("amount").and_then(decimal).unwrap_or_default();
+    if amount <= Decimal::ZERO {
+        errors.push("Amount must be greater than zero.");
+    } else if !fits_money_storage(amount) {
+        errors.push("Amount must contain at most 15 whole and 4 decimal digits.");
+    }
+    match text(body, "occurredOn").and_then(date) {
+        None => errors.push("OccurredOn is required."),
+        Some(occurred_on) if occurred_on > today + Duration::days(1) => {
+            errors.push("OccurredOn cannot be more than one day in the future.");
+        }
+        Some(_) => {}
+    }
+    if body.get("ownerId").is_some_and(|owner| !owner.is_null()) {
+        errors.push("OwnerId cannot be supplied; ownership is fixed.");
+    }
+    errors.into_iter().map(str::to_owned).collect()
+}
+
 /// The errors the HTTP host answers a transaction body with — `RecordTransactionCommandValidator`
 /// when `creating`, `UpdateTransactionCommandValidator` otherwise — or none. The rules an update's
 /// immutable fields follow are `keep_immutable_fields`' and are not repeated here.

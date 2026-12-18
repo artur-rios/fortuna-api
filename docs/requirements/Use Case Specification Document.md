@@ -117,7 +117,8 @@ graph LR
 | UC-09 … UC-19 | HTTP + native. Manual rates, conversion, financial accounts, balances and credit cards retain owner scoping and publish exact decimals as invariant JSON strings in both transports. |
 | UC-20 … UC-23 | HTTP only (native `501`). The native core does not assign charges to billing cycles, so a card's statements, a statement, closing and settlement are not available offline. |
 | UC-24 … UC-33 | HTTP + native. Investments and transactions. |
-| UC-34 … UC-36 | HTTP only (native `501`). The native core does not create a transfer's paired legs, conversion and cascade, or split an installment purchase across billing cycles. |
+| UC-34 … UC-35 | HTTP + native, except paying a statement with a transfer (UC-34 AF-06), which is HTTP only (native `501`) while statements are (UC-20 … UC-23). |
+| UC-36 | HTTP only (native `501`). The native core does not split an installment purchase across billing cycles. |
 | UC-37, UC-39 | HTTP + native. |
 | UC-38 | HTTP only (native `501`). Recurring occurrences are not materialized natively. |
 | UC-40 | HTTP only (native `501`). Reconciliation needs imported records, which the native core does not create. |
@@ -125,7 +126,7 @@ graph LR
 | UC-49 | HTTP only (native `501`). Budgets are defined natively (UC-48), but consumption is not computed. |
 | UC-50 | HTTP + native. |
 | UC-51 | HTTP only (native `501`). Goals are defined natively (UC-50), but progress is not computed. |
-| UC-52 … UC-53 | HTTP + native, except deleting and restoring transfers and installment plans (native `501`, see UC-34 … UC-36). |
+| UC-52 … UC-53 | HTTP + native, except deleting and restoring installment plans (native `501`, see UC-36). |
 | UC-54 … UC-58 | HTTP only. Pluggy discovery and every connection operation require its remote service and are deliberately absent from the native header. |
 | UC-59, UC-60, UC-62 | HTTP only (native `501`). The native core has no workbook or PDF statement parser, so it queues no import and retries none. |
 | UC-61, UC-63 | HTTP + native reads. Natively they list only the import jobs earlier versions accepted without processing, reported as failed with the reason, and no imported records. |
