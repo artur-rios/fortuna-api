@@ -1,10 +1,12 @@
-//! Excel imports and import jobs (UC-59, UC-61 … UC-63), ported from the HTTP host's `ImportExcelWorkbookCommandValidator`,
-//! `ImportExcelWorkbookCommandHandler`, `ExcelWorkbookParser`, `ExcelImportJobHandler`,
-//! `EfExcelImportStore`, `RetryImportJobCommandHandler` and the import-job queries (#200).
+//! Excel and PDF invoice imports and import jobs (UC-59 … UC-63), ported from the HTTP host's
+//! import command validators and handlers, `ExcelWorkbookParser`, `ExcelImportJobHandler`,
+//! `EfExcelImportStore`, `PdfInvoiceImportJobHandler`, `EfPdfInvoiceImportStore`,
+//! `RetryImportJobCommandHandler` and the import-job queries (#200). The PDF parser is in
+//! [`crate::invoice`].
 //!
-//! The workbook crosses the C ABI as base64 in the body's `content`, beside the form fields the
+//! The file crosses the C ABI as base64 in the body's `content`, beside the form fields the
 //! HTTP host binds. The job runs on a worker and keeps its file, so a failed job can be retried.
-//! A row's counts and records are read from the imported records the job stored.
+//! A job's counts and records are read from the imported records the job stored.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_int;
@@ -14,17 +16,20 @@ use std::str::FromStr;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use calamine::{Data, Reader, Xlsx};
-use chrono::{Datelike, Duration, NaiveDate, Utc};
+use chrono::{Datelike, Duration, Months, NaiveDate, Utc};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::invoice::{self, Invoice, Kind};
 use super::operation::{
-    OperationRequest, decimal_number, failure, query_value, route_uuid, value_decimal,
+    OperationRequest, currency_minor_units, currency_supported, decimal_number, failure,
+    query_value, route_uuid, value_decimal,
 };
 use super::persistence::{NativeStore, RecordTransaction, StoreError};
 use super::search::fits_precision;
-use super::statement;
+use super::statement::{self, BillingCycle};
 use super::{
     Core, DataOutput, FORTUNA_STATUS_ACCEPTED, FORTUNA_STATUS_BAD_REQUEST, FORTUNA_STATUS_CONFLICT,
     FORTUNA_STATUS_INTERNAL_ERROR, FORTUNA_STATUS_NOT_FOUND, FORTUNA_STATUS_OK, INTERNAL_ERROR,
@@ -32,14 +37,18 @@ use super::{
 };
 
 pub(crate) const EXCEL: &str = "/api/imports/excel";
+pub(crate) const PDF: &str = "/api/imports/pdf";
 pub(crate) const IMPORTED_RECORDS: &str = "imported-records";
 const ACCOUNTS: &str = "accounts";
 const CARDS: &str = "credit-cards";
 const CATEGORIES: &str = "categories";
 const TRANSACTIONS: &str = "transactions";
+const PLANS: &str = "installment-plans";
 
 /// `ExcelImportOptions.MaximumFileBytes`: `FORTUNA_EXCEL_IMPORT_MAX_BYTES`'s default.
 const MAXIMUM_FILE_BYTES: usize = 10 * 1024 * 1024;
+/// `FORTUNA_PDF_IMPORT_MAX_BYTES`'s default.
+const MAXIMUM_PDF_BYTES: usize = 20 * 1024 * 1024;
 const CATEGORY_NAME_MAXIMUM_LENGTH: usize = 200;
 const EXTERNAL_ID_MAXIMUM_LENGTH: usize = 200;
 const DESCRIPTION_MAXIMUM_LENGTH: usize = 500;
@@ -77,6 +86,21 @@ const ROW_DATE_INVALID: &str = "The row date could not be parsed.";
 const ROW_AMOUNT_INVALID: &str = "The row amount could not be parsed.";
 const ROW_DIRECTION_INVALID: &str = "The row direction could not be parsed.";
 const ROW_CATEGORY_TOO_LONG: &str = "The row category cannot exceed 200 characters.";
+
+const PDF_ACCEPTED: &str = "PDF invoice import queued successfully.";
+const CREDIT_CARD_ID_REQUIRED: &str = "CreditCardId is required.";
+const CREDIT_CARD_NOT_FOUND: &str = "The target credit card was not found.";
+const CREDIT_CARD_DELETED: &str = "The target credit card is deleted.";
+const PDF_FILE_REQUIRED: &str = "A PDF invoice file is required.";
+const PDF_FILE_TOO_LARGE: &str = "The PDF invoice exceeds the configured size limit.";
+const PDF_FILE_NAME_TOO_LONG: &str = "The PDF invoice file name cannot exceed 300 characters.";
+const CREDIT_CARD_UNAVAILABLE: &str =
+    "The target credit card was deleted or removed while the import ran.";
+const BILLING_CYCLE_INVALID: &str =
+    "The invoice due date must fall after the end of its billing period.";
+const SUMMARY_DOES_NOT_RECONCILE: &str =
+    "The invoice summary does not reconcile with its previous balance, payments and charges.";
+const LINE_AMOUNT_ZERO: &str = "The invoice contains a line with a zero amount.";
 
 const JOB_NOT_FOUND: &str = "The import job was not found.";
 const PROCESSING_FAILED: &str = "The import could not be processed.";
@@ -171,6 +195,20 @@ enum Upload {
     Bytes(Vec<u8>),
 }
 
+impl Upload {
+    fn of(content: Option<String>) -> Self {
+        match content {
+            None => Self::Missing,
+            Some(content) if content.is_empty() => Self::Missing,
+            Some(content) => match STANDARD.decode(content.trim()) {
+                Ok(bytes) if bytes.is_empty() => Self::Missing,
+                Ok(bytes) => Self::Bytes(bytes),
+                Err(_) => Self::Unreadable,
+            },
+        }
+    }
+}
+
 /// Answers `POST /api/imports/excel`.
 pub(crate) fn excel(
     core: &Core,
@@ -197,15 +235,7 @@ pub(crate) fn excel(
         _ => None,
     };
     let file_name = text("fileName").unwrap_or_default();
-    let upload = match text("content") {
-        None => Upload::Missing,
-        Some(content) if content.is_empty() => Upload::Missing,
-        Some(content) => match STANDARD.decode(content.trim()) {
-            Ok(bytes) if bytes.is_empty() => Upload::Missing,
-            Ok(bytes) => Upload::Bytes(bytes),
-            Err(_) => Upload::Unreadable,
-        },
-    };
+    let upload = Upload::of(text("content"));
     let mapping = Mapping::from_json(&body);
     let create_missing = match field(&body, "createMissingCategories") {
         Some(Value::Bool(flag)) => *flag,
@@ -296,6 +326,78 @@ pub(crate) fn excel(
     (FORTUNA_STATUS_ACCEPTED, serialize(&output))
 }
 
+/// Answers `POST /api/imports/pdf`, as `ImportPdfInvoiceCommandValidator` and
+/// `ImportPdfInvoiceCommandHandler` do: the invoice is read by the worker the job queues.
+pub(crate) fn pdf(
+    core: &Core,
+    request: &OperationRequest,
+    user_id: Uuid,
+    timestamp: &str,
+) -> (c_int, String) {
+    let body = super::operation::request_body(request);
+    let text = |name: &str| {
+        field(&body, name)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let card_id = text("creditCardId")
+        .and_then(|id| Uuid::parse_str(id.trim()).ok())
+        .unwrap_or_default();
+    let file_name = text("fileName").unwrap_or_default();
+    let upload = Upload::of(text("content"));
+
+    let mut errors = Vec::new();
+    if card_id.is_nil() {
+        errors.push(CREDIT_CARD_ID_REQUIRED);
+    }
+    match &upload {
+        Upload::Missing => errors.push(PDF_FILE_REQUIRED),
+        Upload::Bytes(bytes) if bytes.len() > MAXIMUM_PDF_BYTES => errors.push(PDF_FILE_TOO_LARGE),
+        Upload::Bytes(bytes) if !bytes.starts_with(b"%PDF-") => errors.push(invoice::FILE_INVALID),
+        Upload::Unreadable => errors.push(invoice::FILE_INVALID),
+        Upload::Bytes(_) => {}
+    }
+    if file_name.trim().chars().count() > FILE_NAME_MAXIMUM_LENGTH {
+        errors.push(PDF_FILE_NAME_TOO_LONG);
+    }
+    let (Upload::Bytes(content), true) = (upload, errors.is_empty()) else {
+        return refused(errors.into_iter().map(str::to_owned).collect());
+    };
+    match core.store.get_profile(user_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return failure(FORTUNA_STATUS_NOT_FOUND, PROFILE_NOT_FOUND),
+        Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+    let request = json!({"creditCardId": card_id, "fileName": file_name.trim()});
+    let queued = core.store.write(user_id, timestamp, |records| {
+        match records.get(CARDS, card_id)? {
+            None => return Ok(Err((FORTUNA_STATUS_NOT_FOUND, CREDIT_CARD_NOT_FOUND))),
+            Some(card) if is_deleted(&card) => {
+                return Ok(Err((FORTUNA_STATUS_CONFLICT, CREDIT_CARD_DELETED)));
+            }
+            Some(_) => {}
+        }
+        records
+            .create_job_with_file(PDF, &request, &content)
+            .map(Ok)
+    });
+    let job = match queued {
+        Ok(Ok(job)) => job,
+        Ok(Err((status, error))) => return failure(status, error),
+        Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    };
+    let Some(job_id) = uuid(&job["id"]) else {
+        return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR);
+    };
+    let store = core.store.clone();
+    core.spawn_worker(move || process(&store, user_id, job_id));
+    let output = DataOutput::success(
+        json!({"importJobId": job_id, "status": PENDING}),
+        PDF_ACCEPTED,
+    );
+    (FORTUNA_STATUS_ACCEPTED, serialize(&output))
+}
+
 /// Answers `POST /api/import-jobs/{id}/retry`: a failed import whose file is kept is queued
 /// again, its earlier attempt having stored nothing.
 pub(crate) fn retry(
@@ -338,8 +440,8 @@ pub(crate) fn retry(
         "id": summary["id"],
         "sourceType": summary["sourceType"],
         "status": summary["status"],
-        "periodStart": null,
-        "periodEnd": null,
+        "periodStart": summary["periodStart"],
+        "periodEnd": summary["periodEnd"],
         "importedCount": summary["importedCount"],
         "duplicateCount": summary["duplicateCount"],
         "rejectedCount": summary["rejectedCount"],
@@ -363,7 +465,8 @@ pub(crate) fn retry(
     }
 }
 
-/// `ExcelImportJobHandler`: runs a pending or running import job; a finished one is left alone.
+/// `ExcelImportJobHandler` and `PdfInvoiceImportJobHandler`: runs a pending or running import
+/// job; a finished one is left alone.
 pub(crate) fn process(store: &NativeStore, user_id: Uuid, job_id: Uuid) {
     let now = || wire_timestamp(Utc::now());
     let begun = store.write(user_id, &now(), |records| {
@@ -383,11 +486,26 @@ pub(crate) fn process(store: &NativeStore, user_id: Uuid, job_id: Uuid) {
         Err(_) => return fail(store, user_id, job_id, PROCESSING_FAILED),
     };
     let request = &job["request"];
-    let (Some(content), Some(EXCEL)) = (content, job["kind"].as_str()) else {
+    let Some(content) = content else {
         return fail(store, user_id, job_id, PROCESSING_FAILED);
     };
+    match job["kind"].as_str() {
+        Some(EXCEL) => process_workbook(store, user_id, job_id, request, &content),
+        Some(PDF) => process_invoice(store, user_id, job_id, request, &content),
+        _ => fail(store, user_id, job_id, PROCESSING_FAILED),
+    }
+}
+
+fn process_workbook(
+    store: &NativeStore,
+    user_id: Uuid,
+    job_id: Uuid,
+    request: &Value,
+    content: &[u8],
+) {
+    let now = || wire_timestamp(Utc::now());
     let mapping = Mapping::from_json(&request["mapping"]);
-    let rows = match parse(&content, &mapping) {
+    let rows = match parse(content, &mapping) {
         Ok(rows) => rows,
         Err(error) => return fail(store, user_id, job_id, &error),
     };
@@ -399,6 +517,32 @@ pub(crate) fn process(store: &NativeStore, user_id: Uuid, job_id: Uuid) {
         Ok(Applied::TargetUnavailable) => fail(store, user_id, job_id, TARGET_UNAVAILABLE),
         // Nothing was kept: the rows' transaction rolled back.
         Err(_) => fail(store, user_id, job_id, PROCESSING_FAILED),
+    }
+}
+
+fn process_invoice(
+    store: &NativeStore,
+    user_id: Uuid,
+    job_id: Uuid,
+    request: &Value,
+    content: &[u8],
+) {
+    let invoice = match invoice::parse(content) {
+        Ok(invoice) => invoice,
+        Err(error) => return fail(store, user_id, job_id, &error),
+    };
+    let mut rejection = None;
+    let applied = store.write(user_id, &wire_timestamp(Utc::now()), |records| {
+        apply_invoice(records, job_id, request, &invoice, &mut rejection)
+    });
+    match (applied, rejection) {
+        // A rejected invoice kept nothing: the transaction rolled back.
+        (_, Some(reason)) => fail(store, user_id, job_id, &reason),
+        (Ok(Applied::Completed | Applied::NotRunning), None) => {}
+        (Ok(Applied::TargetUnavailable), None) => {
+            fail(store, user_id, job_id, CREDIT_CARD_UNAVAILABLE);
+        }
+        (Err(_), None) => fail(store, user_id, job_id, PROCESSING_FAILED),
     }
 }
 
@@ -488,7 +632,8 @@ fn apply(
             let kept = stored_amount.filter(|amount| *amount > Decimal::ZERO);
             recorder.record(
                 REJECTED,
-                row,
+                &row.raw_payload,
+                row.occurred_on,
                 kept,
                 valid_external_id(row),
                 Some(reason),
@@ -504,7 +649,8 @@ fn apply(
             // A category that cannot be created rejects its row only (BR-27).
             recorder.record(
                 REJECTED,
-                row,
+                &row.raw_payload,
+                row.occurred_on,
                 row.amount,
                 valid_external_id(row),
                 Some(ROW_CATEGORY_TOO_LONG),
@@ -536,7 +682,15 @@ fn apply(
                     })
             });
         if duplicate {
-            recorder.record(DUPLICATE, row, Some(amount), external_id, None, None)?;
+            recorder.record(
+                DUPLICATE,
+                &row.raw_payload,
+                row.occurred_on,
+                Some(amount),
+                external_id,
+                None,
+                None,
+            )?;
             continue;
         }
         let category = resolve_category(records, &mut categories, row, create_missing)?;
@@ -565,7 +719,8 @@ fn apply(
         let transaction = records.insert(TRANSACTIONS, transaction)?;
         recorder.record(
             IMPORTED,
-            row,
+            &row.raw_payload,
+            row.occurred_on,
             Some(amount),
             external_id,
             None,
@@ -584,10 +739,12 @@ struct Recorder<'a, 'b> {
 }
 
 impl Recorder<'_, '_> {
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         outcome: i64,
-        row: &Row,
+        raw_payload: &str,
+        occurred_on: Option<NaiveDate>,
         amount: Option<Decimal>,
         external_id: Option<String>,
         rejection: Option<&str>,
@@ -599,17 +756,467 @@ impl Recorder<'_, '_> {
             json!({
                 "number": self.number,
                 "importJobId": self.job,
-                "rawPayload": row.raw_payload,
+                "rawPayload": raw_payload,
                 "externalId": external_id,
                 "outcome": outcome,
                 "rejectionReason": rejection,
                 "amount": amount.map(decimal_number),
-                "occurredOn": row.occurred_on.map(|on| on.to_string()),
+                "occurredOn": occurred_on.map(|on| on.to_string()),
                 "transactionId": transaction.map(|transaction| transaction["id"].clone()),
             }),
         )?;
         Ok(())
     }
+}
+
+/// Fails the import with `reason`: the error rolls back what the import stored.
+fn rejected(
+    rejection: &mut Option<String>,
+    reason: impl Into<String>,
+) -> Result<Applied, StoreError> {
+    *rejection = Some(reason.into());
+    Err(StoreError)
+}
+
+/// `EfPdfInvoiceImportStore.ApplyAsync`: the invoice's lines on its card in one transaction,
+/// on the statement of its period, which takes the invoice's summary and closes; a payment
+/// settles the statement before it when the figures agree. A line already imported is a
+/// duplicate. A reason to refuse the invoice is set in `rejection` and rolls everything back.
+fn apply_invoice(
+    records: &RecordTransaction<'_>,
+    job_id: Uuid,
+    request: &Value,
+    invoice: &Invoice,
+    rejection: &mut Option<String>,
+) -> Result<Applied, StoreError> {
+    let job = records.job(job_id)?.filter(is_import);
+    if job.and_then(|job| job["status"].as_i64()) != Some(RUNNING) {
+        return Ok(Applied::NotRunning);
+    }
+    let card = match uuid(&request["creditCardId"]) {
+        Some(id) => records.get(CARDS, id)?.filter(|card| !is_deleted(card)),
+        None => None,
+    };
+    let Some(card) = card else {
+        return Ok(Applied::TargetUnavailable);
+    };
+    let card_id = uuid(&card["id"]).ok_or(StoreError)?;
+    if !(invoice.period_start <= invoice.period_end && invoice.due_date > invoice.period_end) {
+        return rejected(rejection, BILLING_CYCLE_INVALID);
+    }
+    if invoice
+        .lines
+        .iter()
+        .any(|line| line.signed_amount.is_zero())
+    {
+        return rejected(rejection, LINE_AMOUNT_ZERO);
+    }
+    let category = uncategorized(records)?;
+    let mut statements: Vec<Value> = records
+        .records(statement::STATEMENTS, false)?
+        .into_iter()
+        .filter(|statement| uuid(&statement["creditCardId"]) == Some(card_id))
+        .collect();
+    statements.sort_by(|left, right| {
+        left["periodStart"]
+            .as_str()
+            .cmp(&right["periodStart"].as_str())
+    });
+    let (start, end) = (
+        invoice.period_start.to_string(),
+        invoice.period_end.to_string(),
+    );
+    let existing = statements.iter().find(|statement| {
+        statement["periodStart"].as_str() == Some(start.as_str())
+            && statement["periodEnd"].as_str() == Some(end.as_str())
+    });
+    let intended = match existing {
+        Some(statement) => statement.clone(),
+        None => {
+            let cycle = BillingCycle {
+                period_start: invoice.period_start,
+                period_end: invoice.period_end,
+                due_date: invoice.due_date,
+            };
+            let created = statement::insert(records, card_id, cycle)?;
+            statements.push(created.clone());
+            created
+        }
+    };
+    let intended_id = uuid(&intended["id"]).ok_or(StoreError)?;
+    let late = intended["status"].as_i64() == Some(statement::SETTLED);
+    let target = if late {
+        next_open_statement(records, &card, &intended, &mut statements)?
+    } else {
+        intended_id
+    };
+    let number = |value: Decimal| Value::Number(decimal_number(value));
+    if !late {
+        // `CreditCardStatement.TryApplyImportedSummary`.
+        let currency = card["currencyCode"].as_str().unwrap_or("BRL");
+        let minor_unit = Decimal::new(1, currency_minor_units(currency));
+        let calculated = invoice.previous_balance - invoice.payments_received
+            + invoice.purchase_total
+            + invoice.foreign_tax_total
+            + invoice.other_entries;
+        if (calculated - invoice.amount_due).abs() > minor_unit {
+            return rejected(rejection, SUMMARY_DOES_NOT_RECONCILE);
+        }
+        records.update_with(statement::STATEMENTS, intended_id, |_| {
+            json!({
+                "previousBalance": number(invoice.previous_balance),
+                "paymentsReceived": number(invoice.payments_received),
+                "foreignTaxTotal": number(invoice.foreign_tax_total),
+                "otherEntries": number(invoice.other_entries),
+            })
+        })?;
+    }
+
+    let earlier: Vec<Value> = records
+        .records(TRANSACTIONS, false)?
+        .into_iter()
+        .filter(|transaction| uuid(&transaction["creditCardId"]) == Some(card_id))
+        .collect();
+    let earlier_records = records.records(IMPORTED_RECORDS, true)?;
+    let external_ids: HashMap<i64, Option<String>> = earlier_records
+        .iter()
+        .filter_map(|record| {
+            Some((
+                record["number"].as_i64()?,
+                record["externalId"].as_str().map(str::to_owned),
+            ))
+        })
+        .collect();
+    let mut recorder = Recorder {
+        records,
+        job: job_id.to_string(),
+        number: external_ids.keys().copied().max().unwrap_or(0),
+    };
+    let mut signatures = HashSet::new();
+    let mut payments: Vec<Value> = Vec::new();
+    for line in &invoice.lines {
+        let amount = line.signed_amount.abs();
+        let external_id = external_id(invoice, line);
+        let duplicate = !signatures.insert(external_id.clone())
+            || earlier.iter().any(|transaction| {
+                transaction["importedRecordId"]
+                    .as_i64()
+                    .and_then(|number| external_ids.get(&number))
+                    .is_some_and(|stored| stored.as_deref() == Some(external_id.as_str()))
+            });
+        if duplicate {
+            recorder.record(
+                DUPLICATE,
+                &line.raw_payload,
+                Some(line.occurred_on),
+                Some(amount),
+                Some(external_id),
+                None,
+                None,
+            )?;
+            continue;
+        }
+        if !fits_precision(amount) {
+            // Beyond numeric(19,4): the HTTP host's database refuses the whole import.
+            return Err(StoreError);
+        }
+        let date = line.occurred_on.to_string();
+        let direction = if line.signed_amount < Decimal::ZERO {
+            2
+        } else {
+            1
+        };
+        let description = line.description.trim();
+        let mut transaction = json!({
+            "financialAccountId": null,
+            "creditCardId": card_id,
+            "categoryId": category,
+            "currencyCode": card["currencyCode"],
+            "direction": direction,
+            "amount": number(amount),
+            "occurredOn": date,
+            "description": (!description.is_empty()).then(|| description.chars().take(DESCRIPTION_MAXIMUM_LENGTH).collect::<String>()),
+            "counterparty": null,
+            "counterpartyId": null,
+            "tags": [],
+            "sourceType": SOURCE_PDF,
+            "isReconciled": true,
+            "importJobId": recorder.job,
+            "importedRecordId": recorder.number + 1,
+            "importedAmount": number(amount),
+            "importedOccurredOn": date,
+        });
+        if let (Some(original), Some(rate), Some(code)) = (
+            line.original_amount,
+            line.applied_rate,
+            line.original_currency_code
+                .as_deref()
+                .filter(|code| !code.trim().is_empty()),
+        ) {
+            if !currency_supported(code) {
+                return rejected(
+                    rejection,
+                    format!("The invoice contains an unsupported currency '{code}'."),
+                );
+            }
+            transaction["originalAmount"] = number(original);
+            transaction["originalCurrencyCode"] = json!(code);
+            transaction["appliedRate"] = number(rate);
+            transaction["rateDate"] = json!(date);
+        }
+        let payment = line.kind == Kind::Payment;
+        if !payment {
+            transaction["statementId"] = json!(target);
+            transaction["isLateArriving"] = json!(late);
+            if let (Some(number), Some(count), 1) =
+                (line.installment_number, line.installment_count, direction)
+            {
+                assign_installment(records, &mut transaction, line, card_id, number, count)?;
+            }
+        }
+        let stored = records.insert(TRANSACTIONS, transaction)?;
+        recorder.record(
+            IMPORTED,
+            &line.raw_payload,
+            Some(line.occurred_on),
+            Some(amount),
+            Some(external_id),
+            None,
+            Some(&stored),
+        )?;
+        if payment {
+            payments.push(stored);
+        }
+    }
+
+    if !late && intended["status"].as_i64() == Some(statement::OPEN) {
+        records.update_with(
+            statement::STATEMENTS,
+            intended_id,
+            |_| json!({"status": statement::CLOSED}),
+        )?;
+    }
+    settle_previous(
+        records,
+        &statements,
+        &intended,
+        invoice.payments_received,
+        &payments,
+    )?;
+    let mut request = request.clone();
+    request["periodStart"] = json!(start);
+    request["periodEnd"] = json!(end);
+    records.set_job_request(job_id, &request)?;
+    records.set_job_state(job_id, COMPLETED, 100, None)?;
+    Ok(Applied::Completed)
+}
+
+/// `ExternalId`: what identifies an invoice line across imports of the same invoice.
+fn external_id(invoice: &Invoice, line: &invoice::Line) -> String {
+    let source = [
+        invoice.period_start.to_string(),
+        invoice.period_end.to_string(),
+        format!("{:04}", line.sequence),
+        line.occurred_on.to_string(),
+        line.masked_card_number.clone().unwrap_or_default(),
+        invoice::upper(line.description.trim()),
+        line.signed_amount.to_string(),
+        line.kind.name().to_owned(),
+    ]
+    .join("|");
+    let hash: String = Sha256::digest(source.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect();
+    format!(
+        "nubank:{}:{:04}:{}",
+        invoice.period_end.format("%Y%m%d"),
+        line.sequence,
+        &hash[..32]
+    )
+}
+
+/// `UncategorizedAsync`: the owner's live root `Uncategorized` category, created if missing.
+fn uncategorized(records: &RecordTransaction<'_>) -> Result<Value, StoreError> {
+    let existing = records
+        .records(CATEGORIES, false)?
+        .into_iter()
+        .find(|category| {
+            category["parentId"].is_null()
+                && category["name"]
+                    .as_str()
+                    .is_some_and(|name| upper(name.trim()) == "UNCATEGORIZED")
+        });
+    match existing {
+        Some(category) => Ok(category["id"].clone()),
+        None => Ok(records.insert(
+            CATEGORIES,
+            json!({"name": "Uncategorized", "parentId": null}),
+        )?["id"]
+            .clone()),
+    }
+}
+
+/// `NextOpenStatement`: the first open statement after `settled`, else a new one for the
+/// card's first cycle after it that has none.
+fn next_open_statement(
+    records: &RecordTransaction<'_>,
+    card: &Value,
+    settled: &Value,
+    statements: &mut Vec<Value>,
+) -> Result<Uuid, StoreError> {
+    let settled_end = settled["periodEnd"].as_str().unwrap_or_default();
+    let open = statements
+        .iter()
+        .filter(|statement| {
+            statement["periodStart"].as_str() > Some(settled_end)
+                && statement["status"].as_i64() == Some(statement::OPEN)
+        })
+        .min_by(|left, right| {
+            left["periodStart"]
+                .as_str()
+                .cmp(&right["periodStart"].as_str())
+        });
+    if let Some(open) = open {
+        return uuid(&open["id"]).ok_or(StoreError);
+    }
+    let (closing_day, due_day) = statement::cycle_days(card).ok_or(StoreError)?;
+    let after = NaiveDate::from_str(settled_end)
+        .ok()
+        .and_then(|end| end.succ_opt())
+        .ok_or(StoreError)?;
+    let mut cycle = BillingCycle::containing(after, closing_day, due_day).ok_or(StoreError)?;
+    let taken = |cycle: &BillingCycle, statements: &[Value]| {
+        let (start, end) = (cycle.period_start.to_string(), cycle.period_end.to_string());
+        statements.iter().any(|statement| {
+            statement["periodStart"].as_str() == Some(start.as_str())
+                && statement["periodEnd"].as_str() == Some(end.as_str())
+        })
+    };
+    while taken(&cycle, statements) {
+        cycle = cycle.next(closing_day, due_day).ok_or(StoreError)?;
+    }
+    let card_id = uuid(&card["id"]).ok_or(StoreError)?;
+    let created = statement::insert(records, card_id, cycle)?;
+    let id = uuid(&created["id"]).ok_or(StoreError)?;
+    statements.push(created);
+    Ok(id)
+}
+
+/// `AssignInstallmentAsync`: the installment joins the card's plan of as many installments
+/// whose other installments carry its description, bought nearest the date the line implies;
+/// else it starts a plan of its own.
+fn assign_installment(
+    records: &RecordTransaction<'_>,
+    transaction: &mut Value,
+    line: &invoice::Line,
+    card_id: Uuid,
+    number: i16,
+    count: i16,
+) -> Result<(), StoreError> {
+    let months = u32::try_from(number - 1).map_err(|_| StoreError)?;
+    let purchased_on = line
+        .occurred_on
+        .checked_sub_months(Months::new(months))
+        .ok_or(StoreError)?;
+    let normalized = |description: Option<&str>| {
+        description.map_or_else(String::new, |description| upper(description.trim()))
+    };
+    let wanted = normalized(Some(&line.description));
+    let installments = records.records(TRANSACTIONS, true)?;
+    let of_plan = |plan: &Value| {
+        installments
+            .iter()
+            .filter(|installment| installment["installmentPlanId"] == plan["id"])
+            .collect::<Vec<_>>()
+    };
+    let mut candidates: Vec<(i64, Value)> = records
+        .records(PLANS, false)?
+        .into_iter()
+        .filter(|plan| {
+            uuid(&plan["creditCardId"]) == Some(card_id)
+                && plan["installmentCount"].as_i64() == Some(i64::from(count))
+                && of_plan(plan).iter().all(|installment| {
+                    installment["installmentNumber"].as_i64() != Some(i64::from(number))
+                })
+        })
+        .map(|plan| {
+            let distance = plan["purchasedOn"]
+                .as_str()
+                .and_then(|on| NaiveDate::from_str(on).ok())
+                .map_or(i64::MAX, |on| (on - purchased_on).num_days().abs());
+            (distance, plan)
+        })
+        .collect();
+    candidates.sort_by_key(|(distance, _)| *distance);
+    let found = candidates.into_iter().map(|(_, plan)| plan).find(|plan| {
+        of_plan(plan)
+            .iter()
+            .any(|installment| normalized(installment["description"].as_str()) == wanted)
+    });
+    let plan_id = match found {
+        Some(plan) => plan["id"].clone(),
+        None => {
+            let amount = value_decimal(&transaction["amount"]).ok_or(StoreError)?;
+            records.insert(
+                PLANS,
+                json!({
+                    "creditCardId": card_id,
+                    "totalAmount": decimal_number(amount * Decimal::from(count)),
+                    "installmentCount": count,
+                    "purchasedOn": purchased_on.to_string(),
+                }),
+            )?["id"]
+                .clone()
+        }
+    };
+    transaction["installmentPlanId"] = plan_id;
+    transaction["installmentNumber"] = json!(number);
+    Ok(())
+}
+
+/// `SettlePreviousStatement`: the invoice's payments settle the closed statement before it when
+/// they add up to the payments the invoice reports and to what that statement left due.
+fn settle_previous(
+    records: &RecordTransaction<'_>,
+    statements: &[Value],
+    current: &Value,
+    payments_received: Decimal,
+    payments: &[Value],
+) -> Result<(), StoreError> {
+    let Some(last) = payments.last() else {
+        return Ok(());
+    };
+    if payments_received <= Decimal::ZERO {
+        return Ok(());
+    }
+    let tolerance = Decimal::new(1, 2);
+    let start = current["periodStart"].as_str();
+    let previous = statements
+        .iter()
+        .filter(|statement| {
+            statement["periodEnd"].as_str() < start
+                && statement["status"].as_i64() == Some(statement::CLOSED)
+        })
+        .max_by(|left, right| left["periodEnd"].as_str().cmp(&right["periodEnd"].as_str()));
+    let Some(previous) = previous else {
+        return Ok(());
+    };
+    let paid: Decimal = payments
+        .iter()
+        .filter_map(|payment| value_decimal(&payment["amount"]))
+        .sum();
+    let due = statement::amount_due(records, previous)?;
+    if (paid - payments_received).abs() <= tolerance && (due - payments_received).abs() <= tolerance
+    {
+        let id = uuid(&previous["id"]).ok_or(StoreError)?;
+        records.update_with(
+            statement::STATEMENTS,
+            id,
+            |_| json!({"status": statement::SETTLED, "settlementTransactionId": last["id"]}),
+        )?;
+    }
+    Ok(())
 }
 
 /// `ResolveCategoryAsync`: the requested root category when it exists, else the one the import
@@ -1015,7 +1622,7 @@ fn amount(cell: &Data) -> Option<Decimal> {
 
 /// `decimal.TryParse` with `NumberStyles.Number`: surrounding white space, a leading or trailing
 /// sign, group separators among the integral digits and one decimal separator.
-fn parse_number(text: &str, group: char, decimal: char) -> Option<Decimal> {
+pub(crate) fn parse_number(text: &str, group: char, decimal: char) -> Option<Decimal> {
     let mut body = text.trim();
     let mut negative = false;
     if let Some(rest) = body.strip_prefix('-') {
@@ -1071,31 +1678,33 @@ fn direction(cell: &Data) -> Option<i64> {
 /// A row's cells as `JsonSerializer.Serialize` writes a dictionary, with the default encoder's
 /// escaping of HTML-sensitive and non-ASCII characters.
 fn json_object(pairs: &[(String, String)]) -> String {
-    let escape = |text: &str| {
-        let mut output = String::from("\"");
-        for unit in text.encode_utf16() {
-            match unit {
-                0x22 | 0x26 | 0x27 | 0x2B | 0x3C | 0x3E | 0x60 => {
-                    output.push_str(&format!("\\u{unit:04X}"));
-                }
-                0x5C => output.push_str("\\\\"),
-                0x08 => output.push_str("\\b"),
-                0x0C => output.push_str("\\f"),
-                0x0A => output.push_str("\\n"),
-                0x0D => output.push_str("\\r"),
-                0x09 => output.push_str("\\t"),
-                0x20..=0x7E => output.push(char::from(u8::try_from(unit).unwrap_or(b'?'))),
-                _ => output.push_str(&format!("\\u{unit:04X}")),
-            }
-        }
-        output.push('"');
-        output
-    };
     let fields: Vec<String> = pairs
         .iter()
-        .map(|(name, value)| format!("{}:{}", escape(name), escape(value)))
+        .map(|(name, value)| format!("{}:{}", json_string(name), json_string(value)))
         .collect();
     format!("{{{}}}", fields.join(","))
+}
+
+/// `text` as a JSON string, escaped as `JsonSerializer`'s default encoder escapes it.
+pub(crate) fn json_string(text: &str) -> String {
+    let mut output = String::from("\"");
+    for unit in text.encode_utf16() {
+        match unit {
+            0x22 | 0x26 | 0x27 | 0x2B | 0x3C | 0x3E | 0x60 => {
+                output.push_str(&format!("\\u{unit:04X}"));
+            }
+            0x5C => output.push_str("\\\\"),
+            0x08 => output.push_str("\\b"),
+            0x0C => output.push_str("\\f"),
+            0x0A => output.push_str("\\n"),
+            0x0D => output.push_str("\\r"),
+            0x09 => output.push_str("\\t"),
+            0x20..=0x7E => output.push(char::from(u8::try_from(unit).unwrap_or(b'?'))),
+            _ => output.push_str(&format!("\\u{unit:04X}")),
+        }
+    }
+    output.push('"');
+    output
 }
 
 // ---- Import-job reads ------------------------------------------------------------------------
@@ -1124,8 +1733,8 @@ pub(crate) fn job_output(job: &Value, imported: &[Value]) -> Value {
         "connectionId": null,
         "sourceType": source_type(job),
         "status": job["status"],
-        "periodStart": null,
-        "periodEnd": null,
+        "periodStart": job["request"]["periodStart"],
+        "periodEnd": job["request"]["periodEnd"],
         "processedCount": imported_count + duplicate_count + rejected_count,
         "importedCount": imported_count,
         "duplicateCount": duplicate_count,

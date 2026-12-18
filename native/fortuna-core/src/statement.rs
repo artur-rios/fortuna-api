@@ -37,7 +37,7 @@ const ACCOUNTS: &str = "accounts";
 
 pub(crate) const OPEN: i64 = 1;
 pub(crate) const CLOSED: i64 = 2;
-const SETTLED: i64 = 3;
+pub(crate) const SETTLED: i64 = 3;
 
 const CLOSED_SUCCESSFULLY: &str = "Credit card statement closed successfully.";
 const RETRIEVED: &str = "Credit card statement retrieved successfully.";
@@ -781,23 +781,33 @@ fn get_or_create(
         });
     match existing {
         Some(statement) => Ok(statement),
-        None => records.insert(
-            STATEMENTS,
-            json!({
-                "creditCardId": card_id,
-                "periodStart": start,
-                "periodEnd": end,
-                "closingDate": end,
-                "dueDate": cycle.due_date.to_string(),
-                "previousBalance": 0,
-                "paymentsReceived": 0,
-                "foreignTaxTotal": 0,
-                "otherEntries": 0,
-                "status": OPEN,
-                "settlementTransactionId": null,
-            }),
-        ),
+        None => insert(records, card_id, cycle),
     }
+}
+
+/// Stores a new open statement of card `card_id` for `cycle`, closing on its last day.
+pub(crate) fn insert(
+    records: &RecordTransaction<'_>,
+    card_id: Uuid,
+    cycle: BillingCycle,
+) -> Result<Value, StoreError> {
+    let end = cycle.period_end.to_string();
+    records.insert(
+        STATEMENTS,
+        json!({
+            "creditCardId": card_id,
+            "periodStart": cycle.period_start.to_string(),
+            "periodEnd": end,
+            "closingDate": end,
+            "dueDate": cycle.due_date.to_string(),
+            "previousBalance": 0,
+            "paymentsReceived": 0,
+            "foreignTaxTotal": 0,
+            "otherEntries": 0,
+            "status": OPEN,
+            "settlementTransactionId": null,
+        }),
+    )
 }
 
 /// `CreditCardStatementResolver.ResolveAsync`: the statement a charge on `occurred_on` belongs

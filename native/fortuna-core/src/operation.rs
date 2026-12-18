@@ -313,6 +313,9 @@ fn execute_authenticated(
     if operation.path == import::EXCEL {
         return import::excel(core, request, user_id, &timestamp);
     }
+    if operation.path == import::PDF {
+        return import::pdf(core, request, user_id, &timestamp);
+    }
     if operation.path == "/api/import-jobs/{id}/retry" {
         return import::retry(core, request, user_id, &timestamp);
     }
