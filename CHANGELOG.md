@@ -45,6 +45,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     creates the imported transactions, on a card in their statements.
   - **Retry:** the import's file is kept with its job, so a failed import can be retried.
   - **Text amounts:** a text amount with a comma is read the pt-BR way first (`12,50` is 12.50).
+- The native core (offline mode) reconciles a transaction with an imported record, and undoes it, as the
+  HTTP API does (UC-40, #200). `POST /api/transactions/{id}/reconcile` no longer answers `501`: the core now
+  implements every route it exports, and `fortuna_capabilities` lists none under `notImplemented`.
 - The native core (offline mode) imports Nubank credit card invoice PDFs as the HTTP API does (UC-60,
   #200): `POST /api/imports/pdf` no longer answers `501`.
   - **Request:** the invoice comes as base64 in the JSON body's `content`, beside `creditCardId`.
@@ -75,6 +78,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- The native core (offline mode) answers `null` for an optional nested object that is absent, as the HTTP API
+  does, instead of an object of empty defaults (such as an unreconciled transaction's `reconciliation`).
 - An Excel import reads a text amount with a comma as a decimal comma, as meant: `12,50` is 12.50 and
   `0,5` is 0.5 (UC-59). In the server's invariant culture they were read as 1250 and 5, and a date
   typed in the amount column was stored as its Excel serial instead of being rejected. Only number

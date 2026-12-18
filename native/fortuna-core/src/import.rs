@@ -637,7 +637,6 @@ fn apply(
                 kept,
                 valid_external_id(row),
                 Some(reason),
-                None,
             )?;
             continue;
         };
@@ -654,7 +653,6 @@ fn apply(
                 row.amount,
                 valid_external_id(row),
                 Some(ROW_CATEGORY_TOO_LONG),
-                None,
             )?;
             continue;
         }
@@ -689,7 +687,6 @@ fn apply(
                 Some(amount),
                 external_id,
                 None,
-                None,
             )?;
             continue;
         }
@@ -716,7 +713,7 @@ fn apply(
         if on_card {
             statement::assign(records, &mut transaction)?;
         }
-        let transaction = records.insert(TRANSACTIONS, transaction)?;
+        records.insert(TRANSACTIONS, transaction)?;
         recorder.record(
             IMPORTED,
             &row.raw_payload,
@@ -724,7 +721,6 @@ fn apply(
             Some(amount),
             external_id,
             None,
-            Some(&transaction),
         )?;
     }
     records.set_job_state(job_id, COMPLETED, 100, None)?;
@@ -739,7 +735,6 @@ struct Recorder<'a, 'b> {
 }
 
 impl Recorder<'_, '_> {
-    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         outcome: i64,
@@ -748,7 +743,6 @@ impl Recorder<'_, '_> {
         amount: Option<Decimal>,
         external_id: Option<String>,
         rejection: Option<&str>,
-        transaction: Option<&Value>,
     ) -> Result<(), StoreError> {
         self.number += 1;
         self.records.insert(
@@ -762,7 +756,6 @@ impl Recorder<'_, '_> {
                 "rejectionReason": rejection,
                 "amount": amount.map(decimal_number),
                 "occurredOn": occurred_on.map(|on| on.to_string()),
-                "transactionId": transaction.map(|transaction| transaction["id"].clone()),
             }),
         )?;
         Ok(())
@@ -912,7 +905,6 @@ fn apply_invoice(
                 Some(amount),
                 Some(external_id),
                 None,
-                None,
             )?;
             continue;
         }
@@ -982,7 +974,6 @@ fn apply_invoice(
             Some(amount),
             Some(external_id),
             None,
-            Some(&stored),
         )?;
         if payment {
             payments.push(stored);
@@ -1806,10 +1797,11 @@ pub(crate) fn read(
     let outputs: Vec<Value> = records
         .into_iter()
         .map(|record| {
-            let transaction = uuid(&record["transactionId"]).and_then(|id| {
+            // A record's transaction is the one reconciled with it, deleted or not.
+            let transaction = record["number"].as_i64().and_then(|number| {
                 transactions
                     .iter()
-                    .find(|transaction| uuid(&transaction["id"]) == Some(id))
+                    .find(|transaction| transaction["importedRecordId"].as_i64() == Some(number))
             });
             json!({
                 "rawPayload": record["rawPayload"],
@@ -1818,7 +1810,7 @@ pub(crate) fn read(
                 "rejectionReason": record["rejectionReason"],
                 "amount": record["amount"],
                 "occurredOn": record["occurredOn"],
-                "transactionId": record["transactionId"],
+                "transactionId": transaction.map(|transaction| transaction["id"].clone()),
                 "hasLiveTransaction": transaction.is_some_and(|transaction| !is_deleted(transaction)),
             })
         })

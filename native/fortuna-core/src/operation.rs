@@ -24,6 +24,7 @@ use super::materialize;
 use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
 use super::planning;
 use super::projection;
+use super::reconcile;
 use super::recurrence;
 use super::search;
 use super::statement::{self, UpdatePlan};
@@ -367,6 +368,9 @@ fn execute_authenticated(
     }
     if operation.path.starts_with("/api/transfers") {
         return transfer::execute(core, operation, request, user_id, &timestamp);
+    }
+    if operation.path == reconcile::RECONCILE {
+        return reconcile::execute(core, operation, request, user_id, &timestamp);
     }
     execute_record_operation(core, operation, request, user_id, &timestamp)
 }
@@ -2050,6 +2054,15 @@ fn schema_type(schema: &Value) -> (Option<&str>, bool) {
 }
 
 fn project_schema(schema: &Value, value: &Value, schemas: &Value) -> Value {
+    // A null the schema allows stays null, as the HTTP host writes it.
+    if value.is_null()
+        && schema
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .is_some_and(|any_of| any_of.iter().any(is_null_type))
+    {
+        return Value::Null;
+    }
     if let Some(target) = referenced(schema, schemas) {
         return project_schema(target, value, schemas);
     }
@@ -2211,6 +2224,20 @@ mod tests {
 
         assert_eq!(project_schema(&reference(), &value, &schemas), projected);
         assert_eq!(json!({"amount": "1.50", "currencyCode": null}), projected);
+    }
+
+    #[test]
+    fn given_null_value_when_projecting_a_nullable_reference_then_it_stays_null() {
+        let schemas = schemas();
+
+        assert_eq!(
+            json!(null),
+            project_schema(&nullable_reference(), &json!(null), &schemas)
+        );
+        assert_eq!(
+            json!({"amount": "", "currencyCode": null}),
+            project_schema(&reference(), &json!(null), &schemas)
+        );
     }
 
     #[test]

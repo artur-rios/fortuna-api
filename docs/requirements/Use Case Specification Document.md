@@ -121,7 +121,7 @@ graph LR
 | UC-36 | HTTP + native. Installments are split, assigned to billing cycles and deleted or restored with their plan as the HTTP host does. |
 | UC-37, UC-39 | HTTP + native. |
 | UC-38 | HTTP + native. Offline, the run is one store transaction: a store failure records nothing and answers `500` instead of being reported per occurrence (AF-04). |
-| UC-40 | HTTP only (native `501`). Reconciling a transaction with an imported record is not implemented natively. |
+| UC-40 | HTTP + native. Natively the discrepancy check uses the HTTP host's default tolerances, a cent and a day. |
 | UC-41 … UC-48 | HTTP + native. Category reassignment (UC-44), counterparty merging and category suggestion (UC-47) apply the HTTP rules, messages and statuses; a transaction or recurring rule naming a counterparty is linked to it as over HTTP. |
 | UC-49 | HTTP + native. |
 | UC-50 | HTTP + native. |

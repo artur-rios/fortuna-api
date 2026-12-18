@@ -141,16 +141,12 @@ fn exclusion_reason(_method: &str, path: &str) -> Option<&'static str> {
     }
 }
 
-/// Operations the native core exports for ABI stability but does not implement. Each answers
-/// `FORTUNA_STATUS_NOT_IMPLEMENTED` (501) instead of reporting success for work it did not do,
-/// and `fortuna_capabilities` lists it under `notImplemented` rather than `operations`.
-fn not_implemented_reason(method: &str, path: &str) -> Option<&'static str> {
-    const RECONCILIATION: &str =
-        "Reconciling a transaction with an imported record is not implemented by the native core.";
-    match (method, path) {
-        ("post", "/api/transactions/{id}/reconcile") => Some(RECONCILIATION),
-        _ => None,
-    }
+/// Operations the native core exports for ABI stability but does not implement, and why. Each
+/// answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (501) instead of reporting success for work it did not
+/// do, and `fortuna_capabilities` lists it under `notImplemented` rather than `operations`. None
+/// today: the core implements every route it exports (#200).
+fn not_implemented_reason(_method: &str, _path: &str) -> Option<&'static str> {
+    None
 }
 
 fn symbol(method: &str, path: &str) -> String {
@@ -270,13 +266,23 @@ fn append_operation_declarations(contents: String, operations: &[Operation]) -> 
     // Glob patterns are spelled `/api/auth/...` rather than with `**`: a slash followed by an
     // asterisk inside a C block comment opens a nested comment, which compilers warn about.
     let mut declarations = String::from(
-        "\n#ifdef __cplusplus\nextern \"C\" {\n#endif  // __cplusplus\n\n/**\n * Offline route exports generated from docs/openapi/fortuna.json.\n * Request metadata uses {token, route, query, body}; body is the unchanged HTTP JSON body.\n * Deliberately unavailable: /api/auth/... (Heimdall), /api/connections/... and\n * GET /api/data-sources (Pluggy), POST /api/exchange-rates/sync (remote rate source),\n * DELETE /api/users/{id} (no offline administrator), /api/me/consents/... (hosted\n * external processing only), POST /api/local-accounts/password-reset (use recovery\n * codes), and the HTTP-host health routes.\n *\n * Exported but not implemented offline: each of these always answers\n * FORTUNA_STATUS_NOT_IMPLEMENTED (501) with a failure envelope stating the reason, and\n * fortuna_capabilities lists it under notImplemented instead of operations:\n",
+        "\n#ifdef __cplusplus\nextern \"C\" {\n#endif  // __cplusplus\n\n/**\n * Offline route exports generated from docs/openapi/fortuna.json.\n * Request metadata uses {token, route, query, body}; body is the unchanged HTTP JSON body.\n * Deliberately unavailable: /api/auth/... (Heimdall), /api/connections/... and\n * GET /api/data-sources (Pluggy), POST /api/exchange-rates/sync (remote rate source),\n * DELETE /api/users/{id} (no offline administrator), /api/me/consents/... (hosted\n * external processing only), POST /api/local-accounts/password-reset (use recovery\n * codes), and the HTTP-host health routes.\n *\n",
     );
-    for operation in operations
+    let not_implemented: Vec<&Operation> = operations
         .iter()
         .filter(|operation| operation.not_implemented.is_some())
-    {
-        declarations.push_str(&format!(" *   {} {}\n", operation.method, operation.path));
+        .collect();
+    if not_implemented.is_empty() {
+        declarations.push_str(
+            " * Every export is implemented offline: fortuna_capabilities lists no route under\n * notImplemented.\n",
+        );
+    } else {
+        declarations.push_str(
+            " * Exported but not implemented offline: each of these always answers\n * FORTUNA_STATUS_NOT_IMPLEMENTED (501) with a failure envelope stating the reason, and\n * fortuna_capabilities lists it under notImplemented instead of operations:\n",
+        );
+        for operation in not_implemented {
+            declarations.push_str(&format!(" *   {} {}\n", operation.method, operation.path));
+        }
     }
     declarations.push_str(
         " *\n * Call fortuna_capabilities to discover the machine-readable availability contract.\n */\n",

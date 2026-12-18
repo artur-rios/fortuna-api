@@ -29,6 +29,7 @@ mod persistence;
 mod personal_archive;
 mod planning;
 mod projection;
+mod reconcile;
 mod recurrence;
 mod search;
 mod statement;
@@ -441,7 +442,9 @@ fn operation_call(
 }
 
 /// Answer an export the native core does not implement. Neither initialization nor the request
-/// matter: the route never does work, so it never reports success.
+/// matter: the route never does work, so it never reports success. The generated exports call it
+/// for the routes build.rs lists as not implemented, none today.
+#[cfg_attr(not(test), allow(dead_code))]
 fn not_implemented_call(
     operation: NotImplementedOperation,
     response_json: *mut *mut c_char,
@@ -1205,16 +1208,15 @@ mod tests {
         let body: Value = serde_json::from_str(&response.body).unwrap();
         let operations = body["data"]["operations"].as_array().unwrap();
         let not_implemented = body["data"]["notImplemented"].as_array().unwrap();
-        // Every eligible route is exported; the ones the core does not implement are reported
-        // as such instead of as available operations.
-        assert_eq!(116, operations.len() + not_implemented.len());
-        assert_eq!(115, operations.len());
+        // Every eligible route is exported and implemented: none is reported as not implemented.
+        assert_eq!(116, operations.len());
+        assert!(not_implemented.is_empty());
         assert!(operations.iter().any(|operation| {
             operation["method"] == "POST"
                 && operation["path"] == "/api/imports/pdf"
                 && operation["longRunning"] == true
         }));
-        assert!(not_implemented.iter().any(|operation| {
+        assert!(operations.iter().any(|operation| {
             operation["method"] == "POST"
                 && operation["path"] == "/api/transactions/{id}/reconcile"
                 && operation["symbol"] == "fortuna_api_transactions_by_id_reconcile_post"
@@ -1581,18 +1583,6 @@ mod tests {
                 >= 5
         );
 
-        let reconcile = call(
-            fortuna_api_transactions_by_id_reconcile_post,
-            &serde_json::json!({"token": token, "route": {"id": Uuid::new_v4()},
-                "body": {"importedRecordId": Uuid::new_v4()}})
-            .to_string(),
-        );
-        // Reconciliation is not implemented offline and says so rather than pretending.
-        assert_eq!(
-            FORTUNA_STATUS_NOT_IMPLEMENTED, reconcile.status,
-            "{}",
-            reconcile.body
-        );
         stop();
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
     }
@@ -2843,15 +2833,6 @@ mod tests {
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
     }
 
-    /// Every export the native core does not implement. Listed by hand, so the test states the
-    /// availability contract instead of re-deriving it from the generator under test.
-    fn unimplemented_exports() -> Vec<(&'static str, NativeOperationFunction)> {
-        vec![(
-            "fortuna_api_transactions_by_id_reconcile_post",
-            fortuna_api_transactions_by_id_reconcile_post,
-        )]
-    }
-
     /// A category to file test transactions under: the HTTP host requires one (#201).
     fn test_category(token: &str) -> String {
         create_owned(
@@ -2871,124 +2852,41 @@ mod tests {
     }
 
     #[test]
-    fn given_unimplemented_operation_when_called_then_501_is_returned_no_work_is_recorded_and_capabilities_omit_it()
-     {
+    fn given_a_route_listed_as_not_implemented_when_called_then_501_names_it_without_any_work() {
         let _guard = test_guard();
         stop();
-        let unimplemented = unimplemented_exports();
-
-        let capabilities = body_of(&call(fortuna_capabilities, "{}"));
-        let operations = capabilities["data"]["operations"].as_array().unwrap();
-        let not_implemented = capabilities["data"]["notImplemented"].as_array().unwrap();
-        assert_eq!(116 - unimplemented.len(), operations.len());
-        assert_eq!(unimplemented.len(), not_implemented.len());
-        for (symbol, _) in &unimplemented {
-            assert!(
-                !operations
-                    .iter()
-                    .any(|operation| operation["symbol"] == *symbol),
-                "{symbol} is reported as available"
-            );
-            let entry = not_implemented
+        // No route is listed today; the answer a listed one gets is still the contract.
+        assert!(NOT_IMPLEMENTED_OPERATION_FUNCTIONS.is_empty());
+        let listed = operation::NotImplementedOperation {
+            operation: NATIVE_OPERATIONS
                 .iter()
-                .find(|operation| operation["symbol"] == *symbol)
-                .unwrap_or_else(|| panic!("{symbol} is not reported as not implemented"));
-            assert!(entry["method"].is_string() && entry["path"].is_string());
-            assert!(
-                entry["reason"]
-                    .as_str()
-                    .is_some_and(|reason| !reason.is_empty())
-            );
-        }
+                .find(|operation| operation.path == "/api/imports/pdf")
+                .copied()
+                .unwrap(),
+            reason: "The example reason.",
+        };
 
-        // The answer does not depend on initialization or on the request.
-        for (symbol, function) in &unimplemented {
-            let response = call(*function, "{}");
-            assert_eq!(
-                FORTUNA_STATUS_NOT_IMPLEMENTED, response.status,
-                "{symbol}: {}",
-                response.body
-            );
-            assert_eq!(Value::Bool(false), body_of(&response)["success"]);
-        }
+        let mut output = ptr::null_mut();
+        let status = not_implemented_call(listed, &mut output);
 
-        let path = temp_database();
-        let token = create_local_user(&path);
-        let account_id = create_account(&token, "10");
-        let card_id = create_owned(
-            fortuna_api_credit_cards_post,
-            &token,
-            serde_json::json!({"name": "Card", "currencyCode": "BRL", "creditLimit": "1000",
-                "closingDay": 5, "dueDay": 15}),
-        );
-        let transaction_id = create_owned(
-            fortuna_api_transactions_post,
-            &token,
-            serde_json::json!({"financialAccountId": account_id, "direction": 1,
-                "amount": "10", "occurredOn": "2026-03-01", "categoryId": test_category(&token)}),
-        );
-        for (symbol, function) in &unimplemented {
-            let id = if symbol.contains("credit_cards") {
-                card_id.clone()
-            } else if symbol.contains("transactions_by_id") {
-                transaction_id.clone()
-            } else {
-                Uuid::new_v4().to_string()
-            };
-            let response = call(
-                *function,
-                &serde_json::json!({
-                    "token": token,
-                    "route": {"id": id},
-                    "query": {},
-                    "body": {"originFinancialAccountId": account_id, "amount": "abc",
-                        "fileName": "records.xlsx", "content": "AA==", "dataSet": 1}
-                })
-                .to_string(),
-            );
-            assert_eq!(
-                FORTUNA_STATUS_NOT_IMPLEMENTED, response.status,
-                "{symbol}: {}",
-                response.body
-            );
-            let body = body_of(&response);
-            assert_eq!(Value::Bool(false), body["success"]);
-            assert_eq!(Value::Null, body["data"]);
-            assert!(
-                body["errors"][0]
-                    .as_str()
-                    .is_some_and(|error| error.contains("not available offline")),
-                "{symbol}: {}",
-                response.body
-            );
-        }
-
-        // Nothing was queued, stored or marked as done on the caller's behalf.
-        let connection = Connection::open(&path).unwrap();
-        let jobs: i64 = connection
-            .query_row("SELECT count(*) FROM native_operation_job", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(0, jobs);
-        let records: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM native_offline_record
-                 WHERE resource NOT IN ('accounts', 'categories', 'credit-cards', 'transactions')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(0, records);
-        let transaction = call(
-            fortuna_api_transactions_by_id_get,
-            &serde_json::json!({"token": token, "route": {"id": transaction_id}}).to_string(),
-        );
+        // SAFETY: The call returned a live NUL-terminated response pointer.
+        let body = unsafe { CStr::from_ptr(output) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        // SAFETY: `output` came from this library and is released once here.
+        unsafe { fortuna_string_free(output) };
+        let response = Response { status, body };
+        assert_eq!(FORTUNA_STATUS_NOT_IMPLEMENTED, response.status);
         assert_eq!(
-            Value::Bool(false),
-            body_of(&transaction)["data"]["isReconciled"]
+            serde_json::json!({"data": null, "messages": [], "success": false,
+                "errors": ["POST /api/imports/pdf is not available offline. The example reason."]}),
+            {
+                let mut body = body_of(&response);
+                body.as_object_mut().unwrap().remove("timestamp");
+                body
+            }
         );
-        stop();
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
     }
 
@@ -9973,6 +9871,404 @@ mod tests {
                 serde_json::json!(["The target credit card is deleted."])
             ),
             refused(pdf_body(&card, &content))
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Reconciliation with imported records (UC-40, #200)
+
+    fn reconcile(token: &str, transaction: &str, body: Value) -> Response {
+        call(
+            fortuna_api_transactions_by_id_reconcile_post,
+            &serde_json::json!({"token": token, "route": {"id": transaction}, "body": body})
+                .to_string(),
+        )
+    }
+
+    fn refusal(response: &Response) -> (c_int, Value, Value) {
+        let body = body_of(response);
+        (
+            response.status,
+            body["errors"].clone(),
+            body["messages"].clone(),
+        )
+    }
+
+    #[test]
+    fn given_imported_records_when_transactions_are_reconciled_then_they_link_as_over_http() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        // The first import's lines are records 1 … 8 and its transactions; the second's are
+        // duplicates, records 9 … 16, matched to no transaction.
+        let first = invoice_imported(&token, &card, &invoice::tests::fixture());
+        let second = invoice_imported(&token, &card, &invoice::tests::fixture());
+        assert_eq!((3, 8, 0, 8, 0), counts(&second));
+        let second_id = second["id"].as_str().unwrap().to_owned();
+        let manual = charge(&token, &card, &category, 1, "100", "2026-12-19");
+        let before = transaction_of(&token, &manual);
+        assert_eq!(false, before["isReconciled"]);
+
+        let reconciled = reconcile(
+            &token,
+            &manual,
+            serde_json::json!({"importJobId": second_id, "importedRecordId": 9}),
+        );
+
+        assert_eq!(FORTUNA_STATUS_OK, reconciled.status, "{}", reconciled.body);
+        let body = body_of(&reconciled);
+        assert_eq!("Transaction reconciled successfully.", body["messages"][0]);
+        // A day apart is within the default tolerance.
+        assert_eq!(
+            serde_json::json!({"id": manual, "amount": "100", "currencyCode": "BRL",
+                "occurredOn": "2026-12-19", "isReconciled": true,
+                "reconciliation": {"importJobId": second_id, "importedRecordId": 9,
+                    "hasDiscrepancy": false, "transactionAmount": "100",
+                    "importedAmount": "100", "transactionOccurredOn": "2026-12-19",
+                    "importedOccurredOn": "2026-12-20"},
+                "updatedAt": body["data"]["updatedAt"]}),
+            body["data"]
+        );
+        let read = transaction_of(&token, &manual);
+        assert_eq!(
+            serde_json::json!([
+                true,
+                second_id,
+                9,
+                "100",
+                "2026-12-20",
+                before["sourceType"]
+            ]),
+            serde_json::json!([
+                read["isReconciled"],
+                read["importJobId"],
+                read["importedRecordId"],
+                read["importedAmount"],
+                read["importedOccurredOn"],
+                read["sourceType"]
+            ])
+        );
+        let record = records_of(&token, &second)[0].clone();
+        assert_eq!(
+            (Value::String(manual.clone()), Value::Bool(true)),
+            (
+                record["transactionId"].clone(),
+                record["hasLiveTransaction"].clone()
+            )
+        );
+
+        // A reconciled transaction, or a record matched elsewhere, is not reconciled again.
+        assert_eq!(
+            (
+                FORTUNA_STATUS_CONFLICT,
+                serde_json::json!(["Transaction is already reconciled; unreconcile it first."]),
+                serde_json::json!([])
+            ),
+            refusal(&reconcile(
+                &token,
+                &manual,
+                serde_json::json!({"importJobId": second_id, "importedRecordId": 10}),
+            ))
+        );
+        let other = charge(&token, &card, &category, 1, "99", "2026-12-19");
+        assert_eq!(
+            (
+                FORTUNA_STATUS_CONFLICT,
+                serde_json::json!(["Imported record is already matched to another transaction."]),
+                serde_json::json!([format!("Conflicting transaction: '{manual}'.")])
+            ),
+            refusal(&reconcile(
+                &token,
+                &other,
+                serde_json::json!({"importJobId": second_id, "importedRecordId": 9}),
+            ))
+        );
+
+        // Unreconciling frees the record.
+        let unreconciled = reconcile(&token, &manual, serde_json::json!({"unreconcile": true}));
+        assert_eq!(
+            FORTUNA_STATUS_OK, unreconciled.status,
+            "{}",
+            unreconciled.body
+        );
+        let body = body_of(&unreconciled);
+        assert_eq!(
+            "Transaction unreconciled successfully.",
+            body["messages"][0]
+        );
+        assert_eq!(
+            (Value::Bool(false), Value::Null),
+            (
+                body["data"]["isReconciled"].clone(),
+                body["data"]["reconciliation"].clone()
+            )
+        );
+        let read = transaction_of(&token, &manual);
+        assert_eq!(
+            serde_json::json!([false, null, null, null, null]),
+            serde_json::json!([
+                read["isReconciled"],
+                read["importJobId"],
+                read["importedRecordId"],
+                read["importedAmount"],
+                read["importedOccurredOn"]
+            ])
+        );
+        assert_eq!(Value::Null, records_of(&token, &second)[0]["transactionId"]);
+        assert_eq!(
+            (
+                FORTUNA_STATUS_CONFLICT,
+                serde_json::json!(["Transaction is not reconciled."]),
+                serde_json::json!([])
+            ),
+            refusal(&reconcile(
+                &token,
+                &manual,
+                serde_json::json!({"unreconcile": true})
+            ))
+        );
+
+        // A record that disagrees with the transaction is matched, with the discrepancy shown.
+        let reconciled = reconcile(
+            &token,
+            &other,
+            serde_json::json!({"importJobId": second_id, "importedRecordId": 9}),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, reconciled.status, "{}", reconciled.body);
+        assert_eq!(
+            true,
+            body_of(&reconciled)["data"]["reconciliation"]["hasDiscrepancy"]
+        );
+        // Within the tolerances, a cent and a day, there is none.
+        reconcile(&token, &other, serde_json::json!({"unreconcile": true}));
+        for (amount, on, discrepancy) in
+            [("100", "2026-12-18", true), ("100.01", "2026-12-19", false)]
+        {
+            let candidate = charge(&token, &card, &category, 1, amount, on);
+            let response = reconcile(
+                &token,
+                &candidate,
+                serde_json::json!({"importJobId": second_id, "importedRecordId": 9}),
+            );
+            assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+            assert_eq!(
+                discrepancy,
+                body_of(&response)["data"]["reconciliation"]["hasDiscrepancy"],
+                "{amount} {on}"
+            );
+            reconcile(&token, &candidate, serde_json::json!({"unreconcile": true}));
+        }
+
+        // An imported transaction unreconciled leaves its record unmatched.
+        let imported = records_of(&token, &first)[1]["transactionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            reconcile(&token, &imported, serde_json::json!({"unreconcile": true})).status
+        );
+        let freed = records_of(&token, &first)[1].clone();
+        assert_eq!(
+            (Value::Null, Value::Bool(false)),
+            (
+                freed["transactionId"].clone(),
+                freed["hasLiveTransaction"].clone()
+            )
+        );
+        assert_eq!(4, transaction_of(&token, &imported)["sourceType"]);
+
+        // A deleted transaction still holds its record.
+        let first_id = first["id"].as_str().unwrap().to_owned();
+        let deleted = records_of(&token, &first)[2]["transactionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(&token, &deleted)
+            )
+            .status
+        );
+        assert_eq!(false, records_of(&token, &first)[2]["hasLiveTransaction"]);
+        let candidate = charge(&token, &card, &category, 1, "20", "2026-12-19");
+        assert_eq!(
+            (
+                FORTUNA_STATUS_CONFLICT,
+                serde_json::json!(["Imported record is already matched to another transaction."]),
+                serde_json::json!([format!("Conflicting transaction: '{deleted}'.")])
+            ),
+            refusal(&reconcile(
+                &token,
+                &candidate,
+                serde_json::json!({"importJobId": first_id, "importedRecordId": 3}),
+            ))
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_invalid_reconciliations_when_requested_then_they_are_refused_as_over_http() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let job = invoice_imported(&token, &card, &invoice::tests::fixture());
+        let job_id = job["id"].as_str().unwrap().to_owned();
+        let manual = charge(&token, &card, &category, 1, "100", "2026-12-19");
+
+        let reference_errors = serde_json::json!([
+            "ImportJobId and ImportedRecordId must be omitted when unreconciling.",
+            "ImportJobId and ImportedRecordId must be omitted when unreconciling."
+        ]);
+        for (body, errors) in [
+            (
+                serde_json::json!({}),
+                serde_json::json!([
+                    "ImportJobId is required when reconciling.",
+                    "ImportedRecordId must be greater than zero when reconciling."
+                ]),
+            ),
+            (
+                serde_json::json!({"importJobId": Uuid::nil(), "importedRecordId": 0}),
+                serde_json::json!([
+                    "ImportJobId is required when reconciling.",
+                    "ImportedRecordId must be greater than zero when reconciling."
+                ]),
+            ),
+            (
+                serde_json::json!({"unreconcile": true, "importJobId": job_id,
+                    "importedRecordId": 1}),
+                reference_errors,
+            ),
+            (
+                serde_json::json!({"unreconcile": true, "importedRecordId": 1}),
+                serde_json::json!([
+                    "ImportJobId and ImportedRecordId must be omitted when unreconciling."
+                ]),
+            ),
+        ] {
+            assert_eq!(
+                (FORTUNA_STATUS_BAD_REQUEST, errors, serde_json::json!([])),
+                refusal(&reconcile(&token, &manual, body))
+            );
+        }
+
+        // Records that are not there, belong to another job, were rejected or have no amount.
+        let connection = Connection::open(&path).unwrap();
+        let user_id: String = connection
+            .query_row("SELECT public_id FROM native_user_profile", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        for (number, outcome, amount) in [(100, 3, Value::from("1")), (101, 2, Value::Null)] {
+            let id = Uuid::new_v4();
+            connection
+                .execute(
+                    "INSERT INTO native_offline_record(
+                     public_id, user_id, resource, body_json, is_deleted, created_at, updated_at)
+                 VALUES (?1, ?2, 'imported-records', ?3, 0, ?4, ?4)",
+                    params![
+                        id.to_string(),
+                        user_id,
+                        serde_json::json!({"id": id, "number": number, "importJobId": job_id,
+                            "rawPayload": "{}", "externalId": null, "outcome": outcome,
+                            "rejectionReason": null, "amount": amount,
+                            "occurredOn": "2026-12-20"})
+                        .to_string(),
+                        "2026-12-18T00:00:00.0000000Z"
+                    ],
+                )
+                .unwrap();
+        }
+        for (job, number) in [
+            (job_id.clone(), 99),
+            (Uuid::new_v4().to_string(), 1),
+            (job_id.clone(), 100),
+            (job_id.clone(), 101),
+        ] {
+            assert_eq!(
+                (
+                    FORTUNA_STATUS_NOT_FOUND,
+                    serde_json::json!(["Imported record not found."]),
+                    serde_json::json!([])
+                ),
+                refusal(&reconcile(
+                    &token,
+                    &manual,
+                    serde_json::json!({"importJobId": job, "importedRecordId": number}),
+                )),
+                "{job} {number}"
+            );
+        }
+
+        // A transaction that is not there, or is deleted.
+        let missing = serde_json::json!({"importJobId": job_id, "importedRecordId": 1});
+        for id in [Uuid::new_v4().to_string(), "not-a-uuid".to_owned()] {
+            assert_eq!(
+                (
+                    FORTUNA_STATUS_NOT_FOUND,
+                    serde_json::json!(["Transaction not found."]),
+                    serde_json::json!([])
+                ),
+                refusal(&reconcile(&token, &id, missing.clone()))
+            );
+        }
+        let removed = charge(&token, &card, &category, 1, "5", "2026-12-19");
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(&token, &removed)
+            )
+            .status
+        );
+        assert_eq!(
+            FORTUNA_STATUS_NOT_FOUND,
+            reconcile(&token, &removed, serde_json::json!({"unreconcile": true})).status
+        );
+
+        // A settled statement's transactions are frozen either way.
+        let imported = records_of(&token, &job)[0]["transactionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let statement = transaction_of(&token, &imported)["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let wallet = account_in(&token, "Wallet", "BRL", "1000");
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            settle(
+                &token,
+                &statement,
+                serde_json::json!({"financialAccountId": wallet, "amount": "155",
+                    "paymentDate": "2026-12-18"})
+            )
+            .status
+        );
+        let frozen = (
+            FORTUNA_STATUS_CONFLICT,
+            serde_json::json!([
+                "The transaction belongs to a settled statement whose composition is frozen."
+            ]),
+            serde_json::json!([]),
+        );
+        assert_eq!(
+            frozen,
+            refusal(&reconcile(
+                &token,
+                &imported,
+                serde_json::json!({"unreconcile": true})
+            ))
         );
         stop();
         let _ = std::fs::remove_file(path);

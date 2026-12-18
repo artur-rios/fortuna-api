@@ -158,10 +158,8 @@ extern "C" {
  * external processing only), POST /api/local-accounts/password-reset (use recovery
  * codes), and the HTTP-host health routes.
  *
- * Exported but not implemented offline: each of these always answers
- * FORTUNA_STATUS_NOT_IMPLEMENTED (501) with a failure envelope stating the reason, and
- * fortuna_capabilities lists it under notImplemented instead of operations:
- *   POST /api/transactions/{id}/reconcile
+ * Every export is implemented offline: fortuna_capabilities lists no route under
+ * notImplemented.
  *
  * Call fortuna_capabilities to discover the machine-readable availability contract.
  */
