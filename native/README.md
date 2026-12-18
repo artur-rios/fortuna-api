@@ -66,20 +66,15 @@ function's symbol, method, path, area and `longRunning` flag, and `unavailable` 
 connected identity, administrator-only user erasure, Pluggy, remote rate synchronization and
 HTTP-host health routes are not exported at all.
 
-### Exported but not implemented offline
+### Routes not implemented offline
 
-Every eligible route has an export, so the ABI stays stable, but 1 of them is not implemented by the
-native core. It answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
-error names the route and the reason, before and after initialization alike, and does no work: no
-record is stored. `fortuna_capabilities` lists it under `notImplemented` (same fields as
-`operations`, plus `reason`) and not under `operations`, so a client can show it as not available
-offline without calling it. The generated header lists it too.
+Every eligible route has an export, and the native core implements all of them (#200). A route it
+did not implement would answer `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope
+whose error names the route and the reason, before and after initialization alike, and do no work.
+`fortuna_capabilities` would list it under `notImplemented` (same fields as `operations`, plus
+`reason`) instead of `operations`; that list is empty today, and the generated header says so.
 
-| Routes | Why |
-| --- | --- |
-| `POST /api/transactions/{id}/reconcile` | Reconciling with an imported record is not implemented natively |
-
-Earlier versions answered these with a success while doing nothing: imports and exports returned
+Earlier versions answered unimplemented routes with a success while doing nothing: imports and exports returned
 `202` and marked their job completed without parsing or rendering anything, and the rest stored the
 request as one generic record. Schema migration 5 marks every such import and export job failed with
 the reason, so a client shows that the file was never imported. The generic records are kept and
@@ -153,6 +148,25 @@ The core reads the PDF with `lopdf` and its own small text extractor, not PdfPig
 places it, where PdfPig uses its glyphs' bounding boxes. A font without a `Widths` array is assumed
 500 units a glyph wide. Text-layer PDFs as the bank issues them read alike; an unusual layout may
 group words differently than over HTTP.
+
+### Reconciliation ported from the HTTP API
+
+`POST /api/transactions/{id}/reconcile` (UC-40) follows the HTTP host's validator, command handler
+and `EfTransactionStore.ReconcileAsync`:
+
+- **Reconciling:** the body names an import job and one of its records (`importJobId`,
+  `importedRecordId`, the number the transaction reads give). The record must be the owner's, not
+  rejected, with an amount and a date, and not matched to another transaction, deleted or not.
+  The transaction then carries the record's job, amount and date.
+- **Unreconciling:** `{"unreconcile": true}`, with no references, frees the record.
+- **Refusals:** a transaction already reconciled, or not reconciled when undoing, answers `409`,
+  as does one on a settled statement. A record matched elsewhere answers `409` and names the other
+  transaction in `messages`.
+- **Answer:** the transaction's figures, with the match and whether it differs from the record by
+  more than a cent or a day (the HTTP host's default tolerances).
+
+An imported record's `transactionId`, in `GET /api/import-jobs/{id}/records`, is the transaction
+reconciled with it, as over HTTP: an import's own transactions until they are unreconciled.
 
 ### Transfers ported from the HTTP API
 
