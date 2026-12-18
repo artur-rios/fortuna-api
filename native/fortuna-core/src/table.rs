@@ -53,7 +53,7 @@ const DATE: i64 = 6;
 const TIMESTAMP: i64 = 7;
 const ENUMERATION: i64 = 8;
 
-type Names = &'static [(i64, &'static str)];
+pub(crate) type Names = &'static [(i64, &'static str)];
 const DIRECTIONS: Names = &[(1, "Expense"), (2, "Earning")];
 const SOURCE_TYPES: Names = &[(1, "Manual"), (2, "Pluggy"), (3, "Excel"), (4, "Pdf")];
 const ACCOUNT_TYPES: Names = &[(1, "Checking"), (2, "Savings"), (3, "Cash"), (4, "Other")];
@@ -87,7 +87,7 @@ const JOB_STATUSES: Names = &[
 /// What a column's figures total to: nothing, a plain sum, or money converted per currency and
 /// figure date (`None`: today).
 #[derive(Clone, Copy, PartialEq)]
-enum Total {
+pub(crate) enum Total {
     None,
     Plain,
     Money(Option<&'static str>),
@@ -95,11 +95,11 @@ enum Total {
 
 /// `ColumnDefinition`.
 #[derive(Clone, Copy)]
-struct Column {
-    name: &'static str,
-    kind: i64,
-    total: Total,
-    names: Names,
+pub(crate) struct Column {
+    pub(crate) name: &'static str,
+    pub(crate) kind: i64,
+    pub(crate) total: Total,
+    pub(crate) names: Names,
 }
 
 const fn column(name: &'static str, kind: i64) -> Column {
@@ -443,7 +443,7 @@ const RECORD_SETS: &[RecordSet] = &[
 
 /// A cell, as the reader selects it.
 #[derive(Clone, Debug, PartialEq)]
-enum Cell {
+pub(crate) enum Cell {
     Null,
     Uuid(String),
     Text(String),
@@ -455,7 +455,7 @@ enum Cell {
     Enumeration(i64),
 }
 
-type Row = HashMap<&'static str, Cell>;
+pub(crate) type Row = HashMap<&'static str, Cell>;
 
 /// `FilterOperator`.
 #[derive(Clone, Copy, PartialEq)]
@@ -680,21 +680,40 @@ fn bind(body: &Value) -> Result<Query, Vec<String>> {
     })
 }
 
-/// `EfTableReportReader.ReadAsync` and the handler's conversion of the totals.
-fn report(
+/// What `EfTableReportReader` reads: the matching rows in order, and the selected numeric
+/// columns' sums per currency and figure date.
+pub(crate) struct Snapshot {
+    pub(crate) record_set: &'static str,
+    pub(crate) columns: Vec<Column>,
+    pub(crate) rows: Vec<Row>,
+    pub(crate) groups: Vec<Group>,
+}
+
+/// `TableTotalGroupSnapshot`: a numeric column's sum for one currency and figure date; neither
+/// for a plain figure.
+pub(crate) struct Group {
+    pub(crate) column: &'static str,
+    pub(crate) currency: Option<String>,
+    pub(crate) date: Option<NaiveDate>,
+    pub(crate) value: Decimal,
+}
+
+/// `EfTableReportReader.ReadAsync`, every row: a refusal names what it does not support.
+pub(crate) fn read(
     records: &RecordTransaction<'_>,
-    query: &Query,
-    display: &str,
-) -> Result<Result<Value, String>, StoreError> {
+    record_set: &str,
+    columns: &[String],
+    filters: &[(String, String, String)],
+    sorts: &[(String, bool)],
+) -> Result<Result<Snapshot, String>, StoreError> {
     let Some(set) = RECORD_SETS
         .iter()
-        .find(|set| set.name.eq_ignore_ascii_case(&query.record_set))
+        .find(|set| set.name.eq_ignore_ascii_case(record_set))
     else {
         let mut names: Vec<&str> = RECORD_SETS.iter().map(|set| set.name).collect();
         names.sort_by(|left, right| ignoring_case(left, right));
         return Ok(Err(format!(
-            "Record set '{}' is not supported. Supported record sets: {}.",
-            query.record_set,
+            "Record set '{record_set}' is not supported. Supported record sets: {}.",
             names.join(", ")
         )));
     };
@@ -704,21 +723,19 @@ fn report(
             .find(|column| column.name.eq_ignore_ascii_case(name))
     };
     let mut selected = Vec::new();
-    for name in &query.columns {
+    for name in columns {
         let Some(column) = find(name) else {
             return Ok(Err(format!(
-                "Column '{name}' is not supported by record set '{}'.",
-                query.record_set
+                "Column '{name}' is not supported by record set '{record_set}'."
             )));
         };
         selected.push(*column);
     }
-    let mut filters = Vec::new();
-    for (name, operator, value) in &query.filters {
+    let mut prepared = Vec::new();
+    for (name, operator, value) in filters {
         let Some(column) = find(name) else {
             return Ok(Err(format!(
-                "Filter field '{name}' is not supported by record set '{}'.",
-                query.record_set
+                "Filter field '{name}' is not supported by record set '{record_set}'."
             )));
         };
         let Some(normalized) =
@@ -735,27 +752,26 @@ fn report(
                 column.name
             )));
         };
-        filters.push((column.name, normalized, parsed, value.to_lowercase()));
+        prepared.push((column.name, normalized, parsed, value.to_lowercase()));
     }
-    let mut sorts = Vec::new();
-    for (name, descending) in &query.sorts {
+    let mut order_by = Vec::new();
+    for (name, descending) in sorts {
         let Some(column) = find(name) else {
             return Ok(Err(format!(
-                "Sort field '{name}' is not supported by record set '{}'.",
-                query.record_set
+                "Sort field '{name}' is not supported by record set '{record_set}'."
             )));
         };
-        sorts.push((column.name, *descending));
+        order_by.push((column.name, *descending));
     }
-    if sorts.is_empty() {
-        sorts.extend(set.default_order.iter().copied());
+    if order_by.is_empty() {
+        order_by.extend(set.default_order.iter().copied());
     }
-    sorts.push(("id", false));
+    order_by.push(("id", false));
 
     let mut rows: Vec<Row> = rows_of(set.name, records)?
         .into_iter()
         .filter(|row| {
-            filters.iter().all(|(name, operator, value, lowered)| {
+            prepared.iter().all(|(name, operator, value, lowered)| {
                 matches(
                     row.get(name).unwrap_or(&Cell::Null),
                     *operator,
@@ -766,7 +782,7 @@ fn report(
         })
         .collect();
     rows.sort_by(|left, right| {
-        sorts
+        order_by
             .iter()
             .fold(Ordering::Equal, |ordering, (name, descending)| {
                 ordering.then_with(|| {
@@ -783,60 +799,108 @@ fn report(
             })
     });
 
-    let rates = records.records("exchange-rates", false)?;
-    let mut converter = Converter::new(display, &rates);
+    // `ReadTotalsAsync`: no rows, no groups.
     let today = Utc::now().date_naive();
-    let mut totals = Vec::new();
+    let mut groups = Vec::new();
     for column in selected.iter().filter(|column| column.total != Total::None) {
-        if rows.is_empty() {
-            continue;
-        }
         let figure = |row: &Row| match row.get(column.name) {
             Some(Cell::Decimal(value)) => *value,
             Some(Cell::Integer(value)) => Decimal::from(*value),
             _ => Decimal::ZERO,
         };
-        let Total::Money(figure_date) = column.total else {
-            let sum: Decimal = rows.iter().map(figure).sum();
+        let mut sums: BTreeMap<(Option<String>, Option<NaiveDate>), Decimal> = BTreeMap::new();
+        for row in &rows {
+            let key = match column.total {
+                Total::Money(figure_date) => (
+                    match row.get("currencyCode") {
+                        Some(Cell::Text(code)) => Some(code.clone()),
+                        _ => None,
+                    },
+                    Some(match figure_date.and_then(|name| row.get(name)) {
+                        Some(Cell::Date(on)) => *on,
+                        _ => today,
+                    }),
+                ),
+                _ => (None, None),
+            };
+            *sums.entry(key).or_default() += figure(row);
+        }
+        groups.extend(sums.into_iter().map(|((currency, date), value)| Group {
+            column: column.name,
+            currency,
+            date,
+            value,
+        }));
+    }
+    Ok(Ok(Snapshot {
+        record_set: set.name,
+        columns: selected,
+        rows,
+        groups,
+    }))
+}
+
+/// `QueryRecordsAsTableQueryHandler`: one page of the rows, and the totals converted.
+fn report(
+    records: &RecordTransaction<'_>,
+    query: &Query,
+    display: &str,
+) -> Result<Result<Value, String>, StoreError> {
+    let snapshot = match read(
+        records,
+        &query.record_set,
+        &query.columns,
+        &query.filters,
+        &query.sorts,
+    )? {
+        Ok(snapshot) => snapshot,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let rates = records.records("exchange-rates", false)?;
+    let mut converter = Converter::new(display, &rates);
+    let today = Utc::now().date_naive();
+    let mut totals = Vec::new();
+    for column in &snapshot.columns {
+        let groups: Vec<&Group> = snapshot
+            .groups
+            .iter()
+            .filter(|group| group.column == column.name)
+            .collect();
+        if groups.is_empty() {
+            continue;
+        }
+        // Counts and other non-monetary figures are neither converted nor rounded.
+        if groups.iter().all(|group| group.currency.is_none()) {
+            let sum: Decimal = groups.iter().map(|group| group.value).sum();
             totals.push(json!({
                 "column": column.name,
                 "currencyCode": null,
                 "value": decimal_number(sum),
                 "isFullyConverted": false,
-                "conversions": [{
+                "conversions": groups.iter().map(|group| json!({
                     "sourceCurrencyCode": null,
-                    "sourceValue": decimal_number(sum),
-                    "figureDate": null,
-                    "convertedValue": decimal_number(sum),
+                    "sourceValue": decimal_number(group.value),
+                    "figureDate": group.date.map(|on| on.to_string()),
+                    "convertedValue": decimal_number(group.value),
                     "appliedRate": null,
                     "rateDate": null,
                     "rateSource": null,
                     "unconvertedReason": null,
-                }],
+                })).collect::<Vec<_>>(),
             }));
             continue;
-        };
-        let mut groups: BTreeMap<(String, NaiveDate), Decimal> = BTreeMap::new();
-        for row in &rows {
-            let currency = match row.get("currencyCode") {
-                Some(Cell::Text(code)) => code.clone(),
-                _ => display.to_owned(),
-            };
-            let on = match figure_date.and_then(|name| row.get(name)) {
-                Some(Cell::Date(on)) => *on,
-                _ => today,
-            };
-            *groups.entry((currency, on)).or_default() += figure(row);
         }
         let mut values = Vec::new();
         let mut conversions = Vec::new();
-        for ((currency, on), value) in groups {
-            let conversion = converter.convert(&currency, value, on);
+        for group in groups {
+            let currency = group.currency.clone().unwrap_or_else(|| display.to_owned());
+            let on = group.date.unwrap_or(today);
+            let conversion = converter.convert(&currency, group.value, on);
             values.push(conversion.value);
             conversions.push(json!({
-                "sourceCurrencyCode": currency,
-                "sourceValue": decimal_number(value),
-                "figureDate": on.to_string(),
+                "sourceCurrencyCode": group.currency,
+                "sourceValue": decimal_number(group.value),
+                "figureDate": group.date.map(|on| on.to_string()),
                 "convertedValue": converter.round_optional(conversion.value),
                 "appliedRate": conversion.rate.map(|rate| rate["rate"].clone()),
                 "rateDate": conversion.rate.map(|rate| rate["rateDate"].clone()),
@@ -853,6 +917,9 @@ fn report(
             "conversions": conversions,
         }));
     }
+
+    let rows = &snapshot.rows;
+    let selected = &snapshot.columns;
 
     let total_count = rows.len();
     let size = usize::try_from(query.page_size).unwrap_or(usize::MAX);
@@ -877,7 +944,7 @@ fn report(
         })
         .collect();
     Ok(Ok(json!({
-        "recordSet": set.name,
+        "recordSet": snapshot.record_set,
         "columns": selected.iter().map(|column| json!({
             "name": column.name,
             "type": column.kind,

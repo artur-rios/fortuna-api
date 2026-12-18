@@ -68,7 +68,7 @@ HTTP-host health routes are not exported at all.
 
 ### Exported but not implemented offline
 
-Every eligible route has an export, so the ABI stays stable, but 5 of them are not implemented by the
+Every eligible route has an export, so the ABI stays stable, but 4 of them are not implemented by the
 native core. Each answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
 error names the route and the reason, before and after initialization alike, and does no work: no job
 is queued, no record is stored. `fortuna_capabilities` lists them under `notImplemented` (same fields
@@ -78,7 +78,6 @@ available offline without calling them. The generated header lists them too.
 | Routes | Why |
 | --- | --- |
 | `POST /api/imports/excel`, `POST /api/imports/pdf`, `POST /api/import-jobs/{id}/retry` | No workbook or PDF statement parser exists natively, so an import would not be processed |
-| `POST /api/exports` | No data-set export renderer exists natively; the personal data archive is available |
 | `POST /api/transactions/{id}/reconcile` | Needs imported records, which the native core does not create |
 
 Earlier versions answered these with a success while doing nothing: imports and exports returned
@@ -128,6 +127,28 @@ transfer cascade of the HTTP host's transaction store, with its validation messa
   - A set with no matching rows has no totals.
 - **Statement figures:** a statement's purchase total and amount due come from its live charges,
   as the statement routes compute them.
+
+### Data-set exports ported from the HTTP API
+
+`POST /api/exports` (UC-73) follows the HTTP host's validator, command handler, `DataExportBuilder`
+and `DataExportRenderer`:
+
+- **Rows and totals:** the table report's reader, with every matching row. A money column brings
+  its `currencyCode` column along. Without a display currency the totals are per column and
+  currency. With one, each column is converted, rounded to the currency's minor units, and left
+  empty when a rate is missing.
+- **CSV:** UTF-8 with a byte-order mark and the locale's list separator. Text starting with `=`,
+  `+`, `-`, `@`, a tab or a carriage return is prefixed with `'`, so a spreadsheet does not run it
+  as a formula.
+- **xlsx:** one sheet named `Export`, every cell as text, the totals below a blank row.
+- **PDF:** a title, the header and one line per row, then the totals: 55 lines a page in Helvetica,
+  each cut at 115 characters, and characters outside Latin-1 written as `?`.
+- **Locale:** numbers, dates and times are written for `pt-BR` (the default), `pt-PT`, `en-US`,
+  `en-GB`, `es-ES`, `fr-FR`, `de-DE` or `it-IT`. Any other locale is refused, where the HTTP host
+  accepts every specific .NET culture and defaults to `FORTUNA_LOCALE`.
+- **Delivery:** always direct, with the file as base64 in `data.content` beside `fileName` and
+  `contentType`. The HTTP host answers with the file itself, and queues an export of more than
+  `FORTUNA_EXPORT_SYNC_THRESHOLD_ROWS` rows (`202`).
 
 ### Aggregation and drill-down ported from the HTTP API
 

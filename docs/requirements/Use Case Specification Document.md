@@ -133,7 +133,7 @@ graph LR
 | UC-64 … UC-66 | HTTP + native. Attachments. |
 | UC-67 … UC-69 | HTTP + native. Natively a drill-down key is signed per process, so a restart expires it. |
 | UC-70 … UC-72 | HTTP + native. Natively the projection horizon's maximum is the HTTP default, 366 days. |
-| UC-73 | HTTP only (native `501`). Data-set exports are not rendered natively. |
+| UC-73 | HTTP + native. Natively every export is delivered at once, as base64 in the JSON answer, in one of eight locales. |
 | UC-74 | HTTP + native read. Natively it returns only the export jobs earlier versions accepted without rendering, reported as failed with the reason. |
 | UC-75 | HTTP + native through transport-specific health functions: anonymous `GET /healthcheck` identifies `Fortuna API` and its published `v1` contract without probing dependencies; `fortuna_health` reports the in-process native boundary. |
 | UC-76 … UC-77, UC-81, UC-82 | HTTP only. Connected authentication and credential management require Heimdall and have no offline export. |

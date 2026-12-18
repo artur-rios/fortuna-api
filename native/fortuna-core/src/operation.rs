@@ -17,6 +17,7 @@ use zeroize::Zeroize;
 
 use super::aggregation;
 use super::classification::{self, CounterpartyLink, CounterpartyRename};
+use super::export;
 use super::installment;
 use super::materialize;
 use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
@@ -321,6 +322,9 @@ fn execute_authenticated(
         || operation.path == "/api/credit-cards/{id}/statements"
     {
         return statement::execute(core, operation, request, user_id, &timestamp);
+    }
+    if operation.path == "/api/exports" {
+        return export::execute(core, operation, request, user_id);
     }
     if operation.path == "/api/reports/table" {
         return table::execute(core, operation, request, user_id);
