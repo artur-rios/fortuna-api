@@ -168,6 +168,12 @@ and `EfTransactionStore.ReconcileAsync`:
 An imported record's `transactionId`, in `GET /api/import-jobs/{id}/records`, is the transaction
 reconciled with it, as over HTTP: an import's own transactions until they are unreconciled.
 
+A transaction's `sourceType` is `1` (Manual) unless an import stored it, and its import fields
+(`sourceType`, `isReconciled`, `importJobId`, `importedRecordId`, `importedAmount`,
+`importedOccurredOn`) are set only by an import or a reconciliation: a client's are dropped from a
+create or an update, as the HTTP API binds none of them. Schema migration 9 marks, once, the
+transactions earlier versions stored without a source as manual, keeping their timestamps.
+
 ### Transfers ported from the HTTP API
 
 Transfers between the owner's own accounts (UC-34, UC-35) follow `RecordTransferCommandHandler` and the

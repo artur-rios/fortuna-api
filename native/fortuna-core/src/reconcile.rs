@@ -294,6 +294,25 @@ fn reconciliation(transaction: &Value) -> Value {
     })
 }
 
+/// The fields only an import or a reconciliation sets: the HTTP API's transaction commands bind
+/// none of them, so a client's are dropped before a create or an update.
+const IMPORT_FIELDS: &[&str] = &[
+    "sourceType",
+    "isReconciled",
+    "importJobId",
+    "importedRecordId",
+    "importedAmount",
+    "importedOccurredOn",
+];
+
+pub(crate) fn drop_import_fields(body: &mut Value) {
+    if let Some(object) = body.as_object_mut() {
+        for field in IMPORT_FIELDS {
+            object.remove(*field);
+        }
+    }
+}
+
 fn is_deleted(record: &Value) -> bool {
     record["isDeleted"].as_bool().unwrap_or(false)
 }

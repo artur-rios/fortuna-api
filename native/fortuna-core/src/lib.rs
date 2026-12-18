@@ -10273,4 +10273,159 @@ mod tests {
         stop();
         let _ = std::fs::remove_file(path);
     }
+
+    // Transaction sources (#200 follow-up)
+
+    #[test]
+    fn given_transactions_from_every_write_path_when_read_then_they_are_manual_unless_imported() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let category = test_category(&token);
+        let wallet = account_in(&token, "Wallet", "BRL", "100");
+        let savings = account_in(&token, "Savings", "BRL", "0");
+        let card = create_card(&token, "BRL");
+        // A client cannot claim an import's source, match or figures: the API binds none.
+        let manual = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": wallet, "direction": 1, "amount": "5",
+                "occurredOn": "2026-12-01", "categoryId": category, "sourceType": 3,
+                "isReconciled": true, "importJobId": Uuid::new_v4(), "importedRecordId": 7,
+                "importedAmount": "5", "importedOccurredOn": "2026-12-01"}),
+        );
+        let updated = call(
+            fortuna_api_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": manual},
+                "body": {"occurredOn": "2026-12-02", "amount": "6", "direction": 1,
+                    "categoryId": category, "sourceType": 4, "isReconciled": true,
+                    "importedRecordId": 8}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
+        let transfer = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": wallet,
+                "destinationFinancialAccountId": savings, "amount": "10",
+                "occurredOn": "2026-12-03"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, transfer.status, "{}", transfer.body);
+        let plan = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "30", "installmentCount": 3, "purchasedOn": "2026-12-04"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, plan.status, "{}", plan.body);
+        let transfer = body_of(&transfer)["data"].clone();
+        let plan = body_of(&plan)["data"].clone();
+
+        for id in [
+            manual.clone(),
+            transfer["outboundTransactionId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            transfer["inboundTransactionId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            plan["installments"][0]["transactionId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ] {
+            let read = transaction_of(&token, &id);
+            assert_eq!(
+                serde_json::json!([1, false, null, null, null, null]),
+                serde_json::json!([
+                    read["sourceType"],
+                    read["isReconciled"],
+                    read["importJobId"],
+                    read["importedRecordId"],
+                    read["importedAmount"],
+                    read["importedOccurredOn"]
+                ]),
+                "{read}"
+            );
+        }
+        // An imported transaction keeps its own source.
+        let job = invoice_imported(&token, &card, &invoice::tests::fixture());
+        let imported = records_of(&token, &job)[0]["transactionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(4, transaction_of(&token, &imported)["sourceType"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_transactions_stored_without_a_source_when_initialized_then_they_are_manual_once() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let category = test_category(&token);
+        let wallet = account_in(&token, "Wallet", "BRL", "100");
+        let kept = expense(&token, &wallet, &category, "5", "2026-12-01");
+        let gone = expense(&token, &wallet, &category, "6", "2026-12-01");
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(&token, &gone)
+            )
+            .status
+        );
+        stop();
+        // What earlier versions stored: transactions without a source.
+        let connection = Connection::open(&path).unwrap();
+        let updated_at = |id: &str| {
+            connection
+                .query_row(
+                    "SELECT updated_at FROM native_offline_record WHERE public_id = ?1",
+                    params![id],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        connection
+            .execute_batch(
+                "UPDATE native_offline_record SET body_json = json_remove(body_json, '$.sourceType')
+                  WHERE resource = 'transactions';
+                 DELETE FROM native_schema_migration WHERE version = 9;",
+            )
+            .unwrap();
+        let before = (updated_at(&kept), updated_at(&gone));
+
+        assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+
+        let token = token_from(&call(
+            fortuna_api_local_accounts_authenticate_post,
+            r#"{"name":"Local User","secret":"correct-horse-battery-staple"}"#,
+        ));
+        for id in [&kept, &gone] {
+            let stored: i64 = connection
+                .query_row(
+                    "SELECT json_extract(body_json, '$.sourceType') FROM native_offline_record
+                      WHERE public_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(1, stored);
+        }
+        assert_eq!(1, transaction_of(&token, &kept)["sourceType"]);
+        assert_eq!(before, (updated_at(&kept), updated_at(&gone)));
+        let migrated: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = 9)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(migrated);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
 }

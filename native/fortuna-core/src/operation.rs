@@ -719,6 +719,7 @@ fn execute_record_operation(
             statement::drop_assignment_fields(&mut body);
             installment::drop_member_fields(&mut body);
             materialize::drop_occurrence_fields(&mut body);
+            reconcile::drop_import_fields(&mut body);
         } else if resource == "recurring-transactions" {
             materialize::drop_marker(&mut body);
         }
@@ -792,6 +793,7 @@ fn execute_record_operation(
             statement::drop_assignment_fields(&mut body);
             installment::drop_member_fields(&mut body);
             materialize::drop_occurrence_fields(&mut body);
+            reconcile::drop_import_fields(&mut body);
             let refusal =
                 transfer::leg_update_refusal(core, user_id, id, &body).and_then(|refusal| {
                     match refusal {
