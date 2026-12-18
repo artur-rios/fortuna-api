@@ -532,15 +532,15 @@ owner sends from Heimdall's UI. Email to Scope Admins and System Admins still co
 
 | Setting | Value |
 | --- | --- |
-| Link bases (`EmailVerificationUrl`, `PasswordResetUrl`, `RegistrationInvitationUrl`) | Pages of fortuna-ui, listed under *Emailed links* in [its Operations & Infrastructure Document](https://git.techcraftsmen.net/artur-rios/fortuna-ui/src/branch/develop/docs/requirements/Operations%20%26%20Infrastructure%20Document.md) |
-| Sender (`senderName`, `senderAddress`) | `Fortuna` at Fortuna's address on the environment's mail domain: `fortuna@example.com` in production. Homologation's Mailgun sandbox sends only from its own domain, so there the address is `fortuna@` that sandbox domain |
+| Link bases (`EmailVerificationUrl`, `PasswordResetUrl`, `RegistrationInvitationUrl`) | Pages of fortuna-ui, listed under *Emailed links* in [its Operations & Infrastructure Document](https://git.techcraftsmen.net/artur-rios/fortuna-ui/src/branch/develop/docs/requirements/Operations%20%26%20Infrastructure%20Document.md). The invitation link is `/sign-up`: fortuna-ui has no `/invitation` page |
+| Sender (`senderName`, `senderAddress`) | `Fortuna` at Fortuna's address on the domain the environment's Hermes sends from (its `MAILGUN_DOMAIN`), which is not the web domain: `fortuna@mail.techcraftsmen.dev` in production. Homologation's Mailgun sandbox sends only from its own domain, so there the address is `fortuna@` that sandbox domain |
 
 Set the sender in each environment, homologation first, in this order:
 
 1. **List the address for Heimdall's client in that environment's Hermes** (Hermes 1.2.0 or later):
-   `HERMES_CLIENTS__<n>__SENDERS__<i>=Fortuna <fortuna@example.com>`, where `<n>` is Heimdall's place in
-   Hermes' `HERMES_CLIENTS` list and `<i>` the next free place in that client's `SENDERS`. Then redeploy
-   hermes-api, which reads its clients once, at startup.
+   `HERMES_CLIENTS__<n>__SENDERS__<i>=Fortuna <fortuna@mail.techcraftsmen.dev>` in production, where `<n>`
+   is Heimdall's place in Hermes' `HERMES_CLIENTS` list and `<i>` the next free place in that client's
+   `SENDERS`. Then redeploy hermes-api, which reads its clients once, at startup.
 2. **As a Heimdall System Admin, set the scope's sender** to the name `Fortuna` and that address, in the
    scope's email settings in Heimdall's UI (heimdall-api 8.5.0 and heimdall-ui 4.7.0 or later). Only a System
    Admin may change it, and Heimdall refuses an address Hermes does not list for its client.
