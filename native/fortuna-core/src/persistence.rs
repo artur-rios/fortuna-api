@@ -14,6 +14,8 @@ pub(crate) enum DeletionOutcome {
     NotFound,
     /// A restore or a hard delete of a record that is not soft-deleted.
     NotSoftDeleted,
+    /// A change to a transaction that belongs to, or paid, a settled credit-card statement.
+    Frozen,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +53,7 @@ impl NativeStore {
         migrate(&database_path).map_err(|_| StoreError)?;
         let store = Self { database_path };
         store.link_named_counterparties()?;
+        store.assign_statements()?;
         Ok(store)
     }
 
@@ -58,15 +61,29 @@ impl NativeStore {
     /// without linking it to a counterparty record. Each owner's records are linked once, as
     /// they would have been on creation; the records' own timestamps are kept.
     fn link_named_counterparties(&self) -> Result<(), StoreError> {
+        self.once_per_owner(6, crate::classification::link_named_counterparties)
+    }
+
+    /// Version 7: see [`crate::statement::assign_unassigned`].
+    fn assign_statements(&self) -> Result<(), StoreError> {
+        self.once_per_owner(7, crate::statement::assign_unassigned)
+    }
+
+    /// Runs data migration `version` over each owner's records once, recording it as applied.
+    fn once_per_owner(
+        &self,
+        version: i64,
+        work: impl Fn(&RecordTransaction<'_>) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         let connection = self.open().map_err(|_| StoreError)?;
-        let linked: bool = connection
+        let applied: bool = connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = 6)",
-                [],
+                "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = ?1)",
+                [version],
                 |row| row.get(0),
             )
             .map_err(|_| StoreError)?;
-        if linked {
+        if applied {
             return Ok(());
         }
         let owners = {
@@ -82,14 +99,12 @@ impl NativeStore {
         let timestamp = crate::wire_timestamp(chrono::Utc::now());
         for owner in owners {
             let owner = Uuid::parse_str(&owner).map_err(|_| StoreError)?;
-            self.write(owner, &timestamp, |records| {
-                crate::classification::link_named_counterparties(records)
-            })?;
+            self.write(owner, &timestamp, &work)?;
         }
         connection
             .execute(
-                "INSERT OR IGNORE INTO native_schema_migration(version) VALUES (6)",
-                [],
+                "INSERT OR IGNORE INTO native_schema_migration(version) VALUES (?1)",
+                [version],
             )
             .map_err(|_| StoreError)?;
         Ok(())

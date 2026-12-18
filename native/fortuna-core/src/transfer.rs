@@ -19,11 +19,12 @@ use super::operation::{
 };
 use super::persistence::{DeletionOutcome, RecordTransaction, StoreError};
 use super::search::applicable_rate;
+use super::statement;
 use super::validation;
 use super::{
     Core, DataOutput, FORTUNA_STATUS_BAD_REQUEST, FORTUNA_STATUS_CONFLICT, FORTUNA_STATUS_CREATED,
-    FORTUNA_STATUS_INTERNAL_ERROR, FORTUNA_STATUS_NOT_FOUND, FORTUNA_STATUS_NOT_IMPLEMENTED,
-    FORTUNA_STATUS_OK, INTERNAL_ERROR, serialize,
+    FORTUNA_STATUS_INTERNAL_ERROR, FORTUNA_STATUS_NOT_FOUND, FORTUNA_STATUS_OK, INTERNAL_ERROR,
+    serialize,
 };
 
 const TRANSFERS: &str = "transfers";
@@ -47,9 +48,8 @@ const RESTORE_REQUIRES_SOFT_DELETION: &str =
 /// `TransactionMessages.TransferFieldsRestricted`.
 pub(crate) const LEG_FIELDS_RESTRICTED: &str =
     "A transfer leg permits changes only to Description, CategoryId, and Tags.";
-const STATEMENT_SETTLEMENT_UNAVAILABLE: &str = "Paying a credit-card statement with a transfer \
-    is not available offline. Credit-card statements are not implemented by the native core: it \
-    does not assign charges to billing cycles, close or settle them.";
+const SETTLED_STATEMENT_FROZEN: &str =
+    "The transfer settled a statement whose composition is frozen.";
 
 /// The fields of a transaction only a transfer sets; a client value for them is dropped, so a
 /// transaction cannot pass for a transfer leg, and a leg cannot stop being one.
@@ -83,6 +83,9 @@ pub(crate) fn execute(
             let Some(transfer) = records.get(TRANSFERS, id)? else {
                 return Ok(None);
             };
+            if frozen(records, &transfer)? {
+                return Ok(Some((FORTUNA_STATUS_CONFLICT, SETTLED_STATEMENT_FROZEN)));
+            }
             cascade(records, &transfer, true)?;
             Ok(Some((FORTUNA_STATUS_OK, DELETED)))
         }),
@@ -98,6 +101,9 @@ pub(crate) fn execute(
                         FORTUNA_STATUS_CONFLICT,
                         RESTORE_REQUIRES_SOFT_DELETION,
                     )));
+                }
+                if frozen(records, &transfer)? {
+                    return Ok(Some((FORTUNA_STATUS_CONFLICT, SETTLED_STATEMENT_FROZEN)));
                 }
                 cascade(records, &transfer, false)?;
                 Ok(Some((FORTUNA_STATUS_OK, RESTORED)))
@@ -130,11 +136,8 @@ fn record(
             serialize(&DataOutput::<Value>::failures(errors)),
         );
     }
-    if !body["destinationStatementId"].is_null() {
-        return failure(
-            FORTUNA_STATUS_NOT_IMPLEMENTED,
-            STATEMENT_SETTLEMENT_UNAVAILABLE,
-        );
+    if let Some(statement_id) = uuid(&body["destinationStatementId"]) {
+        return pay_statement(core, operation, &body, statement_id, user_id, timestamp);
     }
     let (Some(origin_id), Some(destination_id), Some(amount), Some(occurred_on)) = (
         uuid(&body["originFinancialAccountId"]),
@@ -250,6 +253,45 @@ fn record(
     }
 }
 
+/// UC-34 AF-06: a transfer to a statement settles it, as `POST /api/statements/{id}/settle` does
+/// (`CreditCardStatementPayment`), answered as a transfer.
+fn pay_statement(
+    core: &Core,
+    operation: OperationSpec,
+    body: &Value,
+    statement_id: Uuid,
+    user_id: Uuid,
+    timestamp: &str,
+) -> (c_int, String) {
+    let (Some(origin_id), Some(amount), Some(occurred_on)) = (
+        uuid(&body["originFinancialAccountId"]),
+        value_decimal(&body["amount"]),
+        body["occurredOn"].as_str(),
+    ) else {
+        // The validator has already required each of them.
+        return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR);
+    };
+    let paid = core.store.write(user_id, timestamp, |records| {
+        let paid = statement::pay(records, statement_id, origin_id, amount, occurred_on)?;
+        let settlement = match paid {
+            Ok(settlement) => settlement,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let transfer_id = uuid(&settlement["transferId"]).ok_or(StoreError)?;
+        let transfer = records.get(TRANSFERS, transfer_id)?.ok_or(StoreError)?;
+        Ok(Ok(transfer))
+    });
+    match paid {
+        Ok(Ok(transfer)) => success(
+            FORTUNA_STATUS_CREATED,
+            project_payload(operation.response_schema, &transfer),
+            RECORDED,
+        ),
+        Ok(Err((status, error))) => failure(status, error),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
 fn read(
     core: &Core,
     operation: OperationSpec,
@@ -312,10 +354,18 @@ pub(crate) fn leg_lifecycle(
             return Ok(None);
         };
         match step {
-            LegStep::Delete => cascade(records, &transfer, true)?,
+            LegStep::Delete => {
+                if frozen(records, &transfer)? {
+                    return Ok(Some(DeletionOutcome::Frozen));
+                }
+                cascade(records, &transfer, true)?;
+            }
             LegStep::Restore => {
                 if !is_deleted(&transaction) {
                     return Ok(Some(DeletionOutcome::NotSoftDeleted));
+                }
+                if frozen(records, &transfer)? {
+                    return Ok(Some(DeletionOutcome::Frozen));
                 }
                 cascade(records, &transfer, false)?;
             }
@@ -323,6 +373,9 @@ pub(crate) fn leg_lifecycle(
                 let parts = parts(records, &transfer)?;
                 if !parts.iter().all(|(_, record)| is_deleted(record)) {
                     return Ok(Some(DeletionOutcome::NotSoftDeleted));
+                }
+                if frozen(records, &transfer)? {
+                    return Ok(Some(DeletionOutcome::Frozen));
                 }
                 for (resource, record) in &parts {
                     let id = record_id(record).ok_or(StoreError)?;
@@ -397,6 +450,16 @@ fn cascade(
     Ok(())
 }
 
+/// Whether a leg of `transfer` belongs to, or paid, a settled statement.
+fn frozen(records: &RecordTransaction<'_>, transfer: &Value) -> Result<bool, StoreError> {
+    let legs: Vec<Value> = parts(records, transfer)?
+        .into_iter()
+        .filter(|(resource, _)| *resource == TRANSACTIONS)
+        .map(|(_, leg)| leg)
+        .collect();
+    statement::frozen(records, &legs)
+}
+
 /// The transfer and the legs that exist of it.
 fn parts(
     records: &RecordTransaction<'_>,
@@ -443,7 +506,7 @@ fn live_account(records: &RecordTransaction<'_>, id: Uuid) -> Result<Option<Valu
 
 /// The live root `Transfers` category, created on first use, as
 /// `ClassificationResolver.GetOrCreateRootCategoryAsync` matches it: by trimmed, upper-cased name.
-fn transfers_category(records: &RecordTransaction<'_>) -> Result<Uuid, StoreError> {
+pub(crate) fn transfers_category(records: &RecordTransaction<'_>) -> Result<Uuid, StoreError> {
     let normalized = TRANSFERS_CATEGORY.to_uppercase();
     let existing = records
         .records(CATEGORIES, false)?
