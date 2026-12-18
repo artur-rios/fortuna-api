@@ -14,6 +14,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   like every local-account route it answers `404` where local accounts are off. The native core exports it as
   `fortuna_api_local_accounts_status_get`, which brings its generated route exports to 116.
 
+### Fixed
+
+- The native core (offline mode) now follows the HTTP API in places where it stored or answered whatever it was
+  given (#201):
+  - **Transactions are validated** on create and update, with the HTTP validators' rules, messages and order. A
+    value of the wrong shape, such as `{"amount": "abc"}`, is refused with `400` naming the field.
+  - **Counterparty names are unique:** creating one with a live counterparty's name reuses it (`200`, "The
+    existing counterparty was reused."), and renaming onto another one's name is refused with `409`. Names are
+    required and at most 200 characters.
+  - **Restoring or permanently deleting** a record that isn't soft-deleted is refused with `409` and the HTTP
+    host's message for its kind.
+  - **Transactions and recurring rules name what they reference:** `categoryName`, `counterpartyName`,
+    `financialAccountName` and `creditCardName`.
+  - **Recurring rules answer their next five `nextOccurrences`,** counted from `startsOn` and stopping at
+    `endsOn`.
+  - **`fortuna_shutdown` waits** for the personal-archive workers it started, so none outlives the core.
+
 ## [4.4.1] - 2026-12-18
 
 ### Fixed

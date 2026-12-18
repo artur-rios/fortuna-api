@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
@@ -20,6 +21,8 @@ mod classification;
 mod operation;
 mod persistence;
 mod personal_archive;
+mod recurrence;
+mod validation;
 
 use operation::{NotImplementedOperation, OperationSpec};
 use persistence::NativeStore;
@@ -71,6 +74,8 @@ struct Core {
     local_auth_enabled: bool,
     token_lifetime_seconds: i64,
     sessions: Mutex<HashMap<[u8; 32], Session>>,
+    /// The background work this core started, joined at shutdown so none outlives it (#201).
+    workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -149,10 +154,14 @@ impl<T: Serialize> DataOutput<T> {
     }
 
     pub(crate) fn failure(error: impl Into<String>) -> Self {
+        Self::failures(vec![error.into()])
+    }
+
+    pub(crate) fn failures(errors: Vec<String>) -> Self {
         Self {
             data: None,
             messages: Vec::new(),
-            errors: vec![error.into()],
+            errors,
             timestamp: wire_timestamp(Utc::now()),
             success: false,
         }
@@ -160,6 +169,35 @@ impl<T: Serialize> DataOutput<T> {
 }
 
 impl Core {
+    /// Runs `work` on its own thread, kept to be joined at shutdown.
+    fn spawn_worker(&self, work: impl FnOnce() + Send + 'static) {
+        let mut workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        workers.retain(|worker| !worker.is_finished());
+        workers.push(std::thread::spawn(work));
+    }
+
+    /// Waits for every worker this core started, including one a call still in flight starts
+    /// while the earlier ones are joined.
+    fn join_workers(&self) {
+        loop {
+            let workers: Vec<JoinHandle<()>> = std::mem::take(
+                &mut *self
+                    .workers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            if workers.is_empty() {
+                return;
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        }
+    }
+
     fn authenticate(
         &self,
         request: &mut AuthenticateRequest,
@@ -307,6 +345,7 @@ fn initialize_core(config: InitializeRequest) -> Result<(), c_int> {
         local_auth_enabled: config.local_auth_enabled,
         token_lifetime_seconds: config.token_lifetime_seconds,
         sessions: Mutex::new(HashMap::new()),
+        workers: Mutex::new(Vec::new()),
     }));
     Ok(())
 }
@@ -475,15 +514,19 @@ pub extern "C" fn fortuna_shutdown(
                 serialize(&DataOutput::<Value>::failure(INVALID_JSON)),
             );
         }
-        let mut slot = core_slot()
+        let core = core_slot()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.take().is_none() {
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        // The slot is released before waiting, so a call that arrives meanwhile is answered
+        // "not initialized" at once rather than queued behind the workers.
+        let Some(core) = core else {
             return (
                 FORTUNA_STATUS_NOT_INITIALIZED,
                 serialize(&DataOutput::<Value>::failure(NOT_INITIALIZED)),
             );
-        }
+        };
+        core.join_workers();
         (
             FORTUNA_STATUS_OK,
             serialize(&DataOutput::success(
@@ -658,6 +701,7 @@ pub unsafe extern "C" fn fortuna_string_free(response_json: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
     use std::ffi::CString;
     use std::io::{Cursor, Read};
     use std::path::Path;
@@ -1457,12 +1501,14 @@ mod tests {
             .unwrap()
             .to_owned();
 
+        let category_id = test_category(&token);
         let transaction = call(
             fortuna_api_transactions_post,
             &serde_json::json!({
                 "token": token,
                 "body": {"financialAccountId":account_id,"direction":2,"amount":19.90,
-                    "description":"Offline purchase","occurredAt":"2026-09-09T12:00:00Z"}
+                    "description":"Offline purchase","occurredOn":"2026-09-09",
+                    "categoryId":category_id}
             })
             .to_string(),
         );
@@ -1561,12 +1607,14 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        let category_id = test_category(&token);
         let transaction = call(
             fortuna_api_transactions_post,
             &serde_json::json!({
                 "token": token,
                 "body": {"financialAccountId":account_id,"direction":2,"amount":0.0001,
-                    "description":"Portable","occurredAt":"2026-09-10T01:00:00Z"}
+                    "description":"Portable","occurredOn":"2026-09-10",
+                    "categoryId":category_id}
             })
             .to_string(),
         );
@@ -1837,6 +1885,7 @@ mod tests {
             local_auth_enabled: true,
             token_lifetime_seconds: i64::MAX,
             sessions: Mutex::new(HashMap::new()),
+            workers: Mutex::new(Vec::new()),
         });
         *core_slot().lock().unwrap() = Some(broken);
         let failed = call(fortuna_api_local_accounts_recover_post, &recover);
@@ -1967,13 +2016,15 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        let category_id = test_category(&token);
         for amount in [1, 2, 3] {
             let transaction = call(
                 fortuna_api_transactions_post,
                 &serde_json::json!({
                     "token": token,
                     "body": {"financialAccountId":account_id,"direction":2,"amount":amount,
-                        "description":"Offline purchase","occurredAt":"2026-09-09T12:00:00Z"}
+                        "description":"Offline purchase","occurredOn":"2026-09-09",
+                        "categoryId":category_id}
                 })
                 .to_string(),
             );
@@ -2024,12 +2075,14 @@ mod tests {
             FORTUNA_STATUS_OK,
             call(fortuna_api_accounts_by_id_delete, &route).status
         );
+        let category_id = test_category(&token);
         let record = |description: &str| {
             create_owned(
                 fortuna_api_transactions_post,
                 &token,
                 serde_json::json!({"financialAccountId": live, "direction": 2, "amount": 1,
-                    "description": description, "occurredAt": "2026-09-09T12:00:00Z"}),
+                    "description": description, "occurredOn": "2026-09-09",
+                    "categoryId": category_id}),
             )
         };
         record("Kept");
@@ -2511,11 +2564,13 @@ mod tests {
             &token,
             serde_json::json!({"instrument": "Fund", "investmentType": 1, "currencyCode": "BRL"}),
         );
+        let category_id = test_category(&token);
         let transaction_id = create_owned(
             fortuna_api_transactions_post,
             &token,
             serde_json::json!({"financialAccountId": account_id, "direction": 1,
-                "amount": "10", "occurredOn": "2026-03-01", "currencyCode": "BRL"}),
+                "amount": "10", "occurredOn": "2026-03-01", "currencyCode": "BRL",
+                "categoryId": category_id}),
         );
         let rule_id = create_owned(
             fortuna_api_recurring_transactions_post,
@@ -2578,7 +2633,7 @@ mod tests {
                 "transactions",
                 &transaction_id,
                 serde_json::json!({"occurredOn": "2026-03-02", "amount": "11", "direction": 1,
-                    "description": "Renamed"}),
+                    "categoryId": category_id, "description": "Renamed"}),
                 &[
                     (
                         "financialAccountId",
@@ -2681,7 +2736,7 @@ mod tests {
             &serde_json::json!({
                 "token": token,
                 "body": {"financialAccountId": account_id, "direction": 1, "amount": "1.00",
-                    "occurredOn": "2026-09-09"}
+                    "occurredOn": "2026-09-09", "categoryId": test_category(&token)}
             })
             .to_string(),
         );
@@ -2729,17 +2784,20 @@ mod tests {
         let path = temp_database();
         let token = create_local_user(&path);
         let account_id = create_account(&token, "100.00");
+        let category_id = test_category(&token);
+        // The latest a movement may be dated, as the HTTP host allows: tomorrow.
+        let tomorrow = (Utc::now().date_naive() + Duration::days(1)).to_string();
         for (direction, amount, occurred_on) in [
             (2, "50.00", "2026-01-10"),
             (1, "20.00", "2026-02-10"),
-            (2, "1000.00", "2099-01-01"),
+            (2, "1000.00", tomorrow.as_str()),
         ] {
             let transaction = call(
                 fortuna_api_transactions_post,
                 &serde_json::json!({
                     "token": token,
                     "body": {"financialAccountId": account_id.to_uppercase(), "direction": direction,
-                        "amount": amount, "occurredOn": occurred_on}
+                        "amount": amount, "occurredOn": occurred_on, "categoryId": category_id}
                 })
                 .to_string(),
             );
@@ -2878,6 +2936,15 @@ mod tests {
         ]
     }
 
+    /// A category to file test transactions under: the HTTP host requires one (#201).
+    fn test_category(token: &str) -> String {
+        create_owned(
+            fortuna_api_categories_post,
+            token,
+            serde_json::json!({"name": "Everyday"}),
+        )
+    }
+
     fn create_owned(function: NativeOperationFunction, token: &str, body: Value) -> String {
         let created = call(
             function,
@@ -2942,7 +3009,7 @@ mod tests {
             fortuna_api_transactions_post,
             &token,
             serde_json::json!({"financialAccountId": account_id, "direction": 1,
-                "amount": "10", "occurredOn": "2026-03-01"}),
+                "amount": "10", "occurredOn": "2026-03-01", "categoryId": test_category(&token)}),
         );
         for (symbol, function) in &unimplemented {
             let id = if symbol.contains("credit_cards") {
@@ -2991,7 +3058,7 @@ mod tests {
         let records: i64 = connection
             .query_row(
                 "SELECT count(*) FROM native_offline_record
-                 WHERE resource NOT IN ('accounts', 'credit-cards', 'transactions')",
+                 WHERE resource NOT IN ('accounts', 'categories', 'credit-cards', 'transactions')",
                 [],
                 |row| row.get(0),
             )
@@ -3480,7 +3547,8 @@ mod tests {
         let updated = call(
             fortuna_api_transactions_by_id_put,
             &serde_json::json!({"token": token, "route": {"id": first_market},
-                "body": {"counterparty": "Feira"}})
+                "body": {"direction": 1, "amount": "1", "occurredOn": "2026-03-01",
+                    "categoryId": food, "counterparty": "Feira"}})
             .to_string(),
         );
         assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
@@ -3489,7 +3557,8 @@ mod tests {
         let cleared = call(
             fortuna_api_transactions_by_id_put,
             &serde_json::json!({"token": token, "route": {"id": first_market},
-                "body": {"counterparty": " "}})
+                "body": {"direction": 1, "amount": "1", "occurredOn": "2026-03-01",
+                    "categoryId": food, "counterparty": " "}})
             .to_string(),
         );
         assert_eq!(FORTUNA_STATUS_OK, cleared.status, "{}", cleared.body);
@@ -3600,5 +3669,632 @@ mod tests {
             );
         }
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+    }
+    #[test]
+    fn given_live_records_when_restoring_or_hard_deleting_then_409_says_they_must_be_soft_deleted()
+    {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account_id = create_account(&token, "0");
+        let category_id = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Food"}),
+        );
+        let transaction_id = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": account_id, "direction": 1,
+                "amount": "1", "occurredOn": "2026-03-01", "categoryId": category_id}),
+        );
+        let route = |id: &str| serde_json::json!({"token": token, "route": {"id": id}}).to_string();
+        let refused = |response: Response, message: &str| {
+            assert_eq!(
+                FORTUNA_STATUS_CONFLICT, response.status,
+                "{}",
+                response.body
+            );
+            assert_eq!(message, body_of(&response)["errors"][0]);
+        };
+
+        // As the HTTP host answers: only a soft-deleted record is restored or erased.
+        refused(
+            call(fortuna_api_accounts_by_id_restore_post, &route(&account_id)),
+            "Financial account must be soft-deleted before it can be restored.",
+        );
+        refused(
+            call(fortuna_api_accounts_by_id_hard_delete, &route(&account_id)),
+            "Financial account must be soft-deleted before permanent deletion.",
+        );
+        refused(
+            call(
+                fortuna_api_categories_by_id_restore_post,
+                &route(&category_id),
+            ),
+            "Only a soft-deleted category can be restored.",
+        );
+        refused(
+            call(
+                fortuna_api_categories_by_id_hard_delete,
+                &route(&category_id),
+            ),
+            "A category must be soft-deleted before it can be permanently deleted.",
+        );
+        refused(
+            call(
+                fortuna_api_transactions_by_id_restore_post,
+                &route(&transaction_id),
+            ),
+            "Transaction must be soft-deleted before it can be restored.",
+        );
+        refused(
+            call(
+                fortuna_api_transactions_by_id_hard_delete,
+                &route(&transaction_id),
+            ),
+            "Transaction must be soft-deleted before permanent deletion.",
+        );
+        // Nothing was changed by a refusal, and a missing record is still not found.
+        assert_eq!(
+            false,
+            transaction_field(&token, &transaction_id, "isDeleted")
+        );
+        assert_eq!(
+            FORTUNA_STATUS_NOT_FOUND,
+            call(
+                fortuna_api_transactions_by_id_restore_post,
+                &route(&Uuid::new_v4().to_string())
+            )
+            .status
+        );
+
+        // Once soft-deleted, both succeed as before.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &route(&transaction_id)
+            )
+            .status
+        );
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_restore_post,
+                &route(&transaction_id)
+            )
+            .status
+        );
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &route(&transaction_id)
+            )
+            .status
+        );
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_hard_delete,
+                &route(&transaction_id)
+            )
+            .status
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn given_invalid_transactions_when_recorded_or_updated_then_400_lists_the_http_validation_errors()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account_id = create_account(&token, "0");
+        let category_id = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Food"}),
+        );
+        let valid = serde_json::json!({"financialAccountId": account_id, "direction": 1,
+            "amount": "1", "occurredOn": "2026-03-01", "categoryId": category_id});
+        let record = |changes: Value| {
+            let mut body = valid.clone();
+            for (name, value) in changes.as_object().unwrap() {
+                // A null leaves the field out: the host binds it to its default.
+                if value.is_null() {
+                    body.as_object_mut().unwrap().remove(name);
+                } else {
+                    body[name] = value.clone();
+                }
+            }
+            call(
+                fortuna_api_transactions_post,
+                &serde_json::json!({"token": token, "body": body}).to_string(),
+            )
+        };
+        let errors = |response: &Response| -> Vec<String> {
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, response.status,
+                "{}",
+                response.body
+            );
+            serde_json::from_value(body_of(response)["errors"].clone()).unwrap()
+        };
+
+        // A value of the wrong shape is refused before any rule, naming the field (#201).
+        for malformed in [
+            serde_json::json!({"amount": "abc"}),
+            serde_json::json!({"amount": true}),
+            serde_json::json!({"occurredOn": "yesterday"}),
+            serde_json::json!({"direction": "out"}),
+            serde_json::json!({"categoryId": "not-a-uuid"}),
+            serde_json::json!({"tags": "food"}),
+        ] {
+            let field = malformed
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            assert_eq!(
+                vec![format!("{field}: The request is invalid.")],
+                errors(&record(malformed))
+            );
+        }
+
+        // Every failing rule is listed, in the HTTP validator's words and order.
+        let tomorrow_but_one = (Utc::now().date_naive() + Duration::days(2)).to_string();
+        assert_eq!(
+            vec![
+                "OccurredOn cannot be more than one day in the future.",
+                "Amount must be greater than zero.",
+                "Direction must be Expense or Earning.",
+                "Exactly one of FinancialAccountId or CreditCardId is required.",
+                "CategoryId is required.",
+                "CurrencyCode must contain three characters.",
+                "Description cannot exceed 500 characters.",
+                "Counterparty cannot exceed 200 characters.",
+                "Tag names cannot be empty.",
+                "OwnerId cannot be supplied; ownership is fixed.",
+            ],
+            errors(&record(serde_json::json!({
+                "occurredOn": tomorrow_but_one, "amount": "-1", "direction": 3,
+                "creditCardId": Uuid::new_v4(), "categoryId": null, "currencyCode": "EURO",
+                "description": "d".repeat(501), "counterparty": format!(" {} ", "c".repeat(201)),
+                "tags": ["  "], "ownerId": Uuid::new_v4()})))
+        );
+        assert_eq!(
+            vec![
+                "OccurredOn is required.",
+                "Amount must contain at most 15 whole and 4 decimal digits."
+            ],
+            errors(&record(
+                serde_json::json!({"occurredOn": null, "amount": "1.00001"})
+            ))
+        );
+        let tags: Vec<String> = (0..51).map(|index| format!("tag {index}")).collect();
+        assert_eq!(
+            vec![
+                "The configured maximum number of tags per transaction was exceeded.",
+                "A transaction can have at most 50 tags.",
+            ],
+            errors(&record(serde_json::json!({"tags": tags})))
+        );
+        assert_eq!(
+            vec!["Amount must contain at most 15 whole and 4 decimal digits."],
+            errors(&record(serde_json::json!({"amount": "1000000000000000"})))
+        );
+        // Tomorrow is still accepted, and the boundary cases record as before.
+        let tomorrow = (Utc::now().date_naive() + Duration::days(1)).to_string();
+        let recorded = record(
+            serde_json::json!({"occurredOn": tomorrow, "amount": "999999999999999.9999",
+            "counterparty": format!(" {} ", "c".repeat(200)), "currencyCode": " brl "}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, recorded.status, "{}", recorded.body);
+        let id = body_of(&recorded)["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // An update is held to the same rules, and nothing it refuses is stored.
+        let update = |body: Value| {
+            call(
+                fortuna_api_transactions_by_id_put,
+                &serde_json::json!({"token": token, "route": {"id": id}, "body": body}).to_string(),
+            )
+        };
+        assert_eq!(
+            vec![
+                "Amount must be greater than zero.",
+                "CategoryId is required."
+            ],
+            errors(&update(serde_json::json!({"direction": 2, "amount": "0",
+                "occurredOn": "2026-03-02"})))
+        );
+        assert_eq!(
+            vec!["amount: The request is invalid."],
+            errors(&update(serde_json::json!({"direction": 2, "amount": "abc",
+                "occurredOn": "2026-03-02", "categoryId": category_id})))
+        );
+        assert_eq!(
+            serde_json::json!("999999999999999.9999"),
+            transaction_field(&token, &id, "amount")
+        );
+        let updated = update(serde_json::json!({"direction": 2, "amount": "2",
+            "occurredOn": "2026-03-02", "categoryId": category_id}));
+        assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn given_counterparty_names_when_creating_or_renaming_then_duplicates_are_reused_or_refused_as_in_http()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let create = |name: Value| {
+            call(
+                fortuna_api_counterparties_post,
+                &serde_json::json!({"token": token, "body": {"name": name}}).to_string(),
+            )
+        };
+        let rename = |id: &str, name: Value| {
+            call(
+                fortuna_api_counterparties_by_id_put,
+                &serde_json::json!({"token": token, "route": {"id": id}, "body": {"name": name}})
+                    .to_string(),
+            )
+        };
+
+        let created = create(serde_json::json!("  Mercado Central "));
+        assert_eq!(FORTUNA_STATUS_CREATED, created.status, "{}", created.body);
+        assert_eq!("Mercado Central", body_of(&created)["data"]["name"]);
+        let market = body_of(&created)["data"]["id"].as_str().unwrap().to_owned();
+
+        // The same name, whatever its case and padding, reuses the live counterparty (#201).
+        let reused = create(serde_json::json!("MERCADO central"));
+        assert_eq!(FORTUNA_STATUS_OK, reused.status, "{}", reused.body);
+        assert_eq!(
+            "The existing counterparty was reused.",
+            body_of(&reused)["messages"][0]
+        );
+        assert_eq!(market, body_of(&reused)["data"]["id"]);
+        assert_eq!("Mercado Central", body_of(&reused)["data"]["name"]);
+
+        // Renaming onto another live counterparty's name is refused; its own name is not.
+        let bakery = create_owned(
+            fortuna_api_counterparties_post,
+            &token,
+            serde_json::json!({"name": "Padaria"}),
+        );
+        let refused = rename(&bakery, serde_json::json!(" mercado CENTRAL"));
+        assert_eq!(FORTUNA_STATUS_CONFLICT, refused.status, "{}", refused.body);
+        assert_eq!(
+            "A live counterparty already uses this name.",
+            body_of(&refused)["errors"][0]
+        );
+        let recased = rename(&market, serde_json::json!("mercado central "));
+        assert_eq!(FORTUNA_STATUS_OK, recased.status, "{}", recased.body);
+        assert_eq!("mercado central", body_of(&recased)["data"]["name"]);
+
+        // Names are required and bounded, as the HTTP validators say.
+        for (name, error) in [
+            (Value::Null, "Name is required."),
+            (serde_json::json!("   "), "Name is required."),
+            (
+                serde_json::json!(format!(" {} ", "n".repeat(201))),
+                "Name must not exceed 200 characters.",
+            ),
+        ] {
+            for response in [create(name.clone()), rename(&bakery, name.clone())] {
+                assert_eq!(
+                    FORTUNA_STATUS_BAD_REQUEST, response.status,
+                    "{}",
+                    response.body
+                );
+                assert_eq!(
+                    vec![error],
+                    body_of(&response)["errors"].as_array().unwrap().clone()
+                );
+            }
+        }
+
+        // A deleted counterparty's name is free again.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_counterparties_by_id_delete,
+                &serde_json::json!({"token": token, "route": {"id": bakery}}).to_string(),
+            )
+            .status
+        );
+        let again = create(serde_json::json!("padaria"));
+        assert_eq!(FORTUNA_STATUS_CREATED, again.status, "{}", again.body);
+        assert_ne!(bakery, body_of(&again)["data"]["id"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn given_named_references_when_transactions_and_rules_are_answered_then_their_names_are_filled()
+    {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account_id = create_account(&token, "0");
+        let card_id = create_owned(
+            fortuna_api_credit_cards_post,
+            &token,
+            serde_json::json!({"name": "Gold card", "currencyCode": "BRL", "creditLimit": "1000",
+                "closingDay": 5, "dueDay": 15}),
+        );
+        let category_id = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Groceries"}),
+        );
+        let names = |data: &Value| {
+            (
+                data["categoryName"].clone(),
+                data["counterpartyName"].clone(),
+                data["financialAccountName"].clone(),
+                data["creditCardName"].clone(),
+            )
+        };
+        let expected = |account: Option<&str>, card: Option<&str>, counterparty: Option<&str>| {
+            (
+                serde_json::json!("Groceries"),
+                serde_json::json!(counterparty),
+                serde_json::json!(account),
+                serde_json::json!(card),
+            )
+        };
+
+        // Recorded: the response names the category and counterparty (#201).
+        let recorded = call(
+            fortuna_api_transactions_post,
+            &serde_json::json!({"token": token, "body": {"financialAccountId": account_id,
+                "direction": 1, "amount": "5", "occurredOn": "2026-03-01",
+                "categoryId": category_id, "counterparty": "Mercado"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, recorded.status, "{}", recorded.body);
+        let data = body_of(&recorded)["data"].clone();
+        assert_eq!(serde_json::json!("Groceries"), data["categoryName"]);
+        assert_eq!(serde_json::json!("Mercado"), data["counterpartyName"]);
+        let on_account = data["id"].as_str().unwrap().to_owned();
+        let on_card = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"creditCardId": card_id, "direction": 1, "amount": "7",
+                "occurredOn": "2026-03-02", "categoryId": category_id}),
+        );
+
+        // Read one by one and listed, each names everything it references.
+        let read = |id: &str| {
+            let response = call(
+                fortuna_api_transactions_by_id_get,
+                &serde_json::json!({"token": token, "route": {"id": id}}).to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+            body_of(&response)["data"].clone()
+        };
+        assert_eq!(
+            expected(Some("Wallet"), None, Some("Mercado")),
+            names(&read(&on_account))
+        );
+        assert_eq!(
+            expected(None, Some("Gold card"), None),
+            names(&read(&on_card))
+        );
+        let listed = call(
+            fortuna_api_transactions_get,
+            &serde_json::json!({"token": token}).to_string(),
+        );
+        let items = body_of(&listed)["data"]["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(2, items.len(), "{}", listed.body);
+        for item in &items {
+            let id = item["id"].as_str().unwrap();
+            assert_eq!(names(&read(id)), names(item));
+        }
+
+        // Updated: the answer carries the names too, and a deleted category keeps its name.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_categories_by_id_delete,
+                &serde_json::json!({"token": token, "route": {"id": category_id}}).to_string(),
+            )
+            .status
+        );
+        let updated = call(
+            fortuna_api_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": on_account}, "body": {
+                "direction": 1, "amount": "6", "occurredOn": "2026-03-01",
+                "categoryId": category_id, "counterparty": "Feira"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
+        assert_eq!(
+            expected(Some("Wallet"), None, Some("Feira")),
+            names(&body_of(&updated)["data"])
+        );
+
+        // A recurring rule names its counterparty when defined, read and listed.
+        let defined = call(
+            fortuna_api_recurring_transactions_post,
+            &serde_json::json!({"token": token, "body": {"financialAccountId": account_id,
+                "direction": 1, "amount": "5", "categoryId": category_id,
+                "counterparty": "Padaria", "frequency": 3, "startsOn": "2026-03-01"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, defined.status, "{}", defined.body);
+        assert_eq!("Padaria", body_of(&defined)["data"]["counterpartyName"]);
+        let rule_id = body_of(&defined)["data"]["id"].as_str().unwrap().to_owned();
+        let rule = call(
+            fortuna_api_recurring_transactions_by_id_get,
+            &serde_json::json!({"token": token, "route": {"id": rule_id}}).to_string(),
+        );
+        assert_eq!("Padaria", body_of(&rule)["data"]["counterpartyName"]);
+        let rules = call(
+            fortuna_api_recurring_transactions_get,
+            &serde_json::json!({"token": token}).to_string(),
+        );
+        assert_eq!(
+            "Padaria",
+            body_of(&rules)["data"][0]["counterpartyName"],
+            "{}",
+            rules.body
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn given_recurring_rules_when_answered_then_next_occurrences_follow_the_http_schedule() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account_id = create_account(&token, "0");
+        let category_id = test_category(&token);
+        let define = |frequency: i64, starts_on: &str, ends_on: Option<&str>| {
+            let defined = call(
+                fortuna_api_recurring_transactions_post,
+                &serde_json::json!({"token": token, "body": {"financialAccountId": account_id,
+                    "direction": 1, "amount": "5", "categoryId": category_id,
+                    "frequency": frequency, "startsOn": starts_on, "endsOn": ends_on}})
+                .to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, defined.status, "{}", defined.body);
+            body_of(&defined)["data"].clone()
+        };
+        let dates = |rule: &Value| -> Vec<String> {
+            serde_json::from_value(rule["nextOccurrences"].clone()).unwrap()
+        };
+
+        // Monthly from the 31st: each date counts from the start, clamped to the month's end,
+        // and none falls after the end (#201).
+        let monthly = define(2, "2030-01-31", Some("2030-04-30"));
+        assert_eq!(
+            vec!["2030-01-31", "2030-02-28", "2030-03-31", "2030-04-30"],
+            dates(&monthly)
+        );
+        assert_eq!(
+            vec![
+                "2030-01-31",
+                "2031-01-31",
+                "2032-01-31",
+                "2033-01-31",
+                "2034-01-31"
+            ],
+            dates(&define(4, "2030-01-31", None))
+        );
+        assert_eq!(
+            vec!["2030-01-31", "2030-04-30", "2030-07-31"],
+            dates(&define(3, "2030-01-31", Some("2030-08-01")))
+        );
+
+        // Started in the past: five dates from today on, a week apart and on the schedule.
+        let weekly = define(1, "2026-01-01", None);
+        let today = Utc::now().date_naive();
+        let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let next: Vec<NaiveDate> = dates(&weekly)
+            .iter()
+            .map(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap())
+            .collect();
+        assert_eq!(5, next.len());
+        assert!(next[0] >= today && next[0] < today + Duration::days(7));
+        for date in &next {
+            assert_eq!(0, (*date - start).num_days() % 7);
+        }
+        assert!(
+            next.windows(2)
+                .all(|pair| (pair[1] - pair[0]).num_days() == 7)
+        );
+
+        // Ended in the past: nothing is due.
+        assert!(dates(&define(2, "2026-01-01", Some("2026-02-01"))).is_empty());
+
+        // Read, listed and updated, a rule answers the same dates.
+        let id = monthly["id"].as_str().unwrap().to_owned();
+        let read = call(
+            fortuna_api_recurring_transactions_by_id_get,
+            &serde_json::json!({"token": token, "route": {"id": id}}).to_string(),
+        );
+        assert_eq!(dates(&monthly), dates(&body_of(&read)["data"]));
+        let listed = call(
+            fortuna_api_recurring_transactions_get,
+            &serde_json::json!({"token": token}).to_string(),
+        );
+        let listed_monthly = body_of(&listed)["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["id"] == monthly["id"])
+            .cloned()
+            .unwrap();
+        assert_eq!(dates(&monthly), dates(&listed_monthly));
+        let updated = call(
+            fortuna_api_recurring_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": id}, "body": {
+                "direction": 1, "amount": "6", "categoryId": category_id, "frequency": 2,
+                "startsOn": "2030-01-31", "endsOn": "2030-02-28"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
+        assert_eq!(
+            vec!["2030-01-31", "2030-02-28"],
+            dates(&body_of(&updated)["data"])
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn given_personal_archives_in_progress_when_shutting_down_then_shutdown_waits_for_them() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let category_id = test_category(&token);
+        let account_id = create_account(&token, "0");
+        for day in 1..=28 {
+            create_owned(
+                fortuna_api_transactions_post,
+                &token,
+                serde_json::json!({"financialAccountId": account_id, "direction": 1,
+                    "amount": "1", "occurredOn": format!("2026-02-{day:02}"),
+                    "categoryId": category_id, "description": "x".repeat(500)}),
+            );
+        }
+        for _ in 0..4 {
+            let queued = call(
+                fortuna_api_me_data_export_post,
+                &serde_json::json!({"token": token}).to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_ACCEPTED, queued.status, "{}", queued.body);
+        }
+
+        // Shutdown returns only once every archive it started is written (#201).
+        assert_eq!(FORTUNA_STATUS_OK, call(fortuna_shutdown, "{}").status);
+        let connection = Connection::open(&path).unwrap();
+        let unfinished: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM native_operation_job WHERE status NOT IN (3, 4)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(0, unfinished);
+        drop(connection);
+        let _ = std::fs::remove_file(path);
     }
 }

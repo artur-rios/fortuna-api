@@ -7,6 +7,15 @@ use uuid::Uuid;
 
 use crate::personal_archive::{self, PersonalDataSnapshot};
 
+/// What a soft delete, a restore or a hard delete did to a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeletionOutcome {
+    Changed,
+    NotFound,
+    /// A restore or a hard delete of a record that is not soft-deleted.
+    NotSoftDeleted,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct NativeStore {
     database_path: PathBuf,
@@ -461,11 +470,28 @@ impl NativeStore {
         deleted: bool,
         hard: bool,
         timestamp: &str,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<DeletionOutcome, StoreError> {
         let mut connection = self.open().map_err(|_| StoreError)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError)?;
+        // As the HTTP host's lifecycle stores: a record is restored or erased only once it is
+        // soft-deleted, and a refusal changes nothing.
+        if hard || !deleted {
+            let soft_deleted: Option<bool> = transaction
+                .query_row(
+                    "SELECT is_deleted FROM native_offline_record WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+                    params![user_id.to_string(), resource, id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| StoreError)?;
+            match soft_deleted {
+                None => return Ok(DeletionOutcome::NotFound),
+                Some(false) => return Ok(DeletionOutcome::NotSoftDeleted),
+                Some(true) => {}
+            }
+        }
         let changed = if hard {
             transaction.execute(
                 "DELETE FROM native_offline_record WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
@@ -480,7 +506,9 @@ impl NativeStore {
                 )
                 .optional()
                 .map_err(|_| StoreError)?;
-            let Some(json) = current else { return Ok(false) };
+            let Some(json) = current else {
+                return Ok(DeletionOutcome::NotFound);
+            };
             let mut value: Value = serde_json::from_str(&json).map_err(|_| StoreError)?;
             let object = value.as_object_mut().ok_or(StoreError)?;
             object.insert("isDeleted".to_owned(), Value::Bool(deleted));
@@ -513,7 +541,11 @@ impl NativeStore {
             .map_err(|_| StoreError)?;
         }
         transaction.commit().map_err(|_| StoreError)?;
-        Ok(changed > 0)
+        Ok(if changed > 0 {
+            DeletionOutcome::Changed
+        } else {
+            DeletionOutcome::NotFound
+        })
     }
 
     pub(crate) fn audit_entries(&self, user_id: Uuid) -> Result<Vec<Value>, StoreError> {
