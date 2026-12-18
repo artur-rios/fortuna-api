@@ -205,6 +205,7 @@ pub(crate) fn execute(operation: OperationSpec, request_json: *const c_char) -> 
 
     let response = match (operation.method, operation.path) {
         ("POST", "/api/local-accounts") => create_local_account(&core, &mut request),
+        ("GET", "/api/local-accounts/status") => local_account_status(&core),
         ("POST", "/api/local-accounts/authenticate") => authenticate(&core, &mut request),
         ("POST", "/api/local-accounts/recover") => recover_local_account(&core, &mut request),
         ("POST", "/api/local-accounts/recovery-codes/regenerate") => {
@@ -391,6 +392,22 @@ fn get_personal_archive(core: &Core, request: &OperationRequest, user_id: Uuid) 
             )
         }
         Ok(None) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+/// Whether a local account exists, asked before sign-in, as the HTTP host answers it: no name,
+/// and hidden where local accounts are off.
+fn local_account_status(core: &Core) -> (c_int, String) {
+    if !core.local_auth_enabled {
+        return failure(FORTUNA_STATUS_NOT_FOUND, LOCAL_AUTH_DISABLED);
+    }
+    match core.store.local_account_exists() {
+        Ok(exists) => success(
+            FORTUNA_STATUS_OK,
+            serde_json::json!({ "exists": exists }),
+            "Local account status retrieved.",
+        ),
         Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     }
 }

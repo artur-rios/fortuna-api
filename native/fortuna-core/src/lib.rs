@@ -1151,8 +1151,8 @@ mod tests {
         let not_implemented = body["data"]["notImplemented"].as_array().unwrap();
         // Every eligible route is exported; the ones the core does not implement are reported
         // as such instead of as available operations.
-        assert_eq!(115, operations.len() + not_implemented.len());
-        assert_eq!(89, operations.len());
+        assert_eq!(116, operations.len() + not_implemented.len());
+        assert_eq!(90, operations.len());
         assert!(!operations.iter().any(|operation| {
             operation["method"] == "POST" && operation["path"] == "/api/imports/excel"
         }));
@@ -1201,7 +1201,7 @@ mod tests {
         let _guard = test_guard();
         stop();
         assert_eq!(
-            115,
+            116,
             NATIVE_OPERATION_FUNCTIONS.len() + NOT_IMPLEMENTED_OPERATION_FUNCTIONS.len()
         );
         for (functions, status) in [
@@ -2175,6 +2175,41 @@ mod tests {
     }
 
     #[test]
+    fn given_local_accounts_when_status_is_asked_then_it_says_whether_one_exists_and_nothing_else()
+    {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+
+        let before = call(fortuna_api_local_accounts_status_get, "{}");
+        assert_eq!(FORTUNA_STATUS_OK, before.status, "{}", before.body);
+        let before: Value = serde_json::from_str(&before.body).unwrap();
+        assert_eq!(Value::Bool(false), before["data"]["exists"]);
+        assert_eq!("Local account status retrieved.", before["messages"][0]);
+
+        let created = call(
+            fortuna_api_local_accounts_post,
+            r#"{"body":{"displayName":"Local User","secret":"initial-secret"}}"#,
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, created.status, "{}", created.body);
+
+        let after = call(fortuna_api_local_accounts_status_get, "{}");
+        assert_eq!(FORTUNA_STATUS_OK, after.status, "{}", after.body);
+        assert!(!after.body.contains("Local User"), "{}", after.body);
+        let after: Value = serde_json::from_str(&after.body).unwrap();
+        assert_eq!(Value::Bool(true), after["data"]["exists"]);
+        stop();
+
+        let disabled_path = temp_database();
+        assert_eq!(FORTUNA_STATUS_OK, initialize(&disabled_path, false).status);
+        let hidden = call(fortuna_api_local_accounts_status_get, "{}");
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, hidden.status, "{}", hidden.body);
+        stop();
+        assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn given_out_of_bounds_local_account_input_when_creating_then_400_and_not_conflict() {
         let _guard = test_guard();
         stop();
@@ -2862,7 +2897,7 @@ mod tests {
         let capabilities = body_of(&call(fortuna_capabilities, "{}"));
         let operations = capabilities["data"]["operations"].as_array().unwrap();
         let not_implemented = capabilities["data"]["notImplemented"].as_array().unwrap();
-        assert_eq!(115 - unimplemented.len(), operations.len());
+        assert_eq!(116 - unimplemented.len(), operations.len());
         assert_eq!(unimplemented.len(), not_implemented.len());
         for (symbol, _) in &unimplemented {
             assert!(

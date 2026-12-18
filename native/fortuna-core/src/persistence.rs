@@ -166,6 +166,18 @@ impl NativeStore {
         Ok((account_id, user_id))
     }
 
+    /// Whether this installation has its local account (UC-07 AF-04). There is at most one.
+    pub(crate) fn local_account_exists(&self) -> Result<bool, StoreError> {
+        let connection = self.open().map_err(|_| StoreError)?;
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_local_account)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| StoreError)
+    }
+
     pub(crate) fn find_local_account(
         &self,
         name: &str,

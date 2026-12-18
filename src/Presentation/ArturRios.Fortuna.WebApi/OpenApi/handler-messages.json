@@ -2117,6 +2117,19 @@
     ],
     "relayed": []
   },
+  "LocalAccounts.Status": {
+    "handlers": [
+      "GetLocalAccountStatusQueryHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "LocalAccountMessages.Disabled",
+      "LocalAccountMessages.StatusRetrieved"
+    ],
+    "relayed": []
+  },
   "Me.Erase": {
     "handlers": [
       "EraseUserCommandHandler",

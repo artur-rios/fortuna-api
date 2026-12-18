@@ -98,6 +98,49 @@ public sealed class LocalAccountCreationTests : IAsyncLifetime
         Assert.Equal(0, await context.LocalAccounts.CountAsync());
     }
 
+    [FunctionalFact]
+    public async Task GivenNoLocalAccount_WhenStatusIsRequested_ThenItSaysNoneExistsWithoutASession()
+    {
+        await using var factory = CreateFactory(enabled: true);
+        using var client = factory.CreateClient();
+
+        var response = await client.GetAsync("/api/local-accounts/status");
+        var envelope = await response.Content.ReadFromJsonAsync<StatusEnvelope>();
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.NotNull(envelope?.Data);
+        Assert.False(envelope.Data.Exists);
+        Assert.Contains(LocalAccountMessages.StatusRetrieved, envelope.Messages);
+    }
+
+    [FunctionalFact]
+    public async Task GivenALocalAccount_WhenStatusIsRequested_ThenItSaysOneExistsAndNothingElse()
+    {
+        await using var factory = CreateFactory(enabled: true);
+        using var client = factory.CreateClient();
+        _ = await client.PostAsJsonAsync("/api/local-accounts", ValidCommand());
+
+        var response = await client.GetAsync("/api/local-accounts/status");
+        var envelope = await response.Content.ReadFromJsonAsync<StatusEnvelope>();
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.NotNull(envelope?.Data);
+        Assert.True(envelope.Data.Exists);
+        Assert.DoesNotContain("Local User", body, StringComparison.Ordinal);
+    }
+
+    [FunctionalFact]
+    public async Task GivenLocalAuthenticationDisabled_WhenStatusIsRequested_ThenEndpointIsHidden()
+    {
+        await using var factory = CreateFactory(enabled: false);
+        using var client = factory.CreateClient();
+
+        var response = await client.GetAsync("/api/local-accounts/status");
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+    }
+
     [FunctionalTheory]
     [InlineData("", Secret, "DisplayName")]
     [InlineData("Local User", "short", "Secret")]
@@ -348,6 +391,8 @@ public sealed class LocalAccountCreationTests : IAsyncLifetime
         ["FORTUNA_LOCAL_AUTH_RECOVERY_CODE_COUNT"] = "10"
     };
 
+    private sealed record StatusEnvelope(StatusData? Data, IReadOnlyCollection<string> Messages);
+    private sealed record StatusData(bool Exists);
     private sealed record CreationEnvelope(CreationData? Data);
     private sealed record CreationData(
         Guid Id,

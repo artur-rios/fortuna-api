@@ -18,6 +18,8 @@ public static class FortunaQueriesServiceCollectionExtensions
         services.AddScoped<QueryMediator>();
         services.AddScoped<IQueryHandlerAsync<GetMyProfileQuery, UserProfileOutput>,
             GetMyProfileQueryHandler>();
+        services.AddScoped<IQueryHandlerAsync<GetLocalAccountStatusQuery,
+            GetLocalAccountStatusQueryOutput>, GetLocalAccountStatusQueryHandler>();
         services.AddScoped<IQueryHandlerAsync<GetMyProcessingConsentsQuery,
             ProcessingConsentQueryOutput>, GetMyProcessingConsentsQueryHandler>();
         services.AddScoped<IQueryHandlerAsync<GetCategoryTreeQuery, CategoryTreeOutput>,
