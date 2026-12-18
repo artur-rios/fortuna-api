@@ -25,6 +25,7 @@ use super::projection;
 use super::recurrence;
 use super::search;
 use super::statement::{self, UpdatePlan};
+use super::table;
 use super::transfer::{self, LegStep};
 use super::validation;
 use super::{
@@ -320,6 +321,9 @@ fn execute_authenticated(
         || operation.path == "/api/credit-cards/{id}/statements"
     {
         return statement::execute(core, operation, request, user_id, &timestamp);
+    }
+    if operation.path == "/api/reports/table" {
+        return table::execute(core, operation, request, user_id);
     }
     if matches!(
         operation.path,

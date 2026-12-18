@@ -131,8 +131,7 @@ graph LR
 | UC-59, UC-60, UC-62 | HTTP only (native `501`). The native core has no workbook or PDF statement parser, so it queues no import and retries none. |
 | UC-61, UC-63 | HTTP + native reads. Natively they list only the import jobs earlier versions accepted without processing, reported as failed with the reason, and no imported records. |
 | UC-64 … UC-66 | HTTP + native. Attachments. |
-| UC-67 | HTTP only (native `501`). Table reports are not computed natively. |
-| UC-68 … UC-69 | HTTP + native. Natively a drill-down key is signed per process, so a restart expires it. |
+| UC-67 … UC-69 | HTTP + native. Natively a drill-down key is signed per process, so a restart expires it. |
 | UC-70 … UC-72 | HTTP + native. Natively the projection horizon's maximum is the HTTP default, 366 days. |
 | UC-73 | HTTP only (native `501`). Data-set exports are not rendered natively. |
 | UC-74 | HTTP + native read. Natively it returns only the export jobs earlier versions accepted without rendering, reported as failed with the reason. |

@@ -165,7 +165,6 @@ extern "C" {
  *   POST /api/import-jobs/{id}/retry
  *   POST /api/imports/excel
  *   POST /api/imports/pdf
- *   POST /api/reports/table
  *   POST /api/transactions/{id}/reconcile
  *
  * Call fortuna_capabilities to discover the machine-readable availability contract.
