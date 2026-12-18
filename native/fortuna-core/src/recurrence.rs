@@ -40,6 +40,57 @@ pub(crate) fn next_occurrences(rule: &Value, today: NaiveDate) -> Value {
     Value::Array(dates)
 }
 
+/// `RecurringTransaction.OccurrencesBetween`: the rule's occurrences from `from` through
+/// `through`, none past its end.
+pub(crate) fn occurrences_between(
+    rule: &Value,
+    from: NaiveDate,
+    through: NaiveDate,
+) -> Vec<NaiveDate> {
+    let (Some(starts_on), Some(frequency)) =
+        (date_field(rule, "startsOn"), rule["frequency"].as_i64())
+    else {
+        return Vec::new();
+    };
+    if through < from || through < starts_on {
+        return Vec::new();
+    }
+    let ends_on = date_field(rule, "endsOn");
+    let mut dates = Vec::new();
+    for index in 0_u32.. {
+        let Some(occurrence) = occurrence_at(starts_on, frequency, index) else {
+            break;
+        };
+        if occurrence > through || ends_on.is_some_and(|ends_on| occurrence > ends_on) {
+            break;
+        }
+        if occurrence >= from {
+            dates.push(occurrence);
+        }
+    }
+    dates
+}
+
+/// `RecurringTransaction.IsCompleteOn`: the rule ends and has no occurrence after `date`.
+pub(crate) fn is_complete_on(rule: &Value, date: NaiveDate) -> bool {
+    let (Some(starts_on), Some(ends_on), Some(frequency)) = (
+        date_field(rule, "startsOn"),
+        date_field(rule, "endsOn"),
+        rule["frequency"].as_i64(),
+    ) else {
+        return false;
+    };
+    for index in 0_u32.. {
+        match occurrence_at(starts_on, frequency, index) {
+            Some(occurrence) if occurrence > ends_on => return true,
+            Some(occurrence) if occurrence > date => return false,
+            Some(_) => {}
+            None => return true,
+        }
+    }
+    true
+}
+
 /// The `index`th occurrence counted from the start, each month-based date clamped to the end of
 /// its month as .NET's `AddMonths` does; `None` past the calendar or for an unknown frequency.
 fn occurrence_at(starts_on: NaiveDate, frequency: i64, index: u32) -> Option<NaiveDate> {
@@ -52,6 +103,6 @@ fn occurrence_at(starts_on: NaiveDate, frequency: i64, index: u32) -> Option<Nai
     }
 }
 
-fn date_field(record: &Value, name: &str) -> Option<NaiveDate> {
+pub(crate) fn date_field(record: &Value, name: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(record[name].as_str()?, "%Y-%m-%d").ok()
 }

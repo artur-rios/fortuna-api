@@ -17,6 +17,7 @@ use zeroize::Zeroize;
 
 use super::classification::{self, CounterpartyLink, CounterpartyRename};
 use super::installment;
+use super::materialize;
 use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
 use super::recurrence;
 use super::search;
@@ -316,6 +317,9 @@ fn execute_authenticated(
         || operation.path == "/api/credit-cards/{id}/statements"
     {
         return statement::execute(core, operation, request, user_id, &timestamp);
+    }
+    if operation.path == "/api/recurring-transactions/materialize" {
+        return materialize::execute(core, operation, request, user_id, &timestamp);
     }
     if operation.path.starts_with("/api/installment-plans") {
         return installment::execute(core, operation, request, user_id, &timestamp);
@@ -669,6 +673,9 @@ fn execute_record_operation(
             transfer::drop_leg_fields(&mut body);
             statement::drop_assignment_fields(&mut body);
             installment::drop_member_fields(&mut body);
+            materialize::drop_occurrence_fields(&mut body);
+        } else if resource == "recurring-transactions" {
+            materialize::drop_marker(&mut body);
         }
         if let Err(response) = validate(resource, &body, true) {
             return response;
@@ -732,10 +739,14 @@ fn execute_record_operation(
         if let Err(response) = validate(resource, &body, false) {
             return response;
         }
+        if resource == "recurring-transactions" {
+            materialize::drop_marker(&mut body);
+        }
         if resource == "transactions" {
             transfer::drop_leg_fields(&mut body);
             statement::drop_assignment_fields(&mut body);
             installment::drop_member_fields(&mut body);
+            materialize::drop_occurrence_fields(&mut body);
             let refusal =
                 transfer::leg_update_refusal(core, user_id, id, &body).and_then(|refusal| {
                     match refusal {

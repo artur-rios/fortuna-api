@@ -37,6 +37,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     each assigned to its cycle's statement, converted at the purchase date's rate when needed.
   - **Whole plans:** an installment is deleted, restored or erased only with its plan, and keeps its
     amount, direction and date.
+- The native core (offline mode) materializes recurring rules as the HTTP API does (UC-38, #200):
+  `POST /api/recurring-transactions/materialize` no longer answers `501`. Each occurrence due through
+  today is recorded once and flagged when an imported twin exists. A rule whose account, card or
+  category is deleted is skipped with the reason.
 
 ### Fixed
 

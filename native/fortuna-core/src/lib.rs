@@ -19,6 +19,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod classification;
 mod installment;
+mod materialize;
 mod operation;
 mod persistence;
 mod personal_archive;
@@ -1200,7 +1201,7 @@ mod tests {
         // Every eligible route is exported; the ones the core does not implement are reported
         // as such instead of as available operations.
         assert_eq!(116, operations.len() + not_implemented.len());
-        assert_eq!(102, operations.len());
+        assert_eq!(103, operations.len());
         assert!(!operations.iter().any(|operation| {
             operation["method"] == "POST" && operation["path"] == "/api/imports/excel"
         }));
@@ -2875,10 +2876,6 @@ mod tests {
             (
                 "fortuna_api_projections_commitments_get",
                 fortuna_api_projections_commitments_get,
-            ),
-            (
-                "fortuna_api_recurring_transactions_materialize_post",
-                fortuna_api_recurring_transactions_materialize_post,
             ),
             (
                 "fortuna_api_budgets_by_id_consumption_get",
@@ -6054,6 +6051,276 @@ mod tests {
             )
             .unwrap();
         assert_eq!(0, remaining);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Recurring materialization (UC-38, #200).
+
+    fn materialize(token: &str, body: Value) -> Response {
+        call(
+            fortuna_api_recurring_transactions_materialize_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        )
+    }
+
+    fn rule_result<'a>(run: &'a Value, rule: &str) -> &'a Value {
+        run["data"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|result| result["ruleId"] == rule)
+            .unwrap()
+    }
+
+    #[test]
+    fn given_due_recurring_rules_when_materialized_then_each_occurrence_is_recorded_once() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let today = chrono::Utc::now().date_naive();
+        let day = |offset: i64| (today + chrono::Duration::days(offset)).to_string();
+        let account = create_account(&token, "1000");
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let rule = |body: Value| {
+            let mut rule = serde_json::json!({"categoryId": category, "direction": 1,
+                "amount": "50", "frequency": 1});
+            for (key, value) in body.as_object().unwrap() {
+                rule[key] = value.clone();
+            }
+            create_owned(fortuna_api_recurring_transactions_post, &token, rule)
+        };
+        let weekly = rule(
+            serde_json::json!({"financialAccountId": account, "startsOn": day(-14),
+            "description": "Membership", "counterparty": "Gym"}),
+        );
+        let once = rule(
+            serde_json::json!({"creditCardId": card, "startsOn": day(-7),
+            "endsOn": day(-7)}),
+        );
+        let future = rule(serde_json::json!({"financialAccountId": account,
+            "startsOn": day(10)}));
+        let other_account = create_account(&token, "0");
+        let orphaned = rule(serde_json::json!({"financialAccountId": other_account,
+            "startsOn": day(-7)}));
+        let deleted = call(
+            fortuna_api_accounts_by_id_delete,
+            &routed(&token, &other_account),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, deleted.status, "{}", deleted.body);
+
+        let owned = materialize(&token, serde_json::json!({"ownerId": Uuid::new_v4()}));
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, owned.status, "{}", owned.body);
+        assert_eq!(
+            "OwnerId cannot be supplied; ownership is fixed.",
+            body_of(&owned)["errors"][0]
+        );
+
+        let run = materialize(&token, serde_json::json!({}));
+        assert_eq!(FORTUNA_STATUS_OK, run.status, "{}", run.body);
+        let run = body_of(&run);
+        assert_eq!(
+            "Recurring transactions materialized successfully.",
+            run["messages"][0]
+        );
+        assert_eq!(today.to_string(), run["data"]["materializedThrough"]);
+        assert_eq!(4, run["data"]["createdCount"]);
+        assert_eq!(0, run["data"]["possibleDuplicateCount"]);
+        // A rule that has not started yet is not part of the run.
+        assert_eq!(3, run["data"]["rules"].as_array().unwrap().len());
+        assert!(
+            run["data"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|result| result["ruleId"] != future.as_str())
+        );
+
+        let weekly_result = rule_result(&run, &weekly);
+        assert_eq!(3, weekly_result["createdCount"]);
+        assert_eq!(Value::Bool(false), weekly_result["isComplete"]);
+        assert_eq!(Value::Null, weekly_result["skipReason"]);
+        let dates: Vec<&str> = weekly_result["occurrences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|occurrence| occurrence["occurredOn"].as_str().unwrap())
+            .collect();
+        assert_eq!(vec![day(-14), day(-7), day(0)], dates);
+        let first = &weekly_result["occurrences"][0];
+        assert_eq!(Value::Bool(false), first["isPossibleDuplicate"]);
+        assert_eq!(Value::Null, first["error"]);
+        let transaction = transaction_of(&token, first["transactionId"].as_str().unwrap());
+        assert_eq!(weekly, transaction["recurringTransactionId"]);
+        assert_eq!("50", transaction["amount"]);
+        assert_eq!("BRL", transaction["currencyCode"]);
+        assert_eq!("Membership", transaction["description"]);
+        assert_eq!("Gym", transaction["counterpartyName"]);
+        assert_eq!(category, transaction["categoryId"]);
+        assert_eq!(account, transaction["financialAccountId"]);
+        assert_eq!(Value::Bool(false), transaction["isPossibleDuplicate"]);
+
+        let once_result = rule_result(&run, &once);
+        assert_eq!(1, once_result["createdCount"]);
+        assert_eq!(Value::Bool(true), once_result["isComplete"]);
+        let card_charge = transaction_of(
+            &token,
+            once_result["occurrences"][0]["transactionId"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(card_charge["statementId"].is_string(), "{card_charge}");
+
+        let orphaned_result = rule_result(&run, &orphaned);
+        assert_eq!("FinancialAccountDeleted", orphaned_result["skipReason"]);
+        assert_eq!(0, orphaned_result["createdCount"]);
+        assert_eq!(serde_json::json!([]), orphaned_result["occurrences"]);
+
+        let read = call(
+            fortuna_api_recurring_transactions_by_id_get,
+            &routed(&token, &weekly),
+        );
+        let read = body_of(&read);
+        assert_eq!(today.to_string(), read["data"]["lastMaterializedOn"]);
+        assert_eq!(day(7), read["data"]["nextOccurrences"][0]);
+
+        // A deleted occurrence is not recreated, and a second run records nothing new.
+        let removed = call(
+            fortuna_api_transactions_by_id_delete,
+            &routed(&token, first["transactionId"].as_str().unwrap()),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, removed.status, "{}", removed.body);
+        let again = body_of(&materialize(&token, serde_json::json!({})));
+        assert_eq!(0, again["data"]["createdCount"]);
+        assert_eq!(
+            serde_json::json!([]),
+            rule_result(&again, &weekly)["occurrences"]
+        );
+
+        // Clients cannot set what only materialization sets.
+        let forged = call(
+            fortuna_api_recurring_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": weekly},
+                "body": {"financialAccountId": account, "categoryId": category,
+                    "direction": 1, "amount": "50", "frequency": 1, "startsOn": day(-14),
+                    "lastMaterializedOn": day(-14)}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, forged.status, "{}", forged.body);
+        assert_eq!(
+            today.to_string(),
+            body_of(&forged)["data"]["lastMaterializedOn"]
+        );
+        let manual = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": account, "direction": 1, "amount": "1",
+                "occurredOn": day(0), "currencyCode": "BRL", "categoryId": category,
+                "recurringTransactionId": weekly, "isPossibleDuplicate": true}),
+        );
+        let manual = transaction_of(&token, &manual);
+        assert_eq!(Value::Null, manual["recurringTransactionId"]);
+        assert_eq!(Value::Bool(false), manual["isPossibleDuplicate"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_an_imported_twin_when_an_occurrence_is_materialized_then_it_is_flagged_as_a_possible_duplicate()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let today = chrono::Utc::now().date_naive().to_string();
+        let account = create_account(&token, "1000");
+        let category = test_category(&token);
+        let twin = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": account, "direction": 1, "amount": "50",
+                "occurredOn": today, "currencyCode": "BRL", "categoryId": category}),
+        );
+        // The native core imports nothing yet: the twin is marked as imported from a workbook.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE native_offline_record SET body_json = json_set(body_json, '$.sourceType', 3)
+                 WHERE public_id = ?1",
+                [&twin],
+            )
+            .unwrap();
+        let rule = create_owned(
+            fortuna_api_recurring_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": account, "categoryId": category,
+                "direction": 1, "amount": "50", "frequency": 2, "startsOn": today}),
+        );
+
+        // A manual twin is not a duplicate; this rule also has occurrences left before it ends.
+        let in_month = chrono::Utc::now().date_naive() + chrono::Duration::days(40);
+        let manual = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": account, "direction": 1, "amount": "60",
+                "occurredOn": today, "currencyCode": "BRL", "categoryId": category}),
+        );
+        // Marked manual explicitly, as the HTTP host stores one.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE native_offline_record SET body_json = json_set(body_json, '$.sourceType', 1)
+                 WHERE public_id = ?1",
+                [&manual],
+            )
+            .unwrap();
+        let ending = create_owned(
+            fortuna_api_recurring_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": account, "categoryId": category,
+                "direction": 1, "amount": "60", "frequency": 2, "startsOn": today,
+                "endsOn": in_month.to_string()}),
+        );
+
+        let run = body_of(&materialize(&token, serde_json::json!({})));
+
+        assert_eq!(1, run["data"]["possibleDuplicateCount"]);
+        let ending_result = rule_result(&run, &ending);
+        assert_eq!(Value::Bool(false), ending_result["isComplete"]);
+        assert_eq!(
+            Value::Bool(false),
+            ending_result["occurrences"][0]["isPossibleDuplicate"]
+        );
+        let occurrence = &rule_result(&run, &rule)["occurrences"][0];
+        assert_eq!(Value::Bool(true), occurrence["isPossibleDuplicate"]);
+        assert_eq!(
+            Value::Bool(true),
+            transaction_of(&token, occurrence["transactionId"].as_str().unwrap())["isPossibleDuplicate"]
+        );
+
+        // A run stopped before its marker moved does not record an occurrence twice.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE native_offline_record
+                 SET body_json = json_remove(body_json, '$.lastMaterializedOn')
+                 WHERE public_id = ?1",
+                [&rule],
+            )
+            .unwrap();
+        let rerun = body_of(&materialize(&token, serde_json::json!({})));
+        assert_eq!(0, rerun["data"]["createdCount"]);
+        assert_eq!(
+            serde_json::json!([]),
+            rule_result(&rerun, &rule)["occurrences"]
+        );
+        let read = call(
+            fortuna_api_recurring_transactions_by_id_get,
+            &routed(&token, &rule),
+        );
+        assert_eq!(today, body_of(&read)["data"]["lastMaterializedOn"]);
         stop();
         let _ = std::fs::remove_file(path);
     }
