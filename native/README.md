@@ -68,7 +68,7 @@ HTTP-host health routes are not exported at all.
 
 ### Exported but not implemented offline
 
-Every eligible route has an export, so the ABI stays stable, but 11 of them are not implemented by the
+Every eligible route has an export, so the ABI stays stable, but 8 of them are not implemented by the
 native core. Each answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
 error names the route and the reason, before and after initialization alike, and does no work: no job
 is queued, no record is stored. `fortuna_capabilities` lists them under `notImplemented` (same fields
@@ -79,7 +79,7 @@ available offline without calling them. The generated header lists them too.
 | --- | --- |
 | `POST /api/imports/excel`, `POST /api/imports/pdf`, `POST /api/import-jobs/{id}/retry` | No workbook or PDF statement parser exists natively, so an import would not be processed |
 | `POST /api/exports` | No data-set export renderer exists natively; the personal data archive is available |
-| `/api/reports/*` (4), `/api/projections/*` (2) | Reports and projections are not computed natively |
+| `POST /api/reports/table`, `GET /api/reports/aggregate`, `GET /api/reports/drill-down` | Tables, aggregations and drill-downs are not computed natively |
 | `POST /api/transactions/{id}/reconcile` | Needs imported records, which the native core does not create |
 
 Earlier versions answered these with a success while doing nothing: imports and exports returned
@@ -107,6 +107,26 @@ transfer cascade of the HTTP host's transaction store, with its validation messa
   leg and the transfer. A transfer left half-deleted is deleted whole.
 - A leg's update may change only its description, category and tags (`400` otherwise).
 - A transfer whose destination is a statement pays it, as settling the statement does (below).
+
+### Net position and projections ported from the HTTP API
+
+`GET /api/reports/net-position` (UC-70), `GET /api/projections/cash-flow` (UC-71) and
+`GET /api/projections/commitments` (UC-72) follow the HTTP host's readers and query handlers, with
+its `FigureConverter`:
+
+- **Net position:** each currency nets its live accounts' balances and investments' positions, less
+  what its live cards owe, on the as-of date. It is converted at that date's rate. Investments and
+  cards created later are left out.
+- **Cash flow:** today's balances roll forward period by period (daily, weekly or monthly):
+  - projected: recurring occurrences not yet materialized;
+  - committed: future installments, and closed statements on their due date (or tomorrow when
+    overdue);
+  - estimated, when asked: the daily average of up to 90 days of history, needing at least 30.
+  Each flow converts at its own date. A flow without a rate is left out and reported.
+- **Commitments:** future installments on open statements and closed statements with an amount due,
+  due by the horizon, each converted at its due date, overdue ones first, with monthly totals.
+- The horizon's maximum is the HTTP host's default, 366 days: the native core has no
+  `FORTUNA_PROJECTION_MAX_HORIZON_DAYS`.
 
 ### Budget consumption and goal progress ported from the HTTP API
 

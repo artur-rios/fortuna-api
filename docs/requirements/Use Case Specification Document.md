@@ -131,7 +131,9 @@ graph LR
 | UC-59, UC-60, UC-62 | HTTP only (native `501`). The native core has no workbook or PDF statement parser, so it queues no import and retries none. |
 | UC-61, UC-63 | HTTP + native reads. Natively they list only the import jobs earlier versions accepted without processing, reported as failed with the reason, and no imported records. |
 | UC-64 … UC-66 | HTTP + native. Attachments. |
-| UC-67 … UC-73 | HTTP only (native `501`). Tables, aggregations, drill-down, net position, projections and data-set exports are not computed natively. |
+| UC-67 … UC-69 | HTTP only (native `501`). Tables, aggregations and drill-down are not computed natively. |
+| UC-70 … UC-72 | HTTP + native. Natively the projection horizon's maximum is the HTTP default, 366 days. |
+| UC-73 | HTTP only (native `501`). Data-set exports are not rendered natively. |
 | UC-74 | HTTP + native read. Natively it returns only the export jobs earlier versions accepted without rendering, reported as failed with the reason. |
 | UC-75 | HTTP + native through transport-specific health functions: anonymous `GET /healthcheck` identifies `Fortuna API` and its published `v1` contract without probing dependencies; `fortuna_health` reports the in-process native boundary. |
 | UC-76 … UC-77, UC-81, UC-82 | HTTP only. Connected authentication and credential management require Heimdall and have no offline export. |

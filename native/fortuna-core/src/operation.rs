@@ -20,6 +20,7 @@ use super::installment;
 use super::materialize;
 use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
 use super::planning;
+use super::projection;
 use super::recurrence;
 use super::search;
 use super::statement::{self, UpdatePlan};
@@ -318,6 +319,12 @@ fn execute_authenticated(
         || operation.path == "/api/credit-cards/{id}/statements"
     {
         return statement::execute(core, operation, request, user_id, &timestamp);
+    }
+    if matches!(
+        operation.path,
+        "/api/reports/net-position" | "/api/projections/cash-flow" | "/api/projections/commitments"
+    ) {
+        return projection::execute(core, operation, request, user_id);
     }
     if operation.path == "/api/budgets/{id}/consumption"
         || operation.path == "/api/goals/{id}/progress"
