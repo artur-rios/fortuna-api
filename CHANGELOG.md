@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- The native core builds for Android (`arm64-v8a` and `x86_64`, API level 24) with `ci/native-android.sh`, run by
+  the new `native-android` check, which archives the libraries as `jniLibs` for the Flutter app to package.
 - `GET /api/local-accounts/status` answers, without a session, whether this installation has its desktop local
   account (`{"exists": true}`), so a client offers sign-in or creation (FR-ID-57, #308). It names no account, and
   like every local-account route it answers `404` where local accounts are off. The native core exports it as
