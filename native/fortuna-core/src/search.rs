@@ -598,7 +598,7 @@ fn validate(search: &Search) -> Vec<String> {
 }
 
 /// FluentValidation's `PrecisionScale(19, 4, false)`: at most 4 decimal and 15 whole digits.
-fn fits_precision(amount: Decimal) -> bool {
+pub(crate) fn fits_precision(amount: Decimal) -> bool {
     amount.scale() <= 4 && amount.trunc().abs() < Decimal::from(1_000_000_000_000_000_i64)
 }
 

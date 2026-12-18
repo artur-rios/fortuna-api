@@ -165,8 +165,6 @@ extern "C" {
  *   POST /api/import-jobs/{id}/retry
  *   POST /api/imports/excel
  *   POST /api/imports/pdf
- *   GET /api/reports/aggregate
- *   GET /api/reports/drill-down
  *   POST /api/reports/table
  *   POST /api/transactions/{id}/reconcile
  *
