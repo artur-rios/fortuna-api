@@ -161,7 +161,7 @@ fortuna-api/
 | IR-18 | A single `docker-compose.yml` shall bring the instance up on Docker Desktop for Windows and on a Linux VPS — in every environment of [section 6](#6-environments) — differing only in the environment file supplied |
 | IR-19 | The container shall declare a health check against the liveness endpoint |
 | IR-20 | The instance shall make no Heimdall call on the request path except fetching Heimdall's published key set, cached and refetched at most once a minute when a token names a key it does not know, so a token whose key is known is verified without Heimdall; a desktop installation shall run with no network at all |
-| IR-21 | The in-process desktop core shall publish `fortuna_core.dll` for Windows x64 and `libfortuna_core.so` for Linux x64 together with its generated C header |
+| IR-21 | The in-process desktop core shall publish `fortuna_core.dll` for Windows x64, `libfortuna_core.so` for Linux x64, and the Android libraries for arm64-v8a and x86_64, together with its generated C header |
 | IR-22 | Native initialization shall take an explicit database path and configuration, create and migrate the native SQLite schema on demand, and native shutdown shall invalidate all process-local sessions |
 | IR-23 | A native operation called before initialization shall return the distinct HTTP-compatible status `503` and a JSON failure envelope rather than crash |
 | IR-24 | Every native function that returns JSON shall allocate it in the native library, document ownership in the header, and accept release through `fortuna_string_free` on success and failure alike |
