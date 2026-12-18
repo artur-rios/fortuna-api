@@ -841,7 +841,7 @@ impl<'a> Converter<'a> {
         value.round_dp_with_strategy(self.digits, RoundingStrategy::MidpointAwayFromZero)
     }
 
-    fn round_optional(&self, value: Option<Decimal>) -> Value {
+    pub(crate) fn round_optional(&self, value: Option<Decimal>) -> Value {
         value.map_or(Value::Null, |value| {
             Value::Number(decimal_number(self.round(value)))
         })
@@ -883,7 +883,7 @@ impl<'a> Converter<'a> {
 }
 
 /// `OptionalCurrencyCode`: a requested display currency is blank or three ASCII letters.
-fn push_display_error(errors: &mut Vec<String>, requested: Option<&str>) {
+pub(crate) fn push_display_error(errors: &mut Vec<String>, requested: Option<&str>) {
     let Some(code) = requested.map(str::trim).filter(|code| !code.is_empty()) else {
         return;
     };
@@ -894,7 +894,7 @@ fn push_display_error(errors: &mut Vec<String>, requested: Option<&str>) {
 
 /// `DisplayCurrency.ResolveCode`: the requested currency, else the profile's, refused when
 /// unsupported (the net position also names the unknown code).
-fn display_currency(
+pub(crate) fn display_currency(
     core: &Core,
     user_id: Uuid,
     requested: Option<String>,

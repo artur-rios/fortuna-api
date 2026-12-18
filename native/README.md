@@ -68,7 +68,7 @@ HTTP-host health routes are not exported at all.
 
 ### Exported but not implemented offline
 
-Every eligible route has an export, so the ABI stays stable, but 8 of them are not implemented by the
+Every eligible route has an export, so the ABI stays stable, but 6 of them are not implemented by the
 native core. Each answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
 error names the route and the reason, before and after initialization alike, and does no work: no job
 is queued, no record is stored. `fortuna_capabilities` lists them under `notImplemented` (same fields
@@ -79,7 +79,7 @@ available offline without calling them. The generated header lists them too.
 | --- | --- |
 | `POST /api/imports/excel`, `POST /api/imports/pdf`, `POST /api/import-jobs/{id}/retry` | No workbook or PDF statement parser exists natively, so an import would not be processed |
 | `POST /api/exports` | No data-set export renderer exists natively; the personal data archive is available |
-| `POST /api/reports/table`, `GET /api/reports/aggregate`, `GET /api/reports/drill-down` | Tables, aggregations and drill-downs are not computed natively |
+| `POST /api/reports/table` | Table reports are not computed natively |
 | `POST /api/transactions/{id}/reconcile` | Needs imported records, which the native core does not create |
 
 Earlier versions answered these with a success while doing nothing: imports and exports returned
@@ -107,6 +107,25 @@ transfer cascade of the HTTP host's transaction store, with its validation messa
   leg and the transfer. A transfer left half-deleted is deleted whole.
 - A leg's update may change only its description, category and tags (`400` otherwise).
 - A transfer whose destination is a statement pays it, as settling the statement does (below).
+
+### Aggregation and drill-down ported from the HTTP API
+
+`GET /api/reports/aggregate` (UC-68) and `GET /api/reports/drill-down` (UC-69) follow the HTTP
+host's validators and query handlers, and its aggregation reader:
+
+- **Aggregation:** live, non-transfer transactions in the range, after the filters, are summed per
+  bucket of the dimension and per currency and date, each converted at its date.
+  - Dimensions: a period (every period in the range, empty ones included, weeks from Monday),
+    a category (or its root category), an account, a card, a counterparty ("No counterparty"
+    included), or a tag (one row per live tag).
+  - Shares are taken of the absolute totals once every bucket converts. The range's maximum is
+    the HTTP default, 366 days.
+- **Drill-down:** a bucket's key opens into its one transaction; or into the next period, or the
+  dimension asked for; or into its transactions, newest first, by page. Records added or changed
+  since the key was issued are flagged.
+- **Keys:** the HTTP host protects a drill-down key with ASP.NET Data Protection. The core signs
+  it with HMAC-SHA256 under a secret each process draws at random. Its payload is readable but
+  cannot be altered, and it expires after 15 minutes or when the app restarts.
 
 ### Net position and projections ported from the HTTP API
 

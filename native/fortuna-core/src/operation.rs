@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
+use super::aggregation;
 use super::classification::{self, CounterpartyLink, CounterpartyRename};
 use super::installment;
 use super::materialize;
@@ -319,6 +320,12 @@ fn execute_authenticated(
         || operation.path == "/api/credit-cards/{id}/statements"
     {
         return statement::execute(core, operation, request, user_id, &timestamp);
+    }
+    if matches!(
+        operation.path,
+        "/api/reports/aggregate" | "/api/reports/drill-down"
+    ) {
+        return aggregation::execute(core, operation, request, user_id);
     }
     if matches!(
         operation.path,

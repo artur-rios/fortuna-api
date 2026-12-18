@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
+mod aggregation;
 mod classification;
 mod installment;
 mod materialize;
@@ -1203,7 +1204,7 @@ mod tests {
         // Every eligible route is exported; the ones the core does not implement are reported
         // as such instead of as available operations.
         assert_eq!(116, operations.len() + not_implemented.len());
-        assert_eq!(108, operations.len());
+        assert_eq!(110, operations.len());
         assert!(!operations.iter().any(|operation| {
             operation["method"] == "POST" && operation["path"] == "/api/imports/excel"
         }));
@@ -2855,14 +2856,6 @@ mod tests {
                 fortuna_api_import_jobs_by_id_retry_post,
             ),
             ("fortuna_api_exports_post", fortuna_api_exports_post),
-            (
-                "fortuna_api_reports_aggregate_get",
-                fortuna_api_reports_aggregate_get,
-            ),
-            (
-                "fortuna_api_reports_drill_down_get",
-                fortuna_api_reports_drill_down_get,
-            ),
             (
                 "fortuna_api_reports_table_post",
                 fortuna_api_reports_table_post,
@@ -6735,6 +6728,630 @@ mod tests {
         );
         assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status);
         assert_eq!("Goal not found.", body_of(&unknown)["errors"][0]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Aggregation and drill-down (UC-68, UC-69, #200)
+
+    /// Food > Groceries and Rent; a BRL wallet and a USD account; four live expenses, plus a
+    /// deleted one and a transfer that no aggregation counts, from January to February 2026.
+    struct Ledger {
+        food: String,
+        wallet: String,
+        groceries_at_market: String,
+        food_in_january: String,
+        rent: String,
+        food_in_dollars: String,
+    }
+
+    fn aggregation_ledger(token: &str) -> Ledger {
+        let food = create_owned(
+            fortuna_api_categories_post,
+            token,
+            serde_json::json!({"name": "Food"}),
+        );
+        let groceries = create_owned(
+            fortuna_api_categories_post,
+            token,
+            serde_json::json!({"name": "Groceries", "parentId": food}),
+        );
+        let rent_category = create_owned(
+            fortuna_api_categories_post,
+            token,
+            serde_json::json!({"name": "Rent"}),
+        );
+        let wallet = account_in(token, "Wallet", "BRL", "0");
+        let dollars = account_in(token, "Dollars", "USD", "0");
+        let savings = account_in(token, "Savings", "BRL", "0");
+        rate(token, "USD", "BRL", "5", "2026-01-01");
+        let spend = |account: &str, category: &str, amount: &str, on: &str, extra: Value| {
+            let mut body = serde_json::json!({"financialAccountId": account, "direction": 1,
+                "amount": amount, "occurredOn": on, "categoryId": category, "tags": []});
+            for (field, value) in extra.as_object().unwrap() {
+                body[field] = value.clone();
+            }
+            create_owned(fortuna_api_transactions_post, token, body)
+        };
+        let groceries_at_market = spend(
+            &wallet,
+            &groceries,
+            "100",
+            "2026-01-10",
+            serde_json::json!({"counterparty": "Market"}),
+        );
+        let rent = spend(
+            &wallet,
+            &rent_category,
+            "300",
+            "2026-02-05",
+            serde_json::json!({}),
+        );
+        let fixed = create_owned(
+            fortuna_api_tags_post,
+            token,
+            serde_json::json!({"name": "Fixed"}),
+        );
+        for tagged in [&groceries_at_market, &rent] {
+            assert_eq!(
+                FORTUNA_STATUS_OK,
+                call(
+                    fortuna_api_transactions_by_id_tags_by_tag_id_post,
+                    &serde_json::json!({"token": token, "route": {"id": tagged, "tagId": fixed}})
+                        .to_string(),
+                )
+                .status
+            );
+        }
+        // Recorded before the older expense, so date order and creation order differ.
+        let food_in_dollars = spend(&dollars, &food, "10", "2026-02-10", serde_json::json!({}));
+        let food_in_january = spend(&wallet, &food, "50", "2026-01-20", serde_json::json!({}));
+        let deleted = spend(&wallet, &food, "999", "2026-01-15", serde_json::json!({}));
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(token, &deleted)
+            )
+            .status
+        );
+        let moved = record_transfer(
+            token,
+            serde_json::json!({"originFinancialAccountId": wallet,
+                "destinationFinancialAccountId": savings, "amount": "7",
+                "occurredOn": "2026-01-12"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, moved.status, "{}", moved.body);
+        Ledger {
+            food,
+            wallet,
+            groceries_at_market,
+            food_in_january,
+            rent,
+            food_in_dollars,
+        }
+    }
+
+    fn aggregate(token: &str, query: Value) -> Value {
+        let response = queried(fortuna_api_reports_aggregate_get, token, query);
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        body_of(&response)
+    }
+
+    fn bucket_figures(aggregation: &Value) -> Vec<(String, Value)> {
+        aggregation["data"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bucket| {
+                (
+                    bucket["label"].as_str().unwrap().to_owned(),
+                    bucket["total"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn figures(pairs: &[(&str, &str)]) -> Vec<(String, Value)> {
+        pairs
+            .iter()
+            .map(|(label, total)| ((*label).to_owned(), Value::from(*total)))
+            .collect()
+    }
+
+    fn key_of(aggregation: &Value, label: &str) -> String {
+        aggregation["data"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|bucket| bucket["label"] == label)
+            .unwrap()["drillDownKey"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn drill(token: &str, query: Value) -> Response {
+        queried(fortuna_api_reports_drill_down_get, token, query)
+    }
+
+    fn drilled(token: &str, query: Value) -> Value {
+        let response = drill(token, query);
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        body_of(&response)
+    }
+
+    #[test]
+    fn given_live_expenses_when_aggregated_by_each_dimension_then_buckets_sum_convert_and_share() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        aggregation_ledger(&token);
+        let range = |dimension: &str, extra: Value| {
+            let mut query = serde_json::json!({"dimension": dimension, "from": "2026-01-01",
+                "to": "2026-03-31"});
+            for (field, value) in extra.as_object().unwrap() {
+                query[field] = value.clone();
+            }
+            aggregate(&token, query)
+        };
+
+        // By month: every month in the range, the empty one included, converted at each
+        // figure's date; shares of the absolute totals.
+        let months = range("period", serde_json::json!({"granularity": "Month"}));
+        assert_eq!(
+            "The transaction aggregation was retrieved successfully.",
+            months["messages"][0]
+        );
+        let data = &months["data"];
+        assert_eq!(
+            ("period", "month", "2026-01-01", "2026-03-31", "BRL", true),
+            (
+                data["dimension"].as_str().unwrap(),
+                data["granularity"].as_str().unwrap(),
+                data["from"].as_str().unwrap(),
+                data["to"].as_str().unwrap(),
+                data["displayCurrencyCode"].as_str().unwrap(),
+                data["isFullyConverted"].as_bool().unwrap()
+            )
+        );
+        assert_eq!(serde_json::json!([]), data["missingRates"]);
+        assert_eq!(
+            figures(&[("2026-01", "-150"), ("2026-02", "-350"), ("2026-03", "0")]),
+            bucket_figures(&months)
+        );
+        let buckets = data["buckets"].as_array().unwrap();
+        assert_eq!(
+            vec!["0.3", "0.7", "0"],
+            buckets
+                .iter()
+                .map(|bucket| bucket["share"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ("2026-02-01", "2026-02-28"),
+            (
+                buckets[1]["periodStart"].as_str().unwrap(),
+                buckets[1]["periodEnd"].as_str().unwrap()
+            )
+        );
+        let february = &buckets[1]["conversions"];
+        assert_eq!(2, february.as_array().unwrap().len());
+        assert_eq!(
+            ("BRL", "-300", "2026-02-05", "-300"),
+            (
+                february[0]["sourceCurrencyCode"].as_str().unwrap(),
+                february[0]["sourceAmount"].as_str().unwrap(),
+                february[0]["figureDate"].as_str().unwrap(),
+                february[0]["displayAmount"].as_str().unwrap()
+            )
+        );
+        assert_eq!(
+            ("USD", "-10", "2026-02-10", "-50", "5", "2026-01-01"),
+            (
+                february[1]["sourceCurrencyCode"].as_str().unwrap(),
+                february[1]["sourceAmount"].as_str().unwrap(),
+                february[1]["figureDate"].as_str().unwrap(),
+                february[1]["displayAmount"].as_str().unwrap(),
+                february[1]["appliedRate"].as_str().unwrap(),
+                february[1]["rateDate"].as_str().unwrap()
+            )
+        );
+        assert_eq!(serde_json::json!([]), buckets[2]["conversions"]);
+        assert!(buckets[2]["drillDownKey"].is_string());
+
+        // Weeks start on Monday, the first and last cut at the range.
+        let weeks = aggregate(
+            &token,
+            serde_json::json!({"dimension": "period", "granularity": "week",
+                "from": "2026-01-15", "to": "2026-02-07"}),
+        );
+        assert_eq!(
+            figures(&[
+                ("2026-01-12 - 2026-01-18", "0"),
+                ("2026-01-19 - 2026-01-25", "-50"),
+                ("2026-01-26 - 2026-02-01", "0"),
+                ("2026-02-02 - 2026-02-08", "-300"),
+            ]),
+            bucket_figures(&weeks)
+        );
+        let weeks = weeks["data"]["buckets"].as_array().unwrap();
+        assert_eq!("2026-01-15", weeks[0]["periodStart"]);
+        assert_eq!("2026-02-07", weeks[3]["periodEnd"]);
+        let quarters = aggregate(
+            &token,
+            serde_json::json!({"dimension": "period", "granularity": "quarter",
+                "from": "2025-12-01", "to": "2026-03-31"}),
+        );
+        assert_eq!(
+            figures(&[("2025-Q4", "0"), ("2026-Q1", "-500")]),
+            bucket_figures(&quarters)
+        );
+
+        // Categories, rolled up to their root or not; accounts; counterparties; tags.
+        assert_eq!(
+            figures(&[("Food", "-200"), ("Rent", "-300")]),
+            bucket_figures(&range(
+                "category",
+                serde_json::json!({"rollupCategories": true})
+            ))
+        );
+        assert_eq!(
+            figures(&[("Food", "-100"), ("Groceries", "-100"), ("Rent", "-300")]),
+            bucket_figures(&range("category", serde_json::json!({})))
+        );
+        assert_eq!(
+            figures(&[("Dollars", "-50"), ("Wallet", "-450")]),
+            bucket_figures(&range("account", serde_json::json!({})))
+        );
+        assert_eq!(
+            figures(&[("Market", "-100"), ("No counterparty", "-400")]),
+            bucket_figures(&range("counterparty", serde_json::json!({})))
+        );
+        assert_eq!(
+            figures(&[("Fixed", "-400")]),
+            bucket_figures(&range("tag", serde_json::json!({})))
+        );
+        assert_eq!(
+            Vec::<(String, Value)>::new(),
+            bucket_figures(&range("card", serde_json::json!({})))
+        );
+
+        // Filters narrow the figures first.
+        assert_eq!(
+            figures(&[("Groceries", "-100"), ("Rent", "-300")]),
+            bucket_figures(&range(
+                "category",
+                serde_json::json!({"minimumAmount": "60"})
+            ))
+        );
+        assert_eq!(
+            Vec::<(String, Value)>::new(),
+            bucket_figures(&range("category", serde_json::json!({"direction": 2})))
+        );
+
+        // Without a rate to the display currency, totals and shares stay empty.
+        let euros = range(
+            "period",
+            serde_json::json!({"granularity": "month", "displayCurrencyCode": "eur"}),
+        );
+        let data = &euros["data"];
+        assert_eq!(false, data["isFullyConverted"]);
+        assert_eq!(
+            serde_json::json!([
+                {"baseCurrencyCode": "BRL", "quoteCurrencyCode": "EUR"},
+                {"baseCurrencyCode": "USD", "quoteCurrencyCode": "EUR"}
+            ]),
+            data["missingRates"]
+        );
+        assert_eq!(Value::Null, data["buckets"][0]["total"]);
+        assert_eq!(Value::Null, data["buckets"][0]["share"]);
+        assert_eq!(Value::Null, data["buckets"][2]["share"]);
+        assert_eq!(
+            "No exchange rate has ever been stored for this currency pair.",
+            data["buckets"][0]["conversions"][0]["unconvertedReason"]
+        );
+
+        // The HTTP validator's messages, in its order.
+        let refusal = |query: Value| {
+            let response = queried(fortuna_api_reports_aggregate_get, &token, query);
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, response.status,
+                "{}",
+                response.body
+            );
+            body_of(&response)["errors"].clone()
+        };
+        assert_eq!(
+            serde_json::json!([
+                "Dimension is required.",
+                "Dimension '' is not supported. Supported dimensions: account, card, category, counterparty, period, tag.",
+                "From is required.",
+                "To is required."
+            ]),
+            refusal(serde_json::json!({}))
+        );
+        assert_eq!(
+            serde_json::json!([
+                "Granularity is required when aggregating by period.",
+                "The maximum aggregation range is 366 days."
+            ]),
+            refusal(
+                serde_json::json!({"dimension": "period", "from": "2026-01-01",
+                "to": "2027-01-02"})
+            )
+        );
+        assert_eq!(
+            serde_json::json!([
+                "Dimension 'shop' is not supported. Supported dimensions: account, card, category, counterparty, period, tag.",
+                "Granularity 'hour' is not supported. Supported granularities: day, month, quarter, week, year.",
+                "From must be on or before To.",
+                "Direction is not supported.",
+                "MinimumAmount cannot be negative.",
+                "Amounts must fit numeric(19,4).",
+                "DisplayCurrencyCode must be a three-letter currency code."
+            ]),
+            refusal(
+                serde_json::json!({"dimension": "shop", "granularity": "hour",
+                "from": "2026-02-01", "to": "2026-01-01", "direction": 3,
+                "minimumAmount": "-1", "maximumAmount": "0.00001",
+                "displayCurrencyCode": "EURO"})
+            )
+        );
+        let unsupported = queried(
+            fortuna_api_reports_aggregate_get,
+            &token,
+            serde_json::json!({"dimension": "tag", "from": "2026-01-01", "to": "2026-01-31",
+                "displayCurrencyCode": "XYZ"}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, unsupported.status);
+        let unsupported = body_of(&unsupported);
+        assert_eq!(
+            serde_json::json!(["The display currency is not supported."]),
+            unsupported["errors"]
+        );
+        assert_eq!(
+            "Currency 'XYZ' is not present in the reference set.",
+            unsupported["messages"][0]
+        );
+
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_bucket_key_when_drilled_then_the_next_level_or_its_transactions_are_returned() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let ledger = aggregation_ledger(&token);
+        let months = aggregate(
+            &token,
+            serde_json::json!({"dimension": "period", "granularity": "month",
+                "from": "2026-01-01", "to": "2026-03-31"}),
+        );
+        let january = key_of(&months, "2026-01");
+
+        // A month opens into its days, or into another dimension.
+        let days = drilled(&token, serde_json::json!({"key": january}));
+        assert_eq!(
+            serde_json::json!(["The next aggregation level was retrieved successfully."]),
+            days["messages"]
+        );
+        let data = &days["data"];
+        assert_eq!(
+            ("aggregation", "period", "period", false),
+            (
+                data["mode"].as_str().unwrap(),
+                data["sourceDimension"].as_str().unwrap(),
+                data["dimension"].as_str().unwrap(),
+                data["mayDifferFromChart"].as_bool().unwrap()
+            )
+        );
+        assert_eq!(31, data["buckets"].as_array().unwrap().len());
+        assert_eq!(
+            ("2026-01-10", "-100"),
+            (
+                data["buckets"][9]["label"].as_str().unwrap(),
+                data["buckets"][9]["total"].as_str().unwrap()
+            )
+        );
+        assert_eq!(
+            figures(&[("Food", "-50"), ("Groceries", "-100")]),
+            bucket_figures(&drilled(
+                &token,
+                serde_json::json!({"key": january, "dimension": "Category"})
+            ))
+        );
+
+        // An empty month has nothing to open: an empty list.
+        let march = drilled(
+            &token,
+            serde_json::json!({"key": key_of(&months, "2026-03")}),
+        );
+        assert_eq!(
+            ("transactions", 0),
+            (
+                march["data"]["mode"].as_str().unwrap(),
+                march["data"]["totalItems"].as_i64().unwrap()
+            )
+        );
+
+        // A bucket of one transaction opens into it.
+        let tenth = key_of(&days, "2026-01-10");
+        let single = drilled(&token, serde_json::json!({"key": tenth}));
+        assert_eq!(
+            "The transaction behind the aggregation was retrieved successfully.",
+            single["messages"][0]
+        );
+        assert_eq!("transaction", single["data"]["mode"]);
+        assert_eq!(
+            ledger.groceries_at_market,
+            single["data"]["transaction"]["id"]
+        );
+        assert_eq!(
+            (1, 1, 1),
+            (
+                single["data"]["totalItems"].as_i64().unwrap(),
+                single["data"]["pageNumber"].as_i64().unwrap(),
+                single["data"]["pageSize"].as_i64().unwrap()
+            )
+        );
+
+        // A category bucket has no finer level: its transactions, newest first, by page.
+        let categories = aggregate(
+            &token,
+            serde_json::json!({"dimension": "category", "from": "2026-01-01",
+                "to": "2026-03-31"}),
+        );
+        let food = key_of(&categories, "Food");
+        let first = drilled(&token, serde_json::json!({"key": food, "pageSize": 1}));
+        assert_eq!(
+            "The transactions behind the aggregation were retrieved successfully.",
+            first["messages"][0]
+        );
+        let data = &first["data"];
+        assert_eq!("transactions", data["mode"]);
+        assert_eq!(ledger.food_in_dollars, data["transactions"][0]["id"]);
+        assert_eq!(
+            (2, 2, 1, 1),
+            (
+                data["totalItems"].as_i64().unwrap(),
+                data["totalPages"].as_i64().unwrap(),
+                data["pageNumber"].as_i64().unwrap(),
+                data["pageSize"].as_i64().unwrap()
+            )
+        );
+        let second = drilled(
+            &token,
+            serde_json::json!({"key": food, "pageSize": 1, "pageNumber": 2}),
+        );
+        assert_eq!(
+            ledger.food_in_january,
+            second["data"]["transactions"][0]["id"]
+        );
+        let again = drill(
+            &token,
+            serde_json::json!({"key": food, "dimension": "category"}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, again.status);
+        assert_eq!(
+            serde_json::json!([
+                "The requested dimension is already present in the drill-down path."
+            ]),
+            body_of(&again)["errors"]
+        );
+
+        // Selections accumulate: a rolled-up category, then no counterparty, then by account;
+        // a tag keeps only its tagged transactions.
+        let rolled = aggregate(
+            &token,
+            serde_json::json!({"dimension": "category", "rollupCategories": true,
+                "from": "2026-01-01", "to": "2026-03-31"}),
+        );
+        let by_counterparty = drilled(
+            &token,
+            serde_json::json!({"key": key_of(&rolled, "Food"), "dimension": "counterparty"}),
+        );
+        assert_eq!(
+            figures(&[("Market", "-100"), ("No counterparty", "-100")]),
+            bucket_figures(&by_counterparty)
+        );
+        assert_eq!(
+            figures(&[("Dollars", "-50"), ("Wallet", "-50")]),
+            bucket_figures(&drilled(
+                &token,
+                serde_json::json!({"key": key_of(&by_counterparty, "No counterparty"),
+                    "dimension": "account"})
+            ))
+        );
+        let tags = aggregate(
+            &token,
+            serde_json::json!({"dimension": "tag", "from": "2026-01-01", "to": "2026-03-31"}),
+        );
+        let tagged = drilled(
+            &token,
+            serde_json::json!({"key": key_of(&tags, "Fixed"), "dimension": "category"}),
+        );
+        assert_eq!(
+            figures(&[("Groceries", "-100"), ("Rent", "-300")]),
+            bucket_figures(&tagged)
+        );
+        assert_eq!(false, tagged["data"]["mayDifferFromChart"]);
+
+        // Records added or changed since the chart are flagged.
+        expense(&token, &ledger.wallet, &ledger.food, "5", "2026-01-25");
+        let added = drilled(&token, serde_json::json!({"key": january}));
+        assert_eq!(true, added["data"]["mayDifferFromChart"]);
+        assert_eq!(
+            "Records changed after the chart was produced; totals may differ from the chart.",
+            added["messages"][1]
+        );
+        let february = key_of(&months, "2026-02");
+        assert_eq!(
+            false,
+            drilled(&token, serde_json::json!({"key": february}))["data"]["mayDifferFromChart"]
+        );
+        let updated = call(
+            fortuna_api_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": ledger.rent},
+                "body": {"direction": 1, "amount": "300", "occurredOn": "2026-02-05",
+                    "categoryId": transaction_of(&token, &ledger.rent)["categoryId"],
+                    "description": "Renamed"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
+        assert_eq!(
+            true,
+            drilled(&token, serde_json::json!({"key": february}))["data"]["mayDifferFromChart"]
+        );
+
+        // A key that is not one the core issued, or was altered, is refused.
+        let refused = |key: &str| {
+            let response = drill(&token, serde_json::json!({"key": key}));
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, response.status,
+                "{}",
+                response.body
+            );
+            body_of(&response)["errors"].clone()
+        };
+        let invalid = serde_json::json!([
+            "The drill-down key is malformed or expired; request the aggregation again."
+        ]);
+        assert_eq!(invalid, refused("garbage"));
+        let (payload, mac) = january.split_once('.').unwrap();
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut forged: Value =
+            serde_json::from_slice(&base64::Engine::decode(&engine, payload).unwrap()).unwrap();
+        forged["recordCount"] = Value::from(3);
+        let forged = format!(
+            "{}.{mac}",
+            base64::Engine::encode(&engine, forged.to_string())
+        );
+        assert_eq!(invalid, refused(&forged));
+
+        // The HTTP validator's messages.
+        assert_eq!(serde_json::json!(["Key is required."]), refused(""));
+        assert_eq!(
+            serde_json::json!(["Key cannot exceed 8192 characters."]),
+            refused(&"k".repeat(8193))
+        );
+        let checked = drill(
+            &token,
+            serde_json::json!({"key": january, "dimension": "hour", "pageNumber": 0,
+                "pageSize": 0}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, checked.status);
+        assert_eq!(
+            serde_json::json!([
+                "Dimension 'hour' is not supported. Supported dimensions: account, card, category, counterparty, period, tag.",
+                "PageNumber must be at least 1.",
+                "PageSize must be at least 1."
+            ]),
+            body_of(&checked)["errors"]
+        );
+
         stop();
         let _ = std::fs::remove_file(path);
     }
