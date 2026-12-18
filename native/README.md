@@ -1,6 +1,6 @@
 # Fortuna native core
 
-The native core is the in-process backend for Windows and Linux desktop installations. It is a
+The native core is the in-process backend for Windows, Linux and Android installations (local mode). It is a
 Rust `cdylib` with its own SQLite persistence layer, selected after the .NET NativeAOT feasibility
 probe showed that EF Core 10 could not produce this library reliably. The ASP.NET Core API remains
 the server and connected-mode backend; it is not linked into this library.
