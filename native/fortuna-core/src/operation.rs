@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_int};
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -15,8 +15,10 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
-use super::classification::{self, CounterpartyLink};
-use super::persistence::{self, LocalAccountCreationError};
+use super::classification::{self, CounterpartyLink, CounterpartyRename};
+use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
+use super::recurrence;
+use super::validation;
 use super::{
     AUTHENTICATED, AuthenticateRequest, Core, DataOutput, FORTUNA_STATUS_ACCEPTED,
     FORTUNA_STATUS_BAD_REQUEST, FORTUNA_STATUS_CONFLICT, FORTUNA_STATUS_CREATED,
@@ -325,7 +327,7 @@ fn request_personal_archive(core: &Core, user_id: Uuid, timestamp: &str) -> (c_i
             };
             let store = core.store.clone();
             let expires_at_for_job = expires_at.clone();
-            std::thread::spawn(move || {
+            core.spawn_worker(move || {
                 let generated_at = wire_timestamp(Utc::now());
                 if store
                     .generate_personal_archive(user_id, job_id, &generated_at, &expires_at_for_job)
@@ -635,13 +637,22 @@ fn execute_record_operation(
                 if deleted_only {
                     records.retain(|record| record["isDeleted"].as_bool().unwrap_or(false));
                 }
-                list_result(operation, records, request)
+                match with_reference_names(core, user_id, resource, records) {
+                    Ok(records) => list_result(operation, records, request),
+                    Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+                }
             }
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
     if operation.method == "POST" && !operation.path.contains("{id}") {
         let mut body = request_body(request);
+        if let Err(response) = validate(resource, &body, true) {
+            return response;
+        }
+        if resource == "counterparties" {
+            return create_counterparty(core, operation, &body, user_id, timestamp);
+        }
         let created = if classification::names_counterparty(resource) {
             let link = match classification::counterparty_link(&mut body, true) {
                 Ok(link) => link,
@@ -654,6 +665,7 @@ fn execute_record_operation(
         } else {
             core.store.create_record(user_id, resource, body, timestamp)
         };
+        let created = created.and_then(|record| named(core, user_id, resource, record));
         return match created {
             Ok(record) => success(
                 FORTUNA_STATUS_CREATED,
@@ -668,10 +680,15 @@ fn execute_record_operation(
     };
 
     if operation.method == "GET" && operation.path.ends_with("/{id}") {
-        return match core
+        let found = core
             .store
             .get_record(user_id, resource, id, include_deleted)
-        {
+            .and_then(|record| {
+                record
+                    .map(|record| named(core, user_id, resource, record))
+                    .transpose()
+            });
+        return match found {
             Ok(Some(record)) => success(
                 FORTUNA_STATUS_OK,
                 project_payload(operation.response_schema, &record),
@@ -685,6 +702,12 @@ fn execute_record_operation(
         let mut body = request_body(request);
         if let Err(error) = keep_immutable_fields(resource, &mut body) {
             return failure(FORTUNA_STATUS_BAD_REQUEST, error);
+        }
+        if let Err(response) = validate(resource, &body, false) {
+            return response;
+        }
+        if resource == "counterparties" {
+            return rename_counterparty(core, operation, &body, user_id, id, timestamp);
         }
         let updated = if classification::names_counterparty(resource) {
             let link = match classification::counterparty_link(&mut body, false) {
@@ -710,6 +733,11 @@ fn execute_record_operation(
             core.store
                 .update_record(user_id, resource, id, body, timestamp)
         };
+        let updated = updated.and_then(|record| {
+            record
+                .map(|record| named(core, user_id, resource, record))
+                .transpose()
+        });
         return match updated {
             Ok(Some(record)) => success(
                 FORTUNA_STATUS_OK,
@@ -728,12 +756,16 @@ fn execute_record_operation(
             .store
             .set_deleted(user_id, resource, id, true, hard, timestamp)
         {
-            Ok(true) => success(
+            Ok(DeletionOutcome::Changed) => success(
                 FORTUNA_STATUS_OK,
                 serde_json::json!({"id": id, "isDeleted": true, "hardDeleted": hard}),
                 format!("{} deleted successfully.", operation.area),
             ),
-            Ok(false) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(DeletionOutcome::NotFound) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(DeletionOutcome::NotSoftDeleted) => failure(
+                FORTUNA_STATUS_CONFLICT,
+                soft_deletion_required(resource, SoftDeletionStep::HardDelete),
+            ),
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
@@ -742,12 +774,16 @@ fn execute_record_operation(
             .store
             .set_deleted(user_id, resource, id, false, false, timestamp)
         {
-            Ok(true) => success(
+            Ok(DeletionOutcome::Changed) => success(
                 FORTUNA_STATUS_OK,
                 serde_json::json!({"id": id, "isDeleted": false, "hardDeleted": false}),
                 format!("{} restored successfully.", operation.area),
             ),
-            Ok(false) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(DeletionOutcome::NotFound) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(DeletionOutcome::NotSoftDeleted) => failure(
+                FORTUNA_STATUS_CONFLICT,
+                soft_deletion_required(resource, SoftDeletionStep::Restore),
+            ),
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
@@ -1372,6 +1408,185 @@ fn keep_immutable_fields(resource: &str, body: &mut Value) -> Result<(), &'stati
         object.remove(*field);
     }
     Ok(())
+}
+
+fn create_counterparty(
+    core: &Core,
+    operation: OperationSpec,
+    body: &Value,
+    user_id: Uuid,
+    timestamp: &str,
+) -> (c_int, String) {
+    let name = match classification::counterparty_name(body) {
+        Ok(name) => name,
+        Err((status, error)) => return failure(status, error),
+    };
+    match core.store.write(user_id, timestamp, |records| {
+        classification::create_counterparty(records, name)
+    }) {
+        Ok((record, reused)) => success(
+            if reused {
+                FORTUNA_STATUS_OK
+            } else {
+                FORTUNA_STATUS_CREATED
+            },
+            project_payload(operation.response_schema, &record),
+            if reused {
+                classification::COUNTERPARTY_REUSED.to_owned()
+            } else {
+                format!("{} created successfully.", operation.area)
+            },
+        ),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+fn rename_counterparty(
+    core: &Core,
+    operation: OperationSpec,
+    body: &Value,
+    user_id: Uuid,
+    id: Uuid,
+    timestamp: &str,
+) -> (c_int, String) {
+    let name = match classification::counterparty_name(body) {
+        Ok(name) => name,
+        Err((status, error)) => return failure(status, error),
+    };
+    match core.store.write(user_id, timestamp, |records| {
+        classification::rename_counterparty(records, id, name)
+    }) {
+        Ok(CounterpartyRename::Renamed(record)) => success(
+            FORTUNA_STATUS_OK,
+            project_payload(operation.response_schema, &record),
+            format!("{} updated successfully.", operation.area),
+        ),
+        Ok(outcome) => classification::rename_refusal(&outcome),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+/// The referenced records whose names a transaction or recurring rule answers with, as the HTTP
+/// host's projections: `(id field, name field, resource)`. A deleted reference keeps its name.
+const REFERENCE_NAMES: &[(&str, &str, &str)] = &[
+    ("categoryId", "categoryName", "categories"),
+    ("counterpartyId", "counterpartyName", "counterparties"),
+    ("financialAccountId", "financialAccountName", "accounts"),
+    ("creditCardId", "creditCardName", "credit-cards"),
+];
+
+/// Fills the names of the records each of `records` references and, for a recurring rule, its
+/// next occurrences (#201). Only transactions and recurring rules carry them; the response schema
+/// drops any field it does not list.
+fn with_reference_names(
+    core: &Core,
+    user_id: Uuid,
+    resource: &str,
+    mut records: Vec<Value>,
+) -> Result<Vec<Value>, persistence::StoreError> {
+    if !classification::names_counterparty(resource) || records.is_empty() {
+        return Ok(records);
+    }
+    for (id_field, name_field, referenced) in REFERENCE_NAMES {
+        let names: HashMap<String, Value> = core
+            .store
+            .list_records(user_id, referenced, true)?
+            .into_iter()
+            .filter_map(|record| {
+                Some((
+                    record["id"].as_str()?.to_lowercase(),
+                    record["name"].clone(),
+                ))
+            })
+            .collect();
+        for record in records.iter_mut() {
+            let name = record[*id_field]
+                .as_str()
+                .and_then(|id| names.get(&id.to_lowercase()))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if let Some(object) = record.as_object_mut() {
+                object.insert((*name_field).to_owned(), name);
+            }
+        }
+    }
+    if resource == "recurring-transactions" {
+        let today = Utc::now().date_naive();
+        for record in records.iter_mut() {
+            let next = recurrence::next_occurrences(record, today);
+            if let Some(object) = record.as_object_mut() {
+                object.insert("nextOccurrences".to_owned(), next);
+            }
+        }
+    }
+    Ok(records)
+}
+
+fn named(
+    core: &Core,
+    user_id: Uuid,
+    resource: &str,
+    record: Value,
+) -> Result<Value, persistence::StoreError> {
+    Ok(with_reference_names(core, user_id, resource, vec![record])?
+        .pop()
+        .unwrap_or(Value::Null))
+}
+
+/// Holds a create (`creating`) or update body to the HTTP host's validator for `resource`, answering
+/// 400 with every message it fails.
+fn validate(resource: &str, body: &Value, creating: bool) -> Result<(), (c_int, String)> {
+    let errors = match resource {
+        "transactions" => validation::transaction_errors(body, creating, Utc::now().date_naive()),
+        _ => return Ok(()),
+    };
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err((
+            FORTUNA_STATUS_BAD_REQUEST,
+            serialize(&DataOutput::<Value>::failures(errors)),
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SoftDeletionStep {
+    Restore,
+    HardDelete,
+}
+
+/// The HTTP host's message for restoring or erasing a record that is not soft-deleted, by
+/// resource (its `*Messages.RestoreRequiresSoftDeletion` and `HardDeleteRequiresSoftDeletion`).
+fn soft_deletion_required(resource: &str, step: SoftDeletionStep) -> &'static str {
+    use SoftDeletionStep::{HardDelete, Restore};
+    match (resource, step) {
+        ("accounts", Restore) => {
+            "Financial account must be soft-deleted before it can be restored."
+        }
+        ("accounts", HardDelete) => {
+            "Financial account must be soft-deleted before permanent deletion."
+        }
+        ("categories", Restore) => "Only a soft-deleted category can be restored.",
+        ("categories", HardDelete) => {
+            "A category must be soft-deleted before it can be permanently deleted."
+        }
+        ("credit-cards", Restore) => "Credit card must be soft-deleted before it can be restored.",
+        ("credit-cards", HardDelete) => {
+            "Credit card must be soft-deleted before permanent deletion."
+        }
+        ("investments", Restore) => "Investment must be soft-deleted before it can be restored.",
+        ("investments", HardDelete) => "Investment must be soft-deleted before permanent deletion.",
+        ("transactions", Restore) => "Transaction must be soft-deleted before it can be restored.",
+        ("transactions", HardDelete) => {
+            "Transaction must be soft-deleted before permanent deletion."
+        }
+        ("attachments", _) => {
+            "The attachment must be soft-deleted before it can be permanently deleted."
+        }
+        (_, Restore) => "The record must be soft-deleted before it can be restored.",
+        (_, HardDelete) => "The record must be soft-deleted before permanent deletion.",
+    }
 }
 
 fn resource_for(path: &str) -> &str {
