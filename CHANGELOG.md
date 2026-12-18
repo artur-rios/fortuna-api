@@ -45,6 +45,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     creates the imported transactions, on a card in their statements.
   - **Retry:** the import's file is kept with its job, so a failed import can be retried.
   - **Text amounts:** a text amount with a comma is read the pt-BR way first (`12,50` is 12.50).
+- The native core (offline mode) imports Nubank credit card invoice PDFs as the HTTP API does (UC-60,
+  #200): `POST /api/imports/pdf` no longer answers `501`.
+  - **Request:** the invoice comes as base64 in the JSON body's `content`, beside `creditCardId`.
+  - **Processing:** a worker reads the PDF's text layer and puts the lines on the card's statement of
+    the invoice's period, with its summary. Foreign purchases, installments and duplicates are
+    handled as over HTTP, and the payments settle the statement before it.
+  - **Retry:** a failed invoice import can be retried with its kept file.
 - The native core (offline mode) exports a record set as CSV, xlsx or PDF as the HTTP API does (UC-73,
   #200): `POST /api/exports` no longer answers `501`. The file comes back at once, as base64 in
   `data.content`, and dates and numbers follow one of eight locales (`pt-BR` by default).

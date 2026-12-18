@@ -129,7 +129,7 @@ graph LR
 | UC-52 … UC-53 | HTTP + native. |
 | UC-54 … UC-58 | HTTP only. Pluggy discovery and every connection operation require its remote service and are deliberately absent from the native header. |
 | UC-59 | HTTP + native. Natively the workbook travels as base64 in the JSON body's `content`, beside the HTTP form's fields. A text amount with a comma is read the pt-BR way first. |
-| UC-60 | HTTP only (native `501`). The native core has no PDF statement parser. |
+| UC-60 | HTTP + native. Natively the invoice travels as base64 in the JSON body's `content`, beside `creditCardId` and `fileName`; the core reads its text layer with its own extractor. |
 | UC-61 … UC-63 | HTTP + native. Natively a job's counts come from the records it stored. An import that earlier versions accepted without processing reads as failed with the reason, and cannot be retried: its file was not kept. |
 | UC-64 … UC-66 | HTTP + native. Attachments. |
 | UC-67 … UC-69 | HTTP + native. Natively a drill-down key is signed per process, so a restart expires it. |

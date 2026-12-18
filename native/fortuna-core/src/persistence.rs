@@ -1118,6 +1118,25 @@ impl RecordTransaction<'_> {
         Ok(())
     }
 
+    /// Replaces what the owner's job `id` records of its request, as a job does when it learns
+    /// more about its work, such as an import's period.
+    pub(crate) fn set_job_request(&self, id: Uuid, request: &Value) -> Result<(), StoreError> {
+        let request_json = serde_json::to_string(request).map_err(|_| StoreError)?;
+        self.transaction
+            .execute(
+                "UPDATE native_operation_job SET request_json = ?1, updated_at = ?2
+                 WHERE user_id = ?3 AND public_id = ?4",
+                params![
+                    request_json,
+                    self.timestamp,
+                    self.user_id.to_string(),
+                    id.to_string()
+                ],
+            )
+            .map_err(|_| StoreError)?;
+        Ok(())
+    }
+
     /// The file the owner's job `id` processes, when it is kept.
     pub(crate) fn job_file(&self, id: Uuid) -> Result<Option<Vec<u8>>, StoreError> {
         self.transaction

@@ -68,16 +68,15 @@ HTTP-host health routes are not exported at all.
 
 ### Exported but not implemented offline
 
-Every eligible route has an export, so the ABI stays stable, but 2 of them are not implemented by the
-native core. Each answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
-error names the route and the reason, before and after initialization alike, and does no work: no job
-is queued, no record is stored. `fortuna_capabilities` lists them under `notImplemented` (same fields
-as `operations`, plus `reason`) and not under `operations`, so a client can show them as not
-available offline without calling them. The generated header lists them too.
+Every eligible route has an export, so the ABI stays stable, but 1 of them is not implemented by the
+native core. It answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
+error names the route and the reason, before and after initialization alike, and does no work: no
+record is stored. `fortuna_capabilities` lists it under `notImplemented` (same fields as
+`operations`, plus `reason`) and not under `operations`, so a client can show it as not available
+offline without calling it. The generated header lists it too.
 
 | Routes | Why |
 | --- | --- |
-| `POST /api/imports/pdf` | No PDF statement parser exists natively, so an import would not be processed |
 | `POST /api/transactions/{id}/reconcile` | Reconciling with an imported record is not implemented natively |
 
 Earlier versions answered these with a success while doing nothing: imports and exports returned
@@ -119,6 +118,41 @@ handlers, `ExcelWorkbookParser`, `ExcelImportJobHandler`, `EfExcelImportStore` a
 The core reads the workbook with `calamine`. Text cells follow the parser's own rules. The HTTP host
 first converts a cell with ClosedXML, which in its invariant culture reads a text `12,50` as `1250`.
 Cell text in `rawPayload` is written as ClosedXML's defaults write it (`1/10/2026`, `TRUE`, `1E+15`).
+
+### PDF invoice imports ported from the HTTP API
+
+`POST /api/imports/pdf` (UC-60) follows the HTTP host's validator, command handler,
+`NubankPdfInvoiceParser`, `PdfInvoiceImportJobHandler` and
+`EfPdfInvoiceImportStore`. Its job is read, listed and retried like an Excel import's, with
+`sourceType` `4` and the invoice's period once it has been read.
+
+- **Request:** `creditCardId`, `fileName` and the invoice as base64 in `content`. Up to 20 MiB, as
+  `FORTUNA_PDF_IMPORT_MAX_BYTES` defaults, starting with `%PDF-`. A missing card answers `404`, a
+  deleted one `409`.
+- **Reading:** the text layer's words are grouped into lines by their baselines, top to bottom and
+  left to right, page by page. A PDF without one fails with the OCR message. The Nubank layout's
+  header, summary and lines are read with the parser's patterns, and an invoice whose lines do not
+  add up to its amount due fails with both figures.
+- **Applying:** in one store transaction, on the card, as the host does.
+  - **Statement:** the invoice takes the statement of its period, created when missing. It receives
+    the summary and closes.
+  - **Late invoice:** when that statement is settled, the lines arrive late on the next open
+    statement instead, and the summary is left alone.
+  - **Lines:** each line becomes a reconciled `Uncategorized` transaction, with its foreign
+    currency details.
+  - **Installments:** an installment purchase joins its plan, or starts one.
+  - **Payments:** a payment is on no statement. Payments matching the invoice's and the previous
+    closed statement's figures settle that statement.
+  - **Duplicates:** a line already imported on the card is a `Duplicate` record, identified as the
+    host identifies it (`nubank:<period end>:<sequence>:<hash>`).
+- **Failures:** a summary that does not reconcile, a due date before the period's end, a zero line,
+  an unsupported currency or a card deleted meanwhile fails the job with the host's message and
+  keeps nothing.
+
+The core reads the PDF with `lopdf` and its own small text extractor, not PdfPig. A word's baseline
+places it, where PdfPig uses its glyphs' bounding boxes. A font without a `Widths` array is assumed
+500 units a glyph wide. Text-layer PDFs as the bank issues them read alike; an unusual layout may
+group words differently than over HTTP.
 
 ### Transfers ported from the HTTP API
 

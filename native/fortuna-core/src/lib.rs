@@ -22,6 +22,7 @@ mod classification;
 mod export;
 mod import;
 mod installment;
+mod invoice;
 mod materialize;
 mod operation;
 mod persistence;
@@ -1207,15 +1208,16 @@ mod tests {
         // Every eligible route is exported; the ones the core does not implement are reported
         // as such instead of as available operations.
         assert_eq!(116, operations.len() + not_implemented.len());
-        assert_eq!(114, operations.len());
-        assert!(!operations.iter().any(|operation| {
-            operation["method"] == "POST" && operation["path"] == "/api/imports/pdf"
+        assert_eq!(115, operations.len());
+        assert!(operations.iter().any(|operation| {
+            operation["method"] == "POST"
+                && operation["path"] == "/api/imports/pdf"
+                && operation["longRunning"] == true
         }));
         assert!(not_implemented.iter().any(|operation| {
             operation["method"] == "POST"
-                && operation["path"] == "/api/imports/pdf"
-                && operation["symbol"] == "fortuna_api_imports_pdf_post"
-                && operation["longRunning"] == true
+                && operation["path"] == "/api/transactions/{id}/reconcile"
+                && operation["symbol"] == "fortuna_api_transactions_by_id_reconcile_post"
         }));
         assert!(operations.iter().any(|operation| {
             operation["method"] == "GET" && operation["path"] == "/api/recurring-transactions"
@@ -1579,16 +1581,17 @@ mod tests {
                 >= 5
         );
 
-        let import = call(
-            fortuna_api_imports_pdf_post,
-            &serde_json::json!({"token":token,"body":{"fileName":"invoice.pdf","content":"AA=="}})
-                .to_string(),
+        let reconcile = call(
+            fortuna_api_transactions_by_id_reconcile_post,
+            &serde_json::json!({"token": token, "route": {"id": Uuid::new_v4()},
+                "body": {"importedRecordId": Uuid::new_v4()}})
+            .to_string(),
         );
-        // PDF imports are not implemented offline and say so rather than pretending.
+        // Reconciliation is not implemented offline and says so rather than pretending.
         assert_eq!(
-            FORTUNA_STATUS_NOT_IMPLEMENTED, import.status,
+            FORTUNA_STATUS_NOT_IMPLEMENTED, reconcile.status,
             "{}",
-            import.body
+            reconcile.body
         );
         stop();
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
@@ -2843,13 +2846,10 @@ mod tests {
     /// Every export the native core does not implement. Listed by hand, so the test states the
     /// availability contract instead of re-deriving it from the generator under test.
     fn unimplemented_exports() -> Vec<(&'static str, NativeOperationFunction)> {
-        vec![
-            ("fortuna_api_imports_pdf_post", fortuna_api_imports_pdf_post),
-            (
-                "fortuna_api_transactions_by_id_reconcile_post",
-                fortuna_api_transactions_by_id_reconcile_post,
-            ),
-        ]
+        vec![(
+            "fortuna_api_transactions_by_id_reconcile_post",
+            fortuna_api_transactions_by_id_reconcile_post,
+        )]
     }
 
     /// A category to file test transactions under: the HTTP host requires one (#201).
@@ -9400,6 +9400,580 @@ mod tests {
             );
             assert_eq!(error, body_of(&refused)["errors"][0], "{query}");
         }
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // PDF invoice imports (UC-60, #200)
+
+    /// A one-page PDF of the invoice `lines`, as the host's tests draw them.
+    fn invoice_pdf(lines: &[&str]) -> Vec<u8> {
+        let lines: Vec<String> = lines
+            .iter()
+            .map(|line| invoice::tests::ascii(line))
+            .collect();
+        let page = lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| (25.0, 800.0 - 22.0 * index as f64, line.as_str()))
+            .collect();
+        invoice::tests::pdf(&[page])
+    }
+
+    fn pdf_import(token: &str, body: Value) -> Response {
+        call(
+            fortuna_api_imports_pdf_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        )
+    }
+
+    fn pdf_body(card: &str, content: &[u8]) -> Value {
+        serde_json::json!({"creditCardId": card, "fileName": "fatura.pdf",
+            "content": STANDARD.encode(content)})
+    }
+
+    /// Imports `lines` onto `card` and answers the finished job.
+    fn invoice_imported(token: &str, card: &str, lines: &[&str]) -> Value {
+        let response = pdf_import(token, pdf_body(card, &invoice_pdf(lines)));
+        assert_eq!(
+            FORTUNA_STATUS_ACCEPTED, response.status,
+            "{}",
+            response.body
+        );
+        let queued = body_of(&response);
+        assert_eq!(
+            "PDF invoice import queued successfully.",
+            queued["messages"][0]
+        );
+        assert_eq!(1, queued["data"]["status"]);
+        finished_job(token, queued["data"]["importJobId"].as_str().unwrap())["data"].clone()
+    }
+
+    #[test]
+    fn given_an_invoice_when_imported_then_its_lines_become_card_transactions_on_its_statement() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let wallet = account_in(&token, "Wallet", "BRL", "1000");
+        // The cycle before the invoice's, closed for 100: the invoice's payment settles it.
+        let category = test_category(&token);
+        let earlier = charge(&token, &card, &category, 1, "100", "2026-12-01");
+        let previous = transaction_of(&token, &earlier)["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_statements_by_id_close_post,
+                &routed(&token, &previous)
+            )
+            .status
+        );
+        // A cycle after the invoice's, closed for as much: the payment does not settle it, and
+        // a late line skips it. A plan's last installment reaches it.
+        let plan = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "300", "installmentCount": 3, "purchasedOn": "2026-12-17"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, plan.status, "{}", plan.body);
+        let later = body_of(&plan)["data"]["installments"][2]["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!("2027-02-06", statement_of(&token, &later)["periodStart"]);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_statements_by_id_close_post,
+                &routed(&token, &later)
+            )
+            .status
+        );
+
+        let job = invoice_imported(&token, &card, &invoice::tests::fixture());
+
+        assert_eq!((3, 8, 8, 0, 0), counts(&job), "{job}");
+        assert_eq!(
+            (4, "2026-12-14", "2027-01-12", Value::Null),
+            (
+                job["sourceType"].as_i64().unwrap(),
+                job["periodStart"].as_str().unwrap(),
+                job["periodEnd"].as_str().unwrap(),
+                job["failureReason"].clone()
+            )
+        );
+        let records = records_of(&token, &job);
+        assert_eq!(
+            "nubank:20270112:0001:B2B6BF4B51DCACD46A5F3E20935F9386",
+            records[0]["externalId"]
+        );
+        assert_eq!(
+            "nubank:20270112:0008:E1B048FE8B9DDEDB09B9A7CBD55D20C2",
+            records[7]["externalId"]
+        );
+        let raw: Value = serde_json::from_str(records[0]["rawPayload"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            ("Nubank credit card invoice", "1234", "Purchase"),
+            (
+                raw["layout"].as_str().unwrap(),
+                raw["maskedCardNumber"].as_str().unwrap(),
+                raw["kind"].as_str().unwrap()
+            )
+        );
+        let transactions: Vec<Value> = records
+            .iter()
+            .map(|record| transaction_of(&token, record["transactionId"].as_str().unwrap()))
+            .collect();
+        let shape = |transaction: &Value| {
+            (
+                transaction["direction"].as_i64().unwrap(),
+                transaction["amount"].as_str().unwrap().to_owned(),
+                transaction["occurredOn"].as_str().unwrap().to_owned(),
+                transaction["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        };
+        assert_eq!(
+            vec![
+                (
+                    1,
+                    "100".to_owned(),
+                    "2026-12-20".to_owned(),
+                    "Mercado exemplo".to_owned()
+                ),
+                (
+                    1,
+                    "50".to_owned(),
+                    "2026-12-28".to_owned(),
+                    "Curso exemplo".to_owned()
+                ),
+                (
+                    1,
+                    "20".to_owned(),
+                    "2027-01-03".to_owned(),
+                    "Loja exterior".to_owned()
+                ),
+                (
+                    1,
+                    "6".to_owned(),
+                    "2027-01-03".to_owned(),
+                    "IOF de \"Loja exterior\"".to_owned()
+                ),
+                (
+                    2,
+                    "1".to_owned(),
+                    "2027-01-04".to_owned(),
+                    "IOF de volta de \"Loja exterior\"".to_owned()
+                ),
+                (
+                    2,
+                    "5".to_owned(),
+                    "2027-01-04".to_owned(),
+                    "Estorno de \"Mercado exemplo\"".to_owned()
+                ),
+                (
+                    2,
+                    "10".to_owned(),
+                    "2027-01-05".to_owned(),
+                    "Credito de confianca".to_owned()
+                ),
+                (
+                    2,
+                    "100".to_owned(),
+                    "2027-01-05".to_owned(),
+                    "Pagamento em 05 JAN".to_owned()
+                ),
+            ],
+            transactions.iter().map(shape).collect::<Vec<_>>()
+        );
+        for transaction in &transactions {
+            assert_eq!(
+                (4, true, "Uncategorized"),
+                (
+                    transaction["sourceType"].as_i64().unwrap(),
+                    transaction["isReconciled"].as_bool().unwrap(),
+                    transaction["categoryName"].as_str().unwrap()
+                ),
+                "{transaction}"
+            );
+        }
+        let statement = transactions[0]["statementId"].as_str().unwrap().to_owned();
+        assert_ne!(previous, statement);
+        for transaction in &transactions[..7] {
+            assert_eq!(
+                (statement.as_str(), false),
+                (
+                    transaction["statementId"].as_str().unwrap(),
+                    transaction["isLateArriving"].as_bool().unwrap_or(false)
+                )
+            );
+        }
+        // The payment is on the card but on no statement: it settles the previous one.
+        assert!(transactions[7]["statementId"].is_null());
+        let settled = statement_of(&token, &previous);
+        assert_eq!(
+            ("Settled", transactions[7]["id"].clone()),
+            (
+                settled["status"].as_str().unwrap(),
+                settled["settlementTransactionId"].clone()
+            )
+        );
+        assert_eq!("Closed", statement_of(&token, &later)["status"]);
+        let invoice = statement_of(&token, &statement);
+        assert_eq!(
+            serde_json::json!([
+                "2026-12-14",
+                "2027-01-12",
+                "2027-01-12",
+                "2027-02-10",
+                "100",
+                "100",
+                "5",
+                "-10",
+                "Closed"
+            ]),
+            serde_json::json!([
+                invoice["periodStart"],
+                invoice["periodEnd"],
+                invoice["closingDate"],
+                invoice["dueDate"],
+                invoice["previousBalance"],
+                invoice["paymentsReceived"],
+                invoice["foreignTaxTotal"],
+                invoice["otherEntries"],
+                invoice["status"]
+            ])
+        );
+        // The foreign purchase keeps its original amount and rate.
+        assert_eq!(
+            serde_json::json!(["4", "USD", "5", "2027-01-03"]),
+            serde_json::json!([
+                transactions[2]["originalAmount"],
+                transactions[2]["originalCurrencyCode"],
+                transactions[2]["appliedRate"],
+                transactions[2]["rateDate"]
+            ])
+        );
+        // The second installment of six starts a plan bought a month before it.
+        assert_eq!(2, transactions[1]["installmentNumber"]);
+        let plan = call(
+            fortuna_api_installment_plans_by_id_get,
+            &routed(
+                &token,
+                transactions[1]["installmentPlanId"].as_str().unwrap(),
+            ),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, plan.status, "{}", plan.body);
+        let plan = body_of(&plan)["data"].clone();
+        assert_eq!(
+            serde_json::json!(["300", 6, "2026-11-28"]),
+            serde_json::json!([
+                plan["totalAmount"],
+                plan["installmentCount"],
+                plan["purchasedOn"]
+            ])
+        );
+
+        // The same invoice again: every line is a duplicate.
+        let again = invoice_imported(&token, &card, &invoice::tests::fixture());
+        assert_eq!((3, 8, 0, 8, 0), counts(&again));
+        assert!(
+            records_of(&token, &again)
+                .iter()
+                .all(|record| record["transactionId"].is_null())
+        );
+
+        // Once its statement is settled, a new line of the invoice arrives late on the card's
+        // next open cycle that has no statement yet, which the summary leaves alone.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            settle(
+                &token,
+                &statement,
+                serde_json::json!({"financialAccountId": wallet, "amount": "155",
+                    "paymentDate": "2026-12-18"})
+            )
+            .status
+        );
+        let mut late = invoice::tests::fixture();
+        late.insert(13, "29 DEZ Padaria R$ 7,00");
+        late[10] = "Total a pagar R$ 167,00";
+        late[5] = "Total de compras de todos os cartões, 14 DEZ a 12 JAN R$ 172,00";
+        let late_job = invoice_imported(&token, &card, &late);
+        // The lines before the new one keep their sequence, so they are duplicates; the ones
+        // after it are numbered anew.
+        assert_eq!((3, 9, 7, 2, 0), counts(&late_job), "{late_job}");
+        let bakery = records_of(&token, &late_job)
+            .iter()
+            .filter_map(|record| record["transactionId"].as_str())
+            .map(|id| transaction_of(&token, id))
+            .find(|transaction| transaction["description"] == "Padaria")
+            .unwrap();
+        assert_eq!(true, bakery["isLateArriving"]);
+        let next = statement_of(&token, bakery["statementId"].as_str().unwrap());
+        assert_eq!(
+            serde_json::json!(["2027-03-06", "Open", "0"]),
+            serde_json::json!([next["periodStart"], next["status"], next["previousBalance"]])
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_statements_that_do_not_match_the_payment_when_imported_then_they_are_left_alone() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let everyday = test_category(&token);
+        // A sub-category named alike is not where unknown lines go.
+        let nested = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Uncategorized", "parentId": everyday}),
+        );
+        let mut lines = invoice::tests::fixture();
+        lines[19] = "05 JAN Crédito de confiança Parcela 1/3 −R$ 10,00";
+        // One card's previous statement is still open; the other's owes less than was paid.
+        for (amount, close) in [("100", false), ("90", true)] {
+            let card = create_card(&token, "BRL");
+            let earlier = charge(&token, &card, &everyday, 1, amount, "2026-12-01");
+            let previous = transaction_of(&token, &earlier)["statementId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            if close {
+                assert_eq!(
+                    FORTUNA_STATUS_OK,
+                    call(
+                        fortuna_api_statements_by_id_close_post,
+                        &routed(&token, &previous)
+                    )
+                    .status
+                );
+            }
+
+            // The other card's lines are no duplicates of these.
+            let job = invoice_imported(&token, &card, &lines);
+
+            assert_eq!((3, 8, 8, 0, 0), counts(&job), "{job}");
+            assert_eq!(
+                (if close { "Closed" } else { "Open" }, Value::Null),
+                (
+                    statement_of(&token, &previous)["status"].as_str().unwrap(),
+                    statement_of(&token, &previous)["settlementTransactionId"].clone()
+                )
+            );
+            let transactions: Vec<Value> = records_of(&token, &job)
+                .iter()
+                .map(|record| transaction_of(&token, record["transactionId"].as_str().unwrap()))
+                .collect();
+            assert!(transactions.iter().all(|transaction| {
+                transaction["categoryId"] != nested.as_str()
+                    && transaction["categoryName"] == "Uncategorized"
+            }));
+            // An earning in installments is no installment purchase.
+            assert_eq!(
+                ("Credito de confianca", Value::Null, Value::Null),
+                (
+                    transactions[6]["description"].as_str().unwrap(),
+                    transactions[6]["installmentPlanId"].clone(),
+                    transactions[6]["installmentNumber"].clone()
+                )
+            );
+        }
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_invalid_or_unusable_invoices_when_imported_then_they_are_refused_or_fail_keeping_nothing()
+     {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let refused = |body: Value| {
+            let response = pdf_import(&token, body);
+            (response.status, body_of(&response)["errors"].clone())
+        };
+        let content = invoice_pdf(&invoice::tests::fixture());
+        let too_large = [b"%PDF-".as_slice(), &vec![b' '; 20 * 1024 * 1024]].concat();
+        for (body, errors) in [
+            (
+                serde_json::json!({}),
+                serde_json::json!([
+                    "CreditCardId is required.",
+                    "A PDF invoice file is required."
+                ]),
+            ),
+            (
+                pdf_body(&card, &too_large),
+                serde_json::json!(["The PDF invoice exceeds the configured size limit."]),
+            ),
+            (
+                pdf_body(&card, b"PK\x03\x04 not a pdf"),
+                serde_json::json!(["The file is not a readable PDF."]),
+            ),
+            (
+                serde_json::json!({"creditCardId": card, "content": "%%%"}),
+                serde_json::json!(["The file is not a readable PDF."]),
+            ),
+            (
+                serde_json::json!({"creditCardId": card, "fileName": "f".repeat(301),
+                    "content": STANDARD.encode(&content)}),
+                serde_json::json!(["The PDF invoice file name cannot exceed 300 characters."]),
+            ),
+            (
+                pdf_body(&Uuid::new_v4().to_string(), &content),
+                serde_json::json!(["The target credit card was not found."]),
+            ),
+        ] {
+            let (status, found) = refused(body);
+            assert_eq!(errors, found);
+            assert!(
+                matches!(
+                    status,
+                    FORTUNA_STATUS_BAD_REQUEST | FORTUNA_STATUS_NOT_FOUND
+                ),
+                "{status}"
+            );
+        }
+
+        // An invoice that cannot be used fails its job with the reason and keeps nothing.
+        let failure = |lines: &[&str]| {
+            let job = invoice_imported(&token, &card, lines);
+            assert_eq!((4, 0, 0, 0, 0), counts(&job), "{job}");
+            job["failureReason"].as_str().unwrap().to_owned()
+        };
+        let edited = |edit: &dyn Fn(&mut Vec<&'static str>)| {
+            let mut lines = invoice::tests::fixture();
+            edit(&mut lines);
+            lines
+        };
+        assert_eq!(
+            "The PDF layout was not recognized. Supported layouts: Nubank credit card invoice.",
+            failure(&["Another bank", "STATEMENT"])
+        );
+        assert_eq!(
+            "The invoice summary does not reconcile with its previous balance, payments and charges.",
+            failure(&edited(&|lines| {
+                lines[5] = "Total de compras de todos os cartões, 14 DEZ a 12 JAN R$ 166,00";
+            }))
+        );
+        assert_eq!(
+            "The invoice due date must fall after the end of its billing period.",
+            failure(&edited(&|lines| {
+                lines[1] = "FATURA 12 JAN 2027 EMISSÃO E ENVIO 01 FEV 2027";
+            }))
+        );
+        assert_eq!(
+            "The invoice contains an unsupported currency 'XYZ'.",
+            failure(&edited(&|lines| {
+                lines[14] = "BRL 20,00 = XYZ 4,00";
+                lines[15] = "Conversão: BRL 5,00 = XYZ 1 = R$ 5,00";
+            }))
+        );
+        assert_eq!(
+            "The invoice contains a line with a zero amount.",
+            failure(&edited(&|lines| lines.insert(13, "29 DEZ Brinde R$ 0,00")))
+        );
+        let blank = invoice::tests::pdf(&[Vec::new()]);
+        let response = pdf_import(&token, pdf_body(&card, &blank));
+        let job = finished_job(
+            &token,
+            body_of(&response)["data"]["importJobId"].as_str().unwrap(),
+        )["data"]
+            .clone();
+        assert_eq!(
+            "The PDF has no text layer; OCR is not supported.",
+            job["failureReason"]
+        );
+        let kept = |resource: &str| {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM native_offline_record WHERE resource = ?1",
+                    params![resource],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            (0, 0, 0),
+            (
+                kept("transactions"),
+                kept("statements"),
+                kept("imported-records")
+            )
+        );
+
+        // A failed import retries with its kept file, and fails again for the same reason.
+        let job_route = serde_json::json!({"token": token, "route": {"id": job["id"]}}).to_string();
+        let retried = call(fortuna_api_import_jobs_by_id_retry_post, &job_route);
+        assert_eq!(FORTUNA_STATUS_ACCEPTED, retried.status, "{}", retried.body);
+        assert_eq!(4, body_of(&retried)["data"]["sourceType"]);
+        let again = finished_job(&token, job["id"].as_str().unwrap())["data"].clone();
+        assert_eq!(
+            (4, "The PDF has no text layer; OCR is not supported."),
+            (
+                again["status"].as_i64().unwrap(),
+                again["failureReason"].as_str().unwrap()
+            )
+        );
+
+        // A card deleted while the job waited fails it with the reason.
+        let connection = Connection::open(&path).unwrap();
+        let user_id: String = connection
+            .query_row("SELECT public_id FROM native_user_profile", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let job_id = Uuid::new_v4();
+        connection
+            .execute(
+                "INSERT INTO native_operation_job(public_id, user_id, kind, status, progress,
+                     request_json, created_at, updated_at)
+                 VALUES (?1, ?2, '/api/imports/pdf', 1, 0, ?3, '2026-03-01T00:00:00.0000000Z',
+                     '2026-03-01T00:00:00.0000000Z')",
+                params![
+                    job_id.to_string(),
+                    user_id,
+                    serde_json::json!({"creditCardId": card, "fileName": "fatura.pdf"}).to_string()
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO native_import_file(job_id, content) VALUES (?1, ?2)",
+                params![job_id.to_string(), content],
+            )
+            .unwrap();
+        let card_route = routed(&token, &card);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_credit_cards_by_id_delete, &card_route).status
+        );
+        import::process(
+            &current_core().unwrap().store,
+            Uuid::parse_str(&user_id).unwrap(),
+            job_id,
+        );
+        assert_eq!(
+            "The target credit card was deleted or removed while the import ran.",
+            finished_job(&token, &job_id.to_string())["data"]["failureReason"]
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_CONFLICT,
+                serde_json::json!(["The target credit card is deleted."])
+            ),
+            refused(pdf_body(&card, &content))
+        );
         stop();
         let _ = std::fs::remove_file(path);
     }
