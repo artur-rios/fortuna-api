@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -353,6 +354,53 @@ public sealed class ExcelImportTests : IAsyncLifetime
             item.FinancialAccount!.PublicId == accountId)).Amount);
     }
 
+    [FunctionalFact]
+    public async Task GivenTextAmounts_WhenProcessedInTheInvariantCulture_ThenACommaIsTheDecimalSeparator()
+    {
+        // Production runs in the invariant culture, where a typed read of the text "12,50" gave
+        // 1250 and the text "10/01/2026" an Excel serial.
+        var culture = CultureInfo.CurrentCulture;
+        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+        try
+        {
+            var subject = Guid.NewGuid();
+            var accountId = await SeedAccountAsync(subject);
+            await using var factory = CreateFactory();
+            using var client = factory.CreateClient();
+            Authorize(client, subject, HeimdallRoles.User);
+            var workbook = Workbook(sheet =>
+            {
+                Headers(sheet);
+                Row(sheet, 2, new DateTime(2026, 9, 1), "12,50", "expense", "Comma", "Food", "a");
+                Row(sheet, 3, new DateTime(2026, 9, 2), "0,5", "expense", "Half", "Food", "b");
+                Row(sheet, 4, new DateTime(2026, 9, 3), "1.234,56", "expense", "Grouped", "Food", "c");
+                Row(sheet, 5, new DateTime(2026, 9, 4), "10/01/2026", "expense", "Date", "Food", "d");
+            });
+
+            var response = await ImportAsync(client, accountId, workbook, createCategories: true);
+            var jobId = (await response.Content.ReadFromJsonAsync<ImportEnvelope>())!.Data!.ImportJobId;
+            await ProcessNextAsync(factory);
+
+            await using var context = CreateContext();
+            var job = await context.ImportJobs.SingleAsync(item => item.PublicId == jobId);
+            Assert.Equal((3, 0, 1), (job.ImportedCount, job.DuplicateCount, job.RejectedCount));
+            var amounts = await context.FinancialTransactions
+                .Where(item => item.FinancialAccount!.PublicId == accountId)
+                .OrderBy(item => item.OccurredOn)
+                .Select(item => item.Amount)
+                .ToArrayAsync();
+            Assert.Equal(new[] { 12.50m, 0.5m, 1234.56m }, amounts);
+            Assert.Equal(ExcelImportMessages.RowAmountInvalid, (await context.ImportedRecords
+                .SingleAsync(item =>
+                    item.ImportJob.PublicId == jobId && item.Outcome == ImportedRecordOutcome.Rejected))
+                .RejectionReason);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = culture;
+        }
+    }
+
     public async ValueTask InitializeAsync() => await database.StartAsync();
 
     public async ValueTask DisposeAsync() => await database.DisposeAsync();
@@ -491,7 +539,7 @@ public sealed class ExcelImportTests : IAsyncLifetime
         IXLWorksheet sheet,
         int row,
         object date,
-        decimal amount,
+        object amount,
         string direction,
         string memo,
         string category,
@@ -506,7 +554,7 @@ public sealed class ExcelImportTests : IAsyncLifetime
             sheet.Cell(row, 1).Value = date.ToString();
         }
 
-        sheet.Cell(row, 2).Value = amount;
+        sheet.Cell(row, 2).Value = amount is decimal number ? number : amount.ToString();
         sheet.Cell(row, 3).Value = direction;
         sheet.Cell(row, 4).Value = memo;
         sheet.Cell(row, 5).Value = category;
