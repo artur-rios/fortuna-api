@@ -30,6 +30,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Recurring rules answer their next five `nextOccurrences`,** counted from `startsOn` and stopping at
     `endsOn`.
   - **`fortuna_shutdown` waits** for the personal-archive workers it started, so none outlives the core.
+  - **Transaction search (`GET /api/transactions`) applies its filters and sorting**, with the HTTP validator's
+    messages. Its totals are summed by currency and converted to the display currency at `FigureDate`, with
+    `missingRates` and the partial-conversion message when a rate is missing. A transaction recorded without a
+    currency answers its account's or card's, and one whose category, account or card is deleted is hidden with
+    it.
 
 ## [4.4.1] - 2026-12-18
 

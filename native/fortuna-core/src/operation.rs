@@ -18,6 +18,7 @@ use zeroize::Zeroize;
 use super::classification::{self, CounterpartyLink, CounterpartyRename};
 use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
 use super::recurrence;
+use super::search;
 use super::validation;
 use super::{
     AUTHENTICATED, AuthenticateRequest, Core, DataOutput, FORTUNA_STATUS_ACCEPTED,
@@ -624,6 +625,9 @@ fn execute_record_operation(
     let id = route_uuid(request, "id");
     let include_deleted = query_bool(request, "includeDeleted");
 
+    if operation.method == "GET" && operation.path == "/api/transactions" {
+        return search::search_transactions(core, request, user_id);
+    }
     if operation.method == "GET" && !operation.path.contains("{id}") {
         // DeletedOnly, as the HTTP host offers it on these two lists, narrows to the
         // soft-deleted records whatever IncludeDeleted says.
@@ -1305,6 +1309,14 @@ fn route_uuid(request: &OperationRequest, name: &str) -> Option<Uuid> {
     route_string(request, name).and_then(|value| Uuid::parse_str(&value).ok())
 }
 
+/// The query value `name` carries, under its own name or with a lower-case first letter.
+pub(crate) fn query_value<'a>(request: &'a OperationRequest, name: &str) -> Option<&'a Value> {
+    request
+        .query
+        .get(name)
+        .or_else(|| request.query.get(&lower_first(name)))
+}
+
 fn query_bool(request: &OperationRequest, name: &str) -> bool {
     request
         .query
@@ -1478,7 +1490,7 @@ const REFERENCE_NAMES: &[(&str, &str, &str)] = &[
 /// Fills the names of the records each of `records` references and, for a recurring rule, its
 /// next occurrences (#201). Only transactions and recurring rules carry them; the response schema
 /// drops any field it does not list.
-fn with_reference_names(
+pub(crate) fn with_reference_names(
     core: &Core,
     user_id: Uuid,
     resource: &str,
@@ -1507,6 +1519,37 @@ fn with_reference_names(
                 .unwrap_or(Value::Null);
             if let Some(object) = record.as_object_mut() {
                 object.insert((*name_field).to_owned(), name);
+            }
+        }
+    }
+    if resource == "transactions" {
+        // As the HTTP host: a transaction is in its holding's currency unless it named one.
+        let mut currencies = HashMap::new();
+        for holding in ["accounts", "credit-cards"] {
+            for record in core.store.list_records(user_id, holding, true)? {
+                if let (Some(id), Some(code)) =
+                    (record["id"].as_str(), record["currencyCode"].as_str())
+                {
+                    currencies.insert(id.to_lowercase(), code.trim().to_ascii_uppercase());
+                }
+            }
+        }
+        for record in records.iter_mut() {
+            let named = record["currencyCode"]
+                .as_str()
+                .map(|code| code.trim().to_ascii_uppercase())
+                .filter(|code| !code.is_empty());
+            let code = named.or_else(|| {
+                ["financialAccountId", "creditCardId"]
+                    .iter()
+                    .find_map(|field| {
+                        record[*field]
+                            .as_str()
+                            .and_then(|id| currencies.get(&id.to_lowercase()).cloned())
+                    })
+            });
+            if let (Some(code), Some(object)) = (code, record.as_object_mut()) {
+                object.insert("currencyCode".to_owned(), Value::String(code));
             }
         }
     }
@@ -1638,13 +1681,13 @@ fn decimal_number(value: Decimal) -> Number {
     Number::from_str(&value.normalize().to_string()).expect("decimal is a JSON number")
 }
 
-fn currency_supported(code: &str) -> bool {
+pub(crate) fn currency_supported(code: &str) -> bool {
     supported_currencies()
         .iter()
         .any(|currency| currency["code"].as_str() == Some(code))
 }
 
-fn currency_minor_units(code: &str) -> u32 {
+pub(crate) fn currency_minor_units(code: &str) -> u32 {
     supported_currencies()
         .iter()
         .find(|currency| currency["code"].as_str() == Some(code))
@@ -1850,31 +1893,6 @@ fn list_result(
             serde_json::json!({"tags": records}),
             message,
         ),
-        "/api/transactions" => {
-            let page = match Page::from_request(request) {
-                Ok(page) => page,
-                Err(error) => return failure(FORTUNA_STATUS_BAD_REQUEST, error),
-            };
-            let total_items = records.len();
-            success(
-                FORTUNA_STATUS_OK,
-                serde_json::json!({
-                    "items": page.slice(records),
-                    "pageNumber": page.number,
-                    "pageSize": page.size,
-                    "totalItems": total_items,
-                    "totalPages": page.total_pages(total_items),
-                    "totals": {
-                        "byCurrency": [],
-                        "displayCurrencyCode": null,
-                        "displayEarning": null,
-                        "displayExpense": null,
-                        "displayNet": null,
-                    },
-                }),
-                message,
-            )
-        }
         _ => paginated(records, request, &message),
     }
 }
