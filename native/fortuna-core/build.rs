@@ -147,14 +147,12 @@ fn exclusion_reason(_method: &str, path: &str) -> Option<&'static str> {
 fn not_implemented_reason(method: &str, path: &str) -> Option<&'static str> {
     const IMPORTS: &str = "File ingestion is not implemented by the native core: it has no workbook or PDF statement parser, so an offline import would not be processed.";
     const EXPORTS: &str = "Data-set exports are not implemented by the native core; the personal data archive (POST /api/me/data-export) is available offline.";
-    const REPORTS: &str = "Table reports are not computed by the native core.";
     const RECONCILIATION: &str =
         "Reconciliation needs imported records, which the native core does not create.";
     match (method, path) {
         ("post", "/api/imports/excel" | "/api/imports/pdf") => Some(IMPORTS),
         ("post", "/api/import-jobs/{id}/retry") => Some(IMPORTS),
         ("post", "/api/exports") => Some(EXPORTS),
-        ("post", "/api/reports/table") => Some(REPORTS),
         ("post", "/api/transactions/{id}/reconcile") => Some(RECONCILIATION),
         _ => None,
     }

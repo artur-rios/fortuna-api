@@ -719,6 +719,14 @@ pub(crate) fn amount_due(
     records: &RecordTransaction<'_>,
     statement: &Value,
 ) -> Result<Decimal, StoreError> {
+    Ok(figures(records, statement)?.1)
+}
+
+/// The statement's purchase total, from its live charges, and its amount due.
+pub(crate) fn figures(
+    records: &RecordTransaction<'_>,
+    statement: &Value,
+) -> Result<(Decimal, Decimal), StoreError> {
     let id = record_id(statement).ok_or(StoreError)?;
     let charges: Vec<Value> = records
         .records(TRANSACTIONS, false)?
@@ -726,10 +734,14 @@ pub(crate) fn amount_due(
         .filter(|transaction| uuid(&transaction["statementId"]) == Some(id))
         .collect();
     let decimal = |name: &str| value_decimal(&statement[name]).unwrap_or_default();
-    Ok(decimal("previousBalance") - decimal("paymentsReceived")
-        + purchase_total(&charges)
-        + decimal("foreignTaxTotal")
-        + decimal("otherEntries"))
+    let purchases = purchase_total(&charges);
+    Ok((
+        purchases,
+        decimal("previousBalance") - decimal("paymentsReceived")
+            + purchases
+            + decimal("foreignTaxTotal")
+            + decimal("otherEntries"),
+    ))
 }
 
 /// The live statement `id` and its live card.

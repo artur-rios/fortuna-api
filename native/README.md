@@ -68,7 +68,7 @@ HTTP-host health routes are not exported at all.
 
 ### Exported but not implemented offline
 
-Every eligible route has an export, so the ABI stays stable, but 6 of them are not implemented by the
+Every eligible route has an export, so the ABI stays stable, but 5 of them are not implemented by the
 native core. Each answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
 error names the route and the reason, before and after initialization alike, and does no work: no job
 is queued, no record is stored. `fortuna_capabilities` lists them under `notImplemented` (same fields
@@ -79,7 +79,6 @@ available offline without calling them. The generated header lists them too.
 | --- | --- |
 | `POST /api/imports/excel`, `POST /api/imports/pdf`, `POST /api/import-jobs/{id}/retry` | No workbook or PDF statement parser exists natively, so an import would not be processed |
 | `POST /api/exports` | No data-set export renderer exists natively; the personal data archive is available |
-| `POST /api/reports/table` | Table reports are not computed natively |
 | `POST /api/transactions/{id}/reconcile` | Needs imported records, which the native core does not create |
 
 Earlier versions answered these with a success while doing nothing: imports and exports returned
@@ -107,6 +106,28 @@ transfer cascade of the HTTP host's transaction store, with its validation messa
   leg and the transfer. A transfer left half-deleted is deleted whole.
 - A leg's update may change only its description, category and tags (`400` otherwise).
 - A transfer whose destination is a statement pays it, as settling the statement does (below).
+
+### Table reports ported from the HTTP API
+
+`POST /api/reports/table` (UC-67) follows the HTTP host's validator, query handler and
+`EfTableReportReader`:
+
+- **Record sets:** the same 18, with the same columns and joins and the same live rules. A
+  transaction's account, card and category must be live, and a statement's card, a movement's
+  investment and an attachment's transaction too.
+- **Filters:** each column type takes the reader's operators (`eq`, `ne`, `gt`, `gte`, `lt`,
+  `lte`, `contains`, `startsWith`, `endsWith`). Values are parsed as the reader parses them. Text
+  patterns ignore case, and a null cell matches no filter.
+- **Sorts:** the requested sorts, else the set's default order, then the id. Nulls sort last
+  ascending and first descending, as in PostgreSQL. Text compares case-insensitively, then
+  ordinally, where PostgreSQL applies its collation.
+- **Totals:**
+  - Integer and plain decimal columns are summed.
+  - Money columns are summed per currency and figure date, each converted to the display
+    currency. Balances and limits have no date and convert at today's rate.
+  - A set with no matching rows has no totals.
+- **Statement figures:** a statement's purchase total and amount due come from its live charges,
+  as the statement routes compute them.
 
 ### Aggregation and drill-down ported from the HTTP API
 

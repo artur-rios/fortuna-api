@@ -37,6 +37,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     each assigned to its cycle's statement, converted at the purchase date's rate when needed.
   - **Whole plans:** an installment is deleted, restored or erased only with its plan, and keeps its
     amount, direction and date.
+- The native core (offline mode) queries records as a table as the HTTP API does (UC-67, #200):
+  `POST /api/reports/table` no longer answers `501`.
 - The native core (offline mode) aggregates transactions for charts and drills into their buckets as
   the HTTP API does (UC-68, UC-69, #200). `GET /api/reports/aggregate` and
   `GET /api/reports/drill-down` no longer answer `501`.

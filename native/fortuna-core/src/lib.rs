@@ -29,6 +29,7 @@ mod projection;
 mod recurrence;
 mod search;
 mod statement;
+mod table;
 mod transfer;
 mod validation;
 
@@ -1204,7 +1205,7 @@ mod tests {
         // Every eligible route is exported; the ones the core does not implement are reported
         // as such instead of as available operations.
         assert_eq!(116, operations.len() + not_implemented.len());
-        assert_eq!(110, operations.len());
+        assert_eq!(111, operations.len());
         assert!(!operations.iter().any(|operation| {
             operation["method"] == "POST" && operation["path"] == "/api/imports/excel"
         }));
@@ -1581,17 +1582,17 @@ mod tests {
             &serde_json::json!({"token":token,"body":{"fileName":"records.xlsx","content":"AA=="}})
                 .to_string(),
         );
-        // Imports and reports are not implemented offline and say so rather than pretending.
+        // Imports and exports are not implemented offline and say so rather than pretending.
         assert_eq!(
             FORTUNA_STATUS_NOT_IMPLEMENTED, import.status,
             "{}",
             import.body
         );
-        let report = call(
-            fortuna_api_reports_table_post,
+        let export = call(
+            fortuna_api_exports_post,
             &serde_json::json!({"token":token,"body":{"dataSet":1}}).to_string(),
         );
-        assert_eq!(FORTUNA_STATUS_NOT_IMPLEMENTED, report.status);
+        assert_eq!(FORTUNA_STATUS_NOT_IMPLEMENTED, export.status);
         stop();
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
     }
@@ -2856,10 +2857,6 @@ mod tests {
                 fortuna_api_import_jobs_by_id_retry_post,
             ),
             ("fortuna_api_exports_post", fortuna_api_exports_post),
-            (
-                "fortuna_api_reports_table_post",
-                fortuna_api_reports_table_post,
-            ),
             (
                 "fortuna_api_transactions_by_id_reconcile_post",
                 fortuna_api_transactions_by_id_reconcile_post,
@@ -7350,6 +7347,455 @@ mod tests {
                 "PageSize must be at least 1."
             ]),
             body_of(&checked)["errors"]
+        );
+
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Table report (UC-67, #200)
+
+    fn table(token: &str, body: Value) -> Response {
+        call(
+            fortuna_api_reports_table_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        )
+    }
+
+    fn tabled(token: &str, body: Value) -> Value {
+        let response = table(token, body);
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        body_of(&response)
+    }
+
+    fn column_of(report: &Value, column: &str) -> Vec<Value> {
+        report["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[column].clone())
+            .collect()
+    }
+
+    #[test]
+    fn given_records_when_queried_as_a_table_then_rows_filter_sort_page_and_total() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let ledger = aggregation_ledger(&token);
+        let expenses = |extra: Value| {
+            let mut body = serde_json::json!({"recordSet": "Transactions",
+                "columns": ["categoryName", "amount", "direction", "occurredOn", "currencyCode"],
+                "filters": [{"field": "direction", "operator": "eq", "value": "expense"},
+                    {"field": "amount", "operator": "gte", "value": "50"}],
+                "sorts": []});
+            for (field, value) in extra.as_object().unwrap() {
+                body[field] = value.clone();
+            }
+            tabled(&token, body)
+        };
+
+        // Live rows, newest first by default, with every selected column, and a money total
+        // converted per currency and date.
+        let report = expenses(serde_json::json!({}));
+        assert_eq!(
+            "The table was retrieved successfully.",
+            report["messages"][0]
+        );
+        let data = &report["data"];
+        assert_eq!("transactions", data["recordSet"]);
+        assert_eq!(
+            serde_json::json!([
+                {"name": "categoryName", "type": 2, "isNumeric": false, "currencyColumn": null},
+                {"name": "amount", "type": 4, "isNumeric": true, "currencyColumn": "currencyCode"},
+                {"name": "direction", "type": 8, "isNumeric": false, "currencyColumn": null},
+                {"name": "occurredOn", "type": 6, "isNumeric": false, "currencyColumn": null},
+                {"name": "currencyCode", "type": 2, "isNumeric": false, "currencyColumn": null}
+            ]),
+            data["columns"]
+        );
+        assert_eq!(
+            serde_json::json!({"categoryName": "Rent", "amount": "300", "direction": "Expense",
+                "occurredOn": "2026-02-05", "currencyCode": "BRL"}),
+            data["rows"][0]
+        );
+        assert_eq!(
+            vec!["Rent", "Food", "Groceries"],
+            column_of(&report, "categoryName")
+        );
+        assert_eq!(
+            (3, 1, 100),
+            (
+                data["totalCount"].as_i64().unwrap(),
+                data["pageNumber"].as_i64().unwrap(),
+                data["pageSize"].as_i64().unwrap()
+            )
+        );
+        let total = &data["totals"][0];
+        assert_eq!(
+            ("amount", "BRL", "450", true),
+            (
+                total["column"].as_str().unwrap(),
+                total["currencyCode"].as_str().unwrap(),
+                total["value"].as_str().unwrap(),
+                total["isFullyConverted"].as_bool().unwrap()
+            )
+        );
+        assert_eq!(
+            vec!["2026-01-10", "2026-01-20", "2026-02-05"],
+            total["conversions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|conversion| conversion["figureDate"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+
+        // Sorts, then pages.
+        let first = expenses(serde_json::json!({"sorts": [{"field": "AMOUNT"}], "pageSize": 2}));
+        assert_eq!(vec!["50", "100"], column_of(&first, "amount"));
+        assert_eq!(3, first["data"]["totalCount"]);
+        let second = expenses(
+            serde_json::json!({"sorts": [{"field": "amount"}], "pageSize": 2,
+            "pageNumber": 2}),
+        );
+        assert_eq!(vec!["300"], column_of(&second, "amount"));
+        let descending = expenses(serde_json::json!({"sorts":
+            [{"field": "categoryName", "descending": true}]}));
+        assert_eq!(
+            vec!["Rent", "Groceries", "Food"],
+            column_of(&descending, "categoryName")
+        );
+
+        // Nulls sort last ascending and first descending; ties fall back to the id; a null
+        // matches no filter, not even "not equal".
+        let by_counterparty = |descending: bool| {
+            column_of(
+                &expenses(
+                    serde_json::json!({"columns": ["categoryName", "counterpartyName"],
+                    "sorts": [{"field": "counterpartyName", "descending": descending}]}),
+                ),
+                "counterpartyName",
+            )
+        };
+        assert_eq!(
+            vec![Value::from("Market"), Value::Null, Value::Null],
+            by_counterparty(false)
+        );
+        assert_eq!(
+            vec![Value::Null, Value::Null, Value::from("Market")],
+            by_counterparty(true)
+        );
+        let tied = column_of(
+            &expenses(serde_json::json!({"columns": ["id"],
+                "sorts": [{"field": "direction"}]})),
+            "id",
+        );
+        let mut ascending = tied.clone();
+        ascending.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+        assert_eq!(ascending, tied);
+        assert_eq!(
+            0,
+            expenses(serde_json::json!({"filters": [
+                {"field": "counterpartyName", "operator": "ne", "value": "Market"}]}))["data"]["totalCount"]
+        );
+        assert_eq!(
+            1,
+            expenses(serde_json::json!({"filters": [
+                {"field": "counterpartyName", "operator": "contains", "value": ""}]}))["data"]["totalCount"]
+        );
+
+        // Text filters: case-insensitive patterns, exact equality.
+        let names = |operator: &str, value: &str| {
+            column_of(
+                &expenses(serde_json::json!({"filters": [
+                    {"field": "direction", "operator": "eq", "value": "Expense"},
+                    {"field": "amount", "operator": "gte", "value": "50"},
+                    {"field": "categoryName", "operator": operator, "value": value}]})),
+                "categoryName",
+            )
+        };
+        assert_eq!(vec!["Groceries"], names("contains", "OCER"));
+        assert_eq!(vec!["Rent"], names("startsWith", "re"));
+        assert_eq!(vec!["Food"], names("endswith", "OD"));
+        assert_eq!(Vec::<Value>::new(), names("eq", "food"));
+        assert_eq!(vec!["Food", "Groceries"], names("ne", "Rent"));
+
+        // Other currencies convert at the figure's date; without a rate, the total is empty.
+        let dollars = tabled(
+            &token,
+            serde_json::json!({"recordSet": "transactions", "columns": ["amount"],
+                "filters": [{"field": "currencyCode", "operator": "eq", "value": "USD"}],
+                "sorts": []}),
+        );
+        assert_eq!(
+            serde_json::json!([{"amount": "10"}]),
+            dollars["data"]["rows"]
+        );
+        let conversion = &dollars["data"]["totals"][0]["conversions"][0];
+        assert_eq!(
+            ("USD", "10", "50", "5"),
+            (
+                conversion["sourceCurrencyCode"].as_str().unwrap(),
+                conversion["sourceValue"].as_str().unwrap(),
+                conversion["convertedValue"].as_str().unwrap(),
+                conversion["appliedRate"].as_str().unwrap()
+            )
+        );
+        let euros = expenses(serde_json::json!({"displayCurrencyCode": "eur"}));
+        assert_eq!(Value::Null, euros["data"]["totals"][0]["value"]);
+        assert_eq!(false, euros["data"]["totals"][0]["isFullyConverted"]);
+        assert_eq!(
+            serde_json::json!([{"baseCurrencyCode": "BRL", "quoteCurrencyCode": "EUR"}]),
+            euros["data"]["missingRates"]
+        );
+
+        // Other record sets: their joins, default orders and non-monetary totals.
+        let card = create_card(&token, "BRL");
+        charge(&token, &card, &ledger.food, 1, "20", "2026-03-02");
+        let accounts = tabled(
+            &token,
+            serde_json::json!({"recordSet": "accounts",
+                "columns": ["name", "openingBalance", "accountType"], "filters": [], "sorts": []}),
+        );
+        assert_eq!(
+            vec!["Dollars", "Savings", "Wallet"],
+            column_of(&accounts, "name")
+        );
+        assert_eq!(
+            Value::from("0"),
+            accounts["data"]["rows"][0]["openingBalance"]
+        );
+        let today = chrono::Utc::now().date_naive().to_string();
+        assert_eq!(
+            vec![today.as_str(), today.as_str()],
+            accounts["data"]["totals"][0]["conversions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|conversion| conversion["figureDate"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+
+        // A closed account's transactions and a deleted transaction's attachments are gone.
+        let old = account_in(&token, "Old", "BRL", "0");
+        let receipt_holder = expense(&token, &old, &ledger.food, "70", "2026-03-03");
+        let attached = call(
+            fortuna_api_transactions_by_id_attachments_post,
+            &serde_json::json!({"token": token, "route": {"id": receipt_holder},
+                "body": {"fileName": "receipt.txt", "contentType": "text/plain",
+                    "content": "cmVjZWlwdA=="}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
+        let seventy = serde_json::json!({"recordSet": "transactions",
+            "columns": ["attachmentNames"],
+            "filters": [{"field": "amount", "operator": "eq", "value": "70"}], "sorts": []});
+        assert_eq!(
+            serde_json::json!([{"attachmentNames": "receipt.txt"}]),
+            tabled(&token, seventy.clone())["data"]["rows"]
+        );
+        let attachments = serde_json::json!({"recordSet": "attachments",
+            "columns": ["fileName", "sizeInBytes"], "filters": [], "sorts": []});
+        assert_eq!(1, tabled(&token, attachments.clone())["data"]["totalCount"]);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_accounts_by_id_delete, &routed(&token, &old)).status
+        );
+        assert_eq!(0, tabled(&token, seventy)["data"]["totalCount"]);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(&token, &receipt_holder)
+            )
+            .status
+        );
+        assert_eq!(0, tabled(&token, attachments)["data"]["totalCount"]);
+
+        let cards = tabled(
+            &token,
+            serde_json::json!({"recordSet": "creditcards", "columns": ["name", "closingDay"],
+                "filters": [], "sorts": []}),
+        );
+        assert_eq!(
+            serde_json::json!([5]),
+            serde_json::json!(column_of(&cards, "closingDay"))
+        );
+        assert_eq!(
+            serde_json::json!([{"column": "closingDay", "currencyCode": null, "value": "5",
+                "isFullyConverted": false, "conversions": [{"sourceCurrencyCode": null,
+                    "sourceValue": "5", "figureDate": null, "convertedValue": "5",
+                    "appliedRate": null, "rateDate": null, "rateSource": null,
+                    "unconvertedReason": null}]}]),
+            cards["data"]["totals"]
+        );
+        let categories = tabled(
+            &token,
+            serde_json::json!({"recordSet": "categories", "columns": ["name", "parentName"],
+                "filters": [{"field": "parentName", "operator": "eq", "value": "Food"}],
+                "sorts": []}),
+        );
+        assert_eq!(
+            serde_json::json!([{"name": "Groceries", "parentName": "Food"}]),
+            categories["data"]["rows"]
+        );
+        let statements = tabled(
+            &token,
+            serde_json::json!({"recordSet": "creditCardStatements",
+                "columns": ["creditCardName", "purchaseTotal", "amountDue", "status"],
+                "filters": [], "sorts": []}),
+        );
+        assert_eq!(
+            serde_json::json!({"creditCardName": "Card BRL", "purchaseTotal": "20",
+                "amountDue": "20", "status": "Open"}),
+            statements["data"]["rows"][0]
+        );
+        let transfers = tabled(
+            &token,
+            serde_json::json!({"recordSet": "transfers",
+                "columns": ["occurredOn", "appliedRate"], "filters": [], "sorts": []}),
+        );
+        assert_eq!(
+            serde_json::json!([{"occurredOn": "2026-01-12", "appliedRate": null}]),
+            transfers["data"]["rows"]
+        );
+        assert_eq!("0", transfers["data"]["totals"][0]["value"]);
+        let deleted_only = tabled(
+            &token,
+            serde_json::json!({"recordSet": "transactions", "columns": ["amount"],
+                "filters": [{"field": "amount", "operator": "eq", "value": "999"}],
+                "sorts": []}),
+        );
+        assert_eq!(0, deleted_only["data"]["totalCount"]);
+        assert_eq!(serde_json::json!([]), deleted_only["data"]["totals"]);
+
+        // The reader's refusals name what it does not support.
+        let refusal = |body: Value| {
+            let response = table(&token, body);
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, response.status,
+                "{}",
+                response.body
+            );
+            body_of(&response)["errors"].clone()
+        };
+        let query = |record_set: &str, columns: Value, filters: Value, sorts: Value| {
+            serde_json::json!({"recordSet": record_set, "columns": columns,
+                "filters": filters, "sorts": sorts})
+        };
+        assert_eq!(
+            serde_json::json!([
+                "Record set 'nope' is not supported. Supported record sets: accounts, attachments, budgets, categories, connections, counterparties, creditCards, creditCardStatements, goals, importJobs, installmentPlans, investmentMovements, investments, investmentValuations, recurringTransactions, tags, transactions, transfers."
+            ]),
+            refusal(query(
+                "nope",
+                serde_json::json!(["id"]),
+                serde_json::json!([]),
+                serde_json::json!([])
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Column 'colour' is not supported by record set 'tags'."]),
+            refusal(query(
+                "tags",
+                serde_json::json!(["name", "colour"]),
+                serde_json::json!([]),
+                serde_json::json!([])
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Filter field 'colour' is not supported by record set 'tags'."]),
+            refusal(query(
+                "tags",
+                serde_json::json!(["name"]),
+                serde_json::json!([{"field": "colour", "operator": "eq", "value": "x"}]),
+                serde_json::json!([])
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Filter operator 'gt' is not supported for field 'name'."]),
+            refusal(query(
+                "tags",
+                serde_json::json!(["name"]),
+                serde_json::json!([{"field": "NAME", "operator": "gt", "value": "x"}]),
+                serde_json::json!([])
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Filter operator 'gte' is not supported for field 'id'."]),
+            refusal(query(
+                "tags",
+                serde_json::json!(["name"]),
+                serde_json::json!([{"field": "id", "operator": "gte", "value": Uuid::new_v4()}]),
+                serde_json::json!([])
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Filter value 'abc' is invalid for field 'amount'."]),
+            refusal(query(
+                "transactions",
+                serde_json::json!(["amount"]),
+                serde_json::json!([{"field": "amount", "operator": "lt", "value": "abc"}]),
+                serde_json::json!([])
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Sort field 'colour' is not supported by record set 'tags'."]),
+            refusal(query(
+                "tags",
+                serde_json::json!(["name"]),
+                serde_json::json!([]),
+                serde_json::json!([{"field": "colour"}])
+            ))
+        );
+
+        // The HTTP validator's messages, in its order.
+        assert_eq!(
+            serde_json::json!(["RecordSet is required.", "At least one column is required."]),
+            refusal(serde_json::json!({}))
+        );
+        assert_eq!(
+            serde_json::json!([
+                "Columns must not contain duplicates.",
+                "PageNumber must be at least 1.",
+                "PageSize must be at least 1.",
+                "Filters must be a list; send an empty list for none.",
+                "Every sort field is required.",
+                "DisplayCurrencyCode must be a three-letter currency code."
+            ]),
+            refusal(
+                serde_json::json!({"recordSet": "tags", "columns": ["name", " NAME "],
+                "pageNumber": 0, "pageSize": 0, "filters": null, "sorts": [{"field": ""}],
+                "displayCurrencyCode": "EURO"})
+            )
+        );
+        assert_eq!(
+            serde_json::json!([
+                "Every filter operator is required.",
+                "Every filter value is required."
+            ]),
+            refusal(query(
+                "tags",
+                serde_json::json!(["name"]),
+                serde_json::json!([{"field": "name", "operator": "", "value": null}]),
+                serde_json::json!([])
+            ))
+        );
+        let unsupported = table(
+            &token,
+            serde_json::json!({"recordSet": "tags", "columns": ["name"],
+                "displayCurrencyCode": "XYZ"}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, unsupported.status);
+        let unsupported = body_of(&unsupported);
+        assert_eq!(
+            serde_json::json!(["The display currency is not supported."]),
+            unsupported["errors"]
+        );
+        assert_eq!(
+            "Currency 'XYZ' is not present in the reference set.",
+            unsupported["messages"][0]
         );
 
         stop();
