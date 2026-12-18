@@ -68,7 +68,7 @@ HTTP-host health routes are not exported at all.
 
 ### Exported but not implemented offline
 
-Every eligible route has an export, so the ABI stays stable, but 13 of them are not implemented by the
+Every eligible route has an export, so the ABI stays stable, but 11 of them are not implemented by the
 native core. Each answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
 error names the route and the reason, before and after initialization alike, and does no work: no job
 is queued, no record is stored. `fortuna_capabilities` lists them under `notImplemented` (same fields
@@ -80,7 +80,6 @@ available offline without calling them. The generated header lists them too.
 | `POST /api/imports/excel`, `POST /api/imports/pdf`, `POST /api/import-jobs/{id}/retry` | No workbook or PDF statement parser exists natively, so an import would not be processed |
 | `POST /api/exports` | No data-set export renderer exists natively; the personal data archive is available |
 | `/api/reports/*` (4), `/api/projections/*` (2) | Reports and projections are not computed natively |
-| `GET /api/budgets/{id}/consumption`, `GET /api/goals/{id}/progress` | Consumption and progress are not computed natively |
 | `POST /api/transactions/{id}/reconcile` | Needs imported records, which the native core does not create |
 
 Earlier versions answered these with a success while doing nothing: imports and exports returned
@@ -108,6 +107,24 @@ transfer cascade of the HTTP host's transaction store, with its validation messa
   leg and the transfer. A transfer left half-deleted is deleted whole.
 - A leg's update may change only its description, category and tags (`400` otherwise).
 - A transfer whose destination is a statement pays it, as settling the statement does (below).
+
+### Budget consumption and goal progress ported from the HTTP API
+
+`GET /api/budgets/{id}/consumption` (UC-49) and `GET /api/goals/{id}/progress` (UC-51) follow the HTTP
+host's `EfBudgetStore` and `EfGoalStore`:
+
+- **Budget periods:** a budget's period counts both bounds from its anchor. A requested date before
+  the anchor answers the "precedes the budget's start" detail.
+- **Consumption:** the live expenses of the budget's categories (and their live descendants when
+  asked) in the period are summed per currency and day. Transfer legs are left out. Each sum is
+  converted at its day's rate and grouped by currency and rate.
+- **Goal progress:** a goal adds its live accounts' balances and its live investments' positions on
+  today, each converted at today's rate. A position is the latest valuation plus the movements
+  after it. Deleted resources are listed but excluded.
+- **Unconverted figures:** a figure left unconverted leaves no total and adds the partial-conversion
+  message.
+- A transaction stored without a currency counts in its account's or card's currency, as the HTTP
+  host records it.
 
 ### Recurring materialization ported from the HTTP API
 

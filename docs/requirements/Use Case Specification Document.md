@@ -123,9 +123,9 @@ graph LR
 | UC-38 | HTTP + native. Offline, the run is one store transaction: a store failure records nothing and answers `500` instead of being reported per occurrence (AF-04). |
 | UC-40 | HTTP only (native `501`). Reconciliation needs imported records, which the native core does not create. |
 | UC-41 … UC-48 | HTTP + native. Category reassignment (UC-44), counterparty merging and category suggestion (UC-47) apply the HTTP rules, messages and statuses; a transaction or recurring rule naming a counterparty is linked to it as over HTTP. |
-| UC-49 | HTTP only (native `501`). Budgets are defined natively (UC-48), but consumption is not computed. |
+| UC-49 | HTTP + native. |
 | UC-50 | HTTP + native. |
-| UC-51 | HTTP only (native `501`). Goals are defined natively (UC-50), but progress is not computed. |
+| UC-51 | HTTP + native. |
 | UC-52 … UC-53 | HTTP + native. |
 | UC-54 … UC-58 | HTTP only. Pluggy discovery and every connection operation require its remote service and are deliberately absent from the native header. |
 | UC-59, UC-60, UC-62 | HTTP only (native `501`). The native core has no workbook or PDF statement parser, so it queues no import and retries none. |

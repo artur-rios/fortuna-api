@@ -19,6 +19,7 @@ use super::classification::{self, CounterpartyLink, CounterpartyRename};
 use super::installment;
 use super::materialize;
 use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
+use super::planning;
 use super::recurrence;
 use super::search;
 use super::statement::{self, UpdatePlan};
@@ -317,6 +318,11 @@ fn execute_authenticated(
         || operation.path == "/api/credit-cards/{id}/statements"
     {
         return statement::execute(core, operation, request, user_id, &timestamp);
+    }
+    if operation.path == "/api/budgets/{id}/consumption"
+        || operation.path == "/api/goals/{id}/progress"
+    {
+        return planning::execute(core, operation, request, user_id);
     }
     if operation.path == "/api/recurring-transactions/materialize" {
         return materialize::execute(core, operation, request, user_id, &timestamp);
@@ -937,13 +943,6 @@ fn nested_operation(
     };
     let action = operation.path.rsplit('/').next().unwrap_or("operation");
     if operation.method == "GET" && action == "balance" {
-        let opening_balance = parent
-            .get("openingBalance")
-            .and_then(value_decimal)
-            .unwrap_or(Decimal::ZERO);
-        // Same rule as the HTTP host's AccountBalanceCalculator: before the UTC day the account
-        // was opened its balance is the opening balance; from then on it adds every live
-        // movement dated on or before `asOf`.
         let as_of = match query_string(request, "asOf") {
             None => Utc::now().date_naive(),
             Some(value) => match NaiveDate::parse_from_str(&value, "%Y-%m-%d") {
@@ -951,33 +950,10 @@ fn nested_operation(
                 _ => return failure(FORTUNA_STATUS_BAD_REQUEST, AS_OF_OUT_OF_RANGE),
             },
         };
-        let opened_after = record_date(&parent, "createdAt").is_some_and(|opened| as_of < opened);
         let Ok(transactions) = core.store.list_records(user_id, "transactions", false) else {
             return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR);
         };
-        let balance = transactions
-            .into_iter()
-            .filter(|_| !opened_after)
-            .filter(|transaction| {
-                transaction["financialAccountId"]
-                    .as_str()
-                    .and_then(|value| Uuid::parse_str(value).ok())
-                    == Some(parent_id)
-            })
-            .filter(|transaction| {
-                record_date(transaction, "occurredOn").is_none_or(|occurred| occurred <= as_of)
-            })
-            .fold(opening_balance, |total, transaction| {
-                let amount = transaction
-                    .get("amount")
-                    .and_then(value_decimal)
-                    .unwrap_or(Decimal::ZERO);
-                if transaction["direction"].as_i64() == Some(1) {
-                    total - amount
-                } else {
-                    total + amount
-                }
-            });
+        let balance = account_balance(&parent, &transactions, as_of);
         return success(
             FORTUNA_STATUS_OK,
             serde_json::json!({
@@ -1125,6 +1101,48 @@ fn job_operation(
         Ok(_) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
         Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     }
+}
+
+/// The balance of `account` on `as_of`, by the HTTP host's `AccountBalanceCalculator`: before the
+/// UTC day the account was opened it is the opening balance; from then on it adds every movement
+/// of the live `transactions` dated on or before `as_of`.
+pub(crate) fn account_balance(
+    account: &Value,
+    transactions: &[Value],
+    as_of: NaiveDate,
+) -> Decimal {
+    let opening_balance = account
+        .get("openingBalance")
+        .and_then(value_decimal)
+        .unwrap_or(Decimal::ZERO);
+    if record_date(account, "createdAt").is_some_and(|opened| as_of < opened) {
+        return opening_balance;
+    }
+    let account_id = account["id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok());
+    transactions
+        .iter()
+        .filter(|transaction| {
+            transaction["financialAccountId"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+                == account_id
+        })
+        .filter(|transaction| {
+            record_date(transaction, "occurredOn").is_none_or(|occurred| occurred <= as_of)
+        })
+        .fold(opening_balance, |total, transaction| {
+            let amount = transaction
+                .get("amount")
+                .and_then(value_decimal)
+                .unwrap_or(Decimal::ZERO);
+            if transaction["direction"].as_i64() == Some(1) {
+                total - amount
+            } else {
+                total + amount
+            }
+        })
 }
 
 fn import_job_output(job: Value) -> Value {
@@ -1437,7 +1455,7 @@ pub(crate) fn query_bool(request: &OperationRequest, name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn query_string(request: &OperationRequest, name: &str) -> Option<String> {
+pub(crate) fn query_string(request: &OperationRequest, name: &str) -> Option<String> {
     request
         .query
         .get(name)
