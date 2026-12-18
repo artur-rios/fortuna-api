@@ -30,11 +30,24 @@ out=target/android/jniLibs
 # The yggdrasil package cache, when there is one: Cargo's downloads and sccache's compiled crates.
 rust_cache
 
-work=$(mktemp -d)
+# The NDK is unpacked (about 1.8 GB) in the workspace, in the git-ignored target directory, not in /tmp, whose size on
+# an agent is unknown. It is removed when the script ends.
+command -v unzip >/dev/null || {
+  echo "ci/native-android.sh: unzip is required to unpack the NDK" >&2
+  exit 1
+}
+work=$PWD/$manifest_dir/target/ndk-work
+rm -rf "$work"
+mkdir -p "$work"
 trap 'rm -rf "$work"; rust_cache_stop' EXIT
 
 # Keep the build within the agent's CPUs and memory.
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
+
+# 16 KB page alignment: Android 15+ devices with 16 KB pages refuse libraries aligned to 4 KB. NDK r28 links that way by
+# default, r27 does not. The repository sets no rustflags of its own, so these are the only ones for the two targets.
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 
 # Android NDK, pinned and verified
 ndk_zip=$(fetch_pinned "https://dl.google.com/android/repository/android-ndk-$NDK_VERSION-linux.zip" \
@@ -46,7 +59,7 @@ fi
 unzip -q "$ndk_zip" -d "$work"
 ANDROID_NDK_HOME=$work/android-ndk-$NDK_VERSION
 export ANDROID_NDK_HOME
-llvm_nm=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm
+llvm_bin=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
 
 rustup target add aarch64-linux-android x86_64-linux-android
 cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked
@@ -56,12 +69,21 @@ cd "$manifest_dir"
 rm -rf "$out"
 cargo ndk -t arm64-v8a -t x86_64 --platform "$ANDROID_PLATFORM" -o "$out" build --release --locked
 
-# Both libraries exist and export the core's entry point
+# Both libraries exist, export the core's entry point and have every LOAD segment aligned to 16 KB
 for abi in arm64-v8a x86_64; do
   library=$out/$abi/libfortuna_core.so
   ls -l "$library"
-  "$llvm_nm" -D --defined-only "$library" | grep -q ' fortuna_capabilities$' || {
+  exports=$("$llvm_bin/llvm-nm" -D --defined-only "$library")
+  if ! grep -q ' fortuna_capabilities$' <<<"$exports"; then
     echo "ci/native-android.sh: $library does not export fortuna_capabilities" >&2
     exit 1
-  }
+  fi
+  segments=$("$llvm_bin/llvm-readelf" -lW "$library")
+  echo "$segments"
+  loads=$(grep -c '^ *LOAD ' <<<"$segments" || true)
+  aligned=$(grep '^ *LOAD ' <<<"$segments" | grep -c '0x4000$' || true)
+  if [ "$loads" -eq 0 ] || [ "$loads" -ne "$aligned" ]; then
+    echo "ci/native-android.sh: $library has LOAD segments not aligned to 0x4000 (16 KB)" >&2
+    exit 1
+  fi
 done
