@@ -16,6 +16,7 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use super::classification::{self, CounterpartyLink, CounterpartyRename};
+use super::installment;
 use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
 use super::recurrence;
 use super::search;
@@ -315,6 +316,9 @@ fn execute_authenticated(
         || operation.path == "/api/credit-cards/{id}/statements"
     {
         return statement::execute(core, operation, request, user_id, &timestamp);
+    }
+    if operation.path.starts_with("/api/installment-plans") {
+        return installment::execute(core, operation, request, user_id, &timestamp);
     }
     if operation.path.starts_with("/api/transfers") {
         return transfer::execute(core, operation, request, user_id, &timestamp);
@@ -664,6 +668,7 @@ fn execute_record_operation(
         if resource == "transactions" {
             transfer::drop_leg_fields(&mut body);
             statement::drop_assignment_fields(&mut body);
+            installment::drop_member_fields(&mut body);
         }
         if let Err(response) = validate(resource, &body, true) {
             return response;
@@ -730,7 +735,15 @@ fn execute_record_operation(
         if resource == "transactions" {
             transfer::drop_leg_fields(&mut body);
             statement::drop_assignment_fields(&mut body);
-            match transfer::leg_update_refusal(core, user_id, id, &body) {
+            installment::drop_member_fields(&mut body);
+            let refusal =
+                transfer::leg_update_refusal(core, user_id, id, &body).and_then(|refusal| {
+                    match refusal {
+                        Some(refusal) => Ok(Some(refusal)),
+                        None => installment::member_update_refusal(core, user_id, id, &body),
+                    }
+                });
+            match refusal {
                 Ok(None) => {}
                 Ok(Some(error)) => return failure(FORTUNA_STATUS_BAD_REQUEST, error),
                 Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
@@ -851,6 +864,9 @@ fn lifecycle(
 ) -> Result<DeletionOutcome, persistence::StoreError> {
     if resource == "transactions" {
         if let Some(outcome) = transfer::leg_lifecycle(core, user_id, id, step, timestamp)? {
+            return Ok(outcome);
+        }
+        if let Some(outcome) = installment::member_lifecycle(core, user_id, id, step, timestamp)? {
             return Ok(outcome);
         }
         // As `EfTransactionStore`: not found, then not soft-deleted, then a settled statement.

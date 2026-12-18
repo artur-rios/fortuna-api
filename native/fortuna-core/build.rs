@@ -148,7 +148,6 @@ fn not_implemented_reason(method: &str, path: &str) -> Option<&'static str> {
     const IMPORTS: &str = "File ingestion is not implemented by the native core: it has no workbook or PDF statement parser, so an offline import would not be processed.";
     const EXPORTS: &str = "Data-set exports are not implemented by the native core; the personal data archive (POST /api/me/data-export) is available offline.";
     const REPORTS: &str = "Reports and projections are not computed by the native core.";
-    const INSTALLMENTS: &str = "Installment plans are not implemented by the native core: it does not split a purchase into installments assigned to billing cycles.";
     const MATERIALIZATION: &str = "Recurring occurrences are not materialized by the native core.";
     const PLANNING: &str =
         "Budget consumption and goal progress are not computed by the native core.";
@@ -161,7 +160,6 @@ fn not_implemented_reason(method: &str, path: &str) -> Option<&'static str> {
         (_, path) if path.starts_with("/api/reports/") || path.starts_with("/api/projections/") => {
             Some(REPORTS)
         }
-        (_, path) if path.starts_with("/api/installment-plans") => Some(INSTALLMENTS),
         ("post", "/api/recurring-transactions/materialize") => Some(MATERIALIZATION),
         ("get", "/api/budgets/{id}/consumption" | "/api/goals/{id}/progress") => Some(PLANNING),
         ("post", "/api/transactions/{id}/reconcile") => Some(RECONCILIATION),

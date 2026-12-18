@@ -94,6 +94,70 @@ pub(crate) fn transfer_errors(body: &Value, today: NaiveDate) -> Vec<String> {
     errors.into_iter().map(str::to_owned).collect()
 }
 
+const INSTALLMENT_PLAN_FIELDS: &[(&str, Shape)] = &[
+    ("creditCardId", Shape::Uuid),
+    ("categoryId", Shape::Uuid),
+    ("totalAmount", Shape::Decimal),
+    ("installmentCount", Shape::Integer),
+    ("purchasedOn", Shape::Date),
+    ("currencyCode", Shape::OptionalText),
+    ("counterparty", Shape::OptionalText),
+    ("ownerId", Shape::OptionalUuid),
+];
+
+/// The errors `RecordInstallmentPlanCommandValidator` answers an installment plan body with, or
+/// none.
+pub(crate) fn installment_plan_errors(body: &Value, today: NaiveDate) -> Vec<String> {
+    let malformed = malformed_fields(body, INSTALLMENT_PLAN_FIELDS);
+    if !malformed.is_empty() {
+        return malformed;
+    }
+    let mut errors = Vec::new();
+    if !present_uuid(body, "creditCardId") {
+        errors.push("CreditCardId is required.");
+    }
+    if !present_uuid(body, "categoryId") {
+        errors.push("CategoryId is required.");
+    }
+    let total = body
+        .get("totalAmount")
+        .and_then(decimal)
+        .unwrap_or_default();
+    if total <= Decimal::ZERO {
+        errors.push("TotalAmount must be greater than zero.");
+    } else if !fits_money_storage(total) {
+        errors.push("TotalAmount must contain at most 15 whole and 4 decimal digits.");
+    }
+    if body
+        .get("installmentCount")
+        .and_then(Value::as_i64)
+        .unwrap_or_default()
+        < 2
+    {
+        errors.push("InstallmentCount must be at least two.");
+    }
+    match text(body, "purchasedOn").and_then(date) {
+        None => errors.push("PurchasedOn is required."),
+        Some(purchased_on) if purchased_on > today + Duration::days(1) => {
+            errors.push("PurchasedOn cannot be more than one day in the future.");
+        }
+        Some(_) => {}
+    }
+    if text(body, "currencyCode").is_some_and(|code| {
+        let code = code.trim();
+        !code.is_empty() && !(code.len() == 3 && code.chars().all(|c| c.is_ascii_alphabetic()))
+    }) {
+        errors.push("CurrencyCode must contain three letters.");
+    }
+    if text(body, "counterparty").is_some_and(|name| name.trim().chars().count() > 200) {
+        errors.push("Counterparty cannot exceed 200 characters.");
+    }
+    if body.get("ownerId").is_some_and(|owner| !owner.is_null()) {
+        errors.push("OwnerId cannot be supplied; ownership is fixed.");
+    }
+    errors.into_iter().map(str::to_owned).collect()
+}
+
 /// The errors the HTTP host answers a transaction body with — `RecordTransactionCommandValidator`
 /// when `creating`, `UpdateTransactionCommandValidator` otherwise — or none. The rules an update's
 /// immutable fields follow are `keep_immutable_fields`' and are not repeated here.

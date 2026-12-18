@@ -31,6 +31,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Settling:** a settlement carries the unpaid rest to the next statement and freezes the settled one.
   - **Earlier charges:** card charges stored by earlier versions are assigned to their statements once,
     when the core starts.
+- The native core (offline mode) records installment purchases as the HTTP API does (UC-36, #200). Its
+  four installment plan routes no longer answer `501`.
+  - **Splitting:** a purchase is split into one card charge per billing cycle that add up to its total,
+    each assigned to its cycle's statement, converted at the purchase date's rate when needed.
+  - **Whole plans:** an installment is deleted, restored or erased only with its plan, and keeps its
+    amount, direction and date.
 
 ### Fixed
 

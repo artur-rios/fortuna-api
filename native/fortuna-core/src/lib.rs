@@ -18,6 +18,7 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 mod classification;
+mod installment;
 mod operation;
 mod persistence;
 mod personal_archive;
@@ -1199,7 +1200,7 @@ mod tests {
         // Every eligible route is exported; the ones the core does not implement are reported
         // as such instead of as available operations.
         assert_eq!(116, operations.len() + not_implemented.len());
-        assert_eq!(98, operations.len());
+        assert_eq!(102, operations.len());
         assert!(!operations.iter().any(|operation| {
             operation["method"] == "POST" && operation["path"] == "/api/imports/excel"
         }));
@@ -2874,22 +2875,6 @@ mod tests {
             (
                 "fortuna_api_projections_commitments_get",
                 fortuna_api_projections_commitments_get,
-            ),
-            (
-                "fortuna_api_installment_plans_post",
-                fortuna_api_installment_plans_post,
-            ),
-            (
-                "fortuna_api_installment_plans_by_id_get",
-                fortuna_api_installment_plans_by_id_get,
-            ),
-            (
-                "fortuna_api_installment_plans_by_id_delete",
-                fortuna_api_installment_plans_by_id_delete,
-            ),
-            (
-                "fortuna_api_installment_plans_by_id_restore_post",
-                fortuna_api_installment_plans_by_id_restore_post,
             ),
             (
                 "fortuna_api_recurring_transactions_materialize_post",
@@ -5617,6 +5602,458 @@ mod tests {
             )
             .unwrap();
         assert!(migrated);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Installment plans (UC-36, #200).
+
+    fn record_plan(token: &str, body: Value) -> Response {
+        call(
+            fortuna_api_installment_plans_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        )
+    }
+
+    fn plan_of(token: &str, id: &str, include_deleted: bool) -> Response {
+        call(
+            fortuna_api_installment_plans_by_id_get,
+            &serde_json::json!({"token": token, "route": {"id": id},
+                "query": {"includeDeleted": include_deleted}})
+            .to_string(),
+        )
+    }
+
+    #[test]
+    fn given_a_purchase_when_split_into_installments_then_each_goes_to_the_next_billing_cycle() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+
+        let recorded = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "100", "installmentCount": 3, "purchasedOn": "2026-01-31",
+                "counterparty": "Appliance store"}),
+        );
+
+        assert_eq!(FORTUNA_STATUS_CREATED, recorded.status, "{}", recorded.body);
+        let body = body_of(&recorded);
+        assert_eq!(
+            "Installment plan recorded successfully.",
+            body["messages"][0]
+        );
+        let data = &body["data"];
+        assert_eq!(card, data["creditCardId"]);
+        assert_eq!("100", data["totalAmount"]);
+        assert_eq!(3, data["installmentCount"]);
+        assert_eq!("BRL", data["currencyCode"]);
+        assert_eq!("2026-01-31", data["purchasedOn"]);
+        assert_eq!(Value::Null, data["originalTotalAmount"]);
+        let installments = data["installments"].as_array().unwrap();
+        // The first installment takes the rounding remainder.
+        let amounts: Vec<&str> = installments
+            .iter()
+            .map(|installment| installment["amount"].as_str().unwrap())
+            .collect();
+        assert_eq!(vec!["33.34", "33.33", "33.33"], amounts);
+        let dates: Vec<&str> = installments
+            .iter()
+            .map(|installment| installment["occurredOn"].as_str().unwrap())
+            .collect();
+        // Each one month on, clamped to a short month.
+        assert_eq!(vec!["2026-01-31", "2026-02-28", "2026-03-31"], dates);
+        let statements: std::collections::HashSet<&str> = installments
+            .iter()
+            .map(|installment| installment["statementId"].as_str().unwrap())
+            .collect();
+        assert_eq!(3, statements.len());
+        assert_eq!(1, installments[0]["number"]);
+        assert_eq!(Value::Bool(false), installments[0]["isLateArriving"]);
+
+        let first = transaction_of(&token, installments[0]["transactionId"].as_str().unwrap());
+        assert_eq!(data["id"], first["installmentPlanId"]);
+        assert_eq!(1, first["installmentNumber"]);
+        assert_eq!("Appliance store", first["counterpartyName"]);
+        assert_eq!(1, first["direction"]);
+        assert_eq!(
+            "33.34",
+            statement_of(&token, installments[0]["statementId"].as_str().unwrap())["purchaseTotal"]
+        );
+
+        let read = plan_of(&token, data["id"].as_str().unwrap(), false);
+        assert_eq!(FORTUNA_STATUS_OK, read.status, "{}", read.body);
+        let read = body_of(&read);
+        assert_eq!(
+            "Installment plan retrieved successfully.",
+            read["messages"][0]
+        );
+        assert_eq!(Value::Bool(false), read["data"]["isDeleted"]);
+        assert_eq!(
+            Value::Bool(false),
+            read["data"]["installments"][2]["isDeleted"]
+        );
+
+        // A purchase late in a cycle whose next month is short stays one cycle on: closing on
+        // the 28th, the 30 January purchase closes on 28 February, so the next installment
+        // falls on 1 March rather than 28 February.
+        let late_closing = create_owned(
+            fortuna_api_credit_cards_post,
+            &token,
+            serde_json::json!({"name": "Late closing", "currencyCode": "BRL",
+                "creditLimit": "5000", "closingDay": 28, "dueDay": 10}),
+        );
+        let clamped = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": late_closing, "categoryId": category,
+                "totalAmount": "20", "installmentCount": 2, "purchasedOn": "2026-01-30"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, clamped.status, "{}", clamped.body);
+        assert_eq!(
+            "2026-03-01",
+            body_of(&clamped)["data"]["installments"][1]["occurredOn"]
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_an_installment_plan_request_when_refused_then_the_http_messages_and_statuses_apply() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let plan = |changes: Value| {
+            let mut body = serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "10", "installmentCount": 3, "purchasedOn": "2026-01-10"});
+            for (key, value) in changes.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            record_plan(&token, body)
+        };
+
+        let empty = record_plan(&token, serde_json::json!({}));
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, empty.status, "{}", empty.body);
+        assert_eq!(
+            serde_json::json!([
+                "CreditCardId is required.",
+                "CategoryId is required.",
+                "TotalAmount must be greater than zero.",
+                "InstallmentCount must be at least two.",
+                "PurchasedOn is required."
+            ]),
+            body_of(&empty)["errors"]
+        );
+        let invalid = plan(serde_json::json!({"totalAmount": "1.00001",
+            "purchasedOn": "2099-01-01", "currencyCode": "US",
+            "counterparty": "x".repeat(201), "ownerId": Uuid::new_v4()}));
+        assert_eq!(
+            serde_json::json!([
+                "TotalAmount must contain at most 15 whole and 4 decimal digits.",
+                "PurchasedOn cannot be more than one day in the future.",
+                "CurrencyCode must contain three letters.",
+                "Counterparty cannot exceed 200 characters.",
+                "OwnerId cannot be supplied; ownership is fixed."
+            ]),
+            body_of(&invalid)["errors"]
+        );
+
+        let refusals = [
+            (
+                serde_json::json!({"creditCardId": Uuid::new_v4()}),
+                FORTUNA_STATUS_NOT_FOUND,
+                "Credit card not found.",
+            ),
+            (
+                serde_json::json!({"categoryId": Uuid::new_v4()}),
+                FORTUNA_STATUS_NOT_FOUND,
+                "Category not found.",
+            ),
+            (
+                serde_json::json!({"currencyCode": "XYZ"}),
+                FORTUNA_STATUS_BAD_REQUEST,
+                "Currency is not supported.",
+            ),
+            (
+                serde_json::json!({"currencyCode": "usd"}),
+                FORTUNA_STATUS_CONFLICT,
+                "No exchange rate is available for the purchase date.",
+            ),
+            (
+                serde_json::json!({"totalAmount": "0.02"}),
+                FORTUNA_STATUS_BAD_REQUEST,
+                "The total is too small to create positive installments.",
+            ),
+        ];
+        for (changes, status, error) in refusals {
+            let refused = plan(changes.clone());
+            assert_eq!(status, refused.status, "{changes}: {}", refused.body);
+            assert_eq!(error, body_of(&refused)["errors"][0], "{changes}");
+        }
+        let connection = Connection::open(&path).unwrap();
+        let stored: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM native_offline_record
+                 WHERE resource IN ('installment-plans', 'transactions')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(0, stored);
+
+        // In another currency each installment is converted at the purchase date's rate.
+        let rate = call(
+            fortuna_api_exchange_rates_post,
+            &serde_json::json!({"token": token, "body": {"baseCurrencyCode": "USD",
+                "quoteCurrencyCode": "BRL", "rate": "5", "rateDate": "2026-01-01"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, rate.status, "{}", rate.body);
+        let converted = plan(serde_json::json!({"currencyCode": "USD"}));
+        assert_eq!(
+            FORTUNA_STATUS_CREATED, converted.status,
+            "{}",
+            converted.body
+        );
+        let data = &body_of(&converted)["data"];
+        assert_eq!("50", data["totalAmount"]);
+        assert_eq!("BRL", data["currencyCode"]);
+        assert_eq!("10", data["originalTotalAmount"]);
+        assert_eq!("USD", data["originalCurrencyCode"]);
+        assert_eq!("5", data["appliedRate"]);
+        assert_eq!("2026-01-01", data["rateDate"]);
+        assert_eq!("16.68", data["installments"][0]["amount"]);
+        assert_eq!("3.34", data["installments"][0]["originalAmount"]);
+        assert_eq!("3.33", data["installments"][2]["originalAmount"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_an_installment_plan_when_deleted_or_changed_then_its_installments_follow_together() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = create_account(&token, "1000");
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let recorded = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "90", "installmentCount": 3, "purchasedOn": "2026-01-10"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, recorded.status, "{}", recorded.body);
+        let data = body_of(&recorded)["data"].clone();
+        let id = data["id"].as_str().unwrap();
+        let installment = |index: usize| {
+            data["installments"][index]["transactionId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let first_statement = data["installments"][0]["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let restore_live = call(
+            fortuna_api_installment_plans_by_id_restore_post,
+            &routed(&token, id),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_CONFLICT, restore_live.status,
+            "{}",
+            restore_live.body
+        );
+        assert_eq!(
+            "Installment plan must be soft-deleted before it can be restored.",
+            body_of(&restore_live)["errors"][0]
+        );
+
+        let deleted = call(
+            fortuna_api_installment_plans_by_id_delete,
+            &routed(&token, id),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, deleted.status, "{}", deleted.body);
+        let deleted = body_of(&deleted);
+        assert_eq!(
+            "Installment plan deleted successfully.",
+            deleted["messages"][0]
+        );
+        assert_eq!(serde_json::json!({"id": id}), deleted["data"]);
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, plan_of(&token, id, false).status);
+        let read = body_of(&plan_of(&token, id, true));
+        assert_eq!(Value::Bool(true), read["data"]["isDeleted"]);
+        assert_eq!(
+            Value::Bool(true),
+            read["data"]["installments"][1]["isDeleted"]
+        );
+        assert_eq!("0", statement_of(&token, &first_statement)["purchaseTotal"]);
+
+        let restored = call(
+            fortuna_api_installment_plans_by_id_restore_post,
+            &routed(&token, id),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, restored.status, "{}", restored.body);
+        assert_eq!(
+            "Installment plan restored successfully.",
+            body_of(&restored)["messages"][0]
+        );
+        assert_eq!(
+            Value::Bool(false),
+            transaction_of(&token, &installment(2))["isDeleted"]
+        );
+
+        // An installment keeps its amount, direction and date.
+        let update = |changes: Value| {
+            let mut body = serde_json::json!({"amount": "30", "direction": 1,
+                "occurredOn": data["installments"][1]["occurredOn"], "categoryId": category,
+                "tags": []});
+            for (key, value) in changes.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            call(
+                fortuna_api_transactions_by_id_put,
+                &serde_json::json!({"token": token, "route": {"id": installment(1)},
+                    "body": body})
+                .to_string(),
+            )
+        };
+        let repriced = update(serde_json::json!({"amount": "31"}));
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, repriced.status,
+            "{}",
+            repriced.body
+        );
+        assert_eq!(
+            "An installment permits changes only to Description, CategoryId, Counterparty, and Tags.",
+            body_of(&repriced)["errors"][0]
+        );
+        for change in [
+            serde_json::json!({"direction": 2}),
+            serde_json::json!({"occurredOn": "2026-02-01"}),
+        ] {
+            let refused = update(change.clone());
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                "{change}: {}",
+                refused.body
+            );
+        }
+        let renamed = update(serde_json::json!({"counterparty": "Store", "description": "TV"}));
+        assert_eq!(FORTUNA_STATUS_OK, renamed.status, "{}", renamed.body);
+        assert_eq!("TV", body_of(&renamed)["data"]["description"]);
+        let kept = transaction_of(&token, &installment(1));
+        assert_eq!(id, kept["installmentPlanId"]);
+        assert_eq!(2, kept["installmentNumber"]);
+
+        // Deleting one installment deletes the plan with all of them.
+        let one = call(
+            fortuna_api_transactions_by_id_delete,
+            &routed(&token, &installment(1)),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, one.status, "{}", one.body);
+        assert_eq!(
+            Value::Bool(true),
+            transaction_of(&token, &installment(0))["isDeleted"]
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, plan_of(&token, id, false).status);
+        let back = call(
+            fortuna_api_transactions_by_id_restore_post,
+            &routed(&token, &installment(2)),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, back.status, "{}", back.body);
+        assert_eq!(FORTUNA_STATUS_OK, plan_of(&token, id, false).status);
+
+        // Once a statement holding an installment is settled, the plan is frozen.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_statements_by_id_close_post,
+                &routed(&token, &first_statement)
+            )
+            .status
+        );
+        let settled = settle(
+            &token,
+            &first_statement,
+            serde_json::json!({"financialAccountId": account, "amount": "30",
+                "paymentDate": "2026-02-10"}),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, settled.status, "{}", settled.body);
+        let frozen = call(
+            fortuna_api_installment_plans_by_id_delete,
+            &routed(&token, id),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, frozen.status, "{}", frozen.body);
+        assert_eq!(
+            "An installment belongs to a settled statement whose composition is frozen.",
+            body_of(&frozen)["errors"][0]
+        );
+        let frozen_leg = call(
+            fortuna_api_transactions_by_id_delete,
+            &routed(&token, &installment(2)),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, frozen_leg.status);
+        assert_eq!(
+            "The transaction belongs to a settled statement whose composition is frozen.",
+            body_of(&frozen_leg)["errors"][0]
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_deleted_installment_plan_when_an_installment_is_erased_then_the_plan_goes_with_it() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let recorded = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "10", "installmentCount": 2, "purchasedOn": "2026-01-10"}),
+        );
+        let data = body_of(&recorded)["data"].clone();
+        let id = data["id"].as_str().unwrap();
+        let installment = data["installments"][1]["transactionId"].as_str().unwrap();
+
+        let live = call(
+            fortuna_api_transactions_by_id_hard_delete,
+            &routed(&token, installment),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, live.status, "{}", live.body);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_installment_plans_by_id_delete,
+                &routed(&token, id)
+            )
+            .status
+        );
+        let erased = call(
+            fortuna_api_transactions_by_id_hard_delete,
+            &routed(&token, installment),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, erased.status, "{}", erased.body);
+        let remaining: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM native_offline_record
+                 WHERE resource IN ('installment-plans', 'transactions')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(0, remaining);
         stop();
         let _ = std::fs::remove_file(path);
     }

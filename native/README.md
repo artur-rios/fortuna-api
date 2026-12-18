@@ -68,7 +68,7 @@ HTTP-host health routes are not exported at all.
 
 ### Exported but not implemented offline
 
-Every eligible route has an export, so the ABI stays stable, but 18 of them are not implemented by the
+Every eligible route has an export, so the ABI stays stable, but 14 of them are not implemented by the
 native core. Each answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
 error names the route and the reason, before and after initialization alike, and does no work: no job
 is queued, no record is stored. `fortuna_capabilities` lists them under `notImplemented` (same fields
@@ -80,7 +80,6 @@ available offline without calling them. The generated header lists them too.
 | `POST /api/imports/excel`, `POST /api/imports/pdf`, `POST /api/import-jobs/{id}/retry` | No workbook or PDF statement parser exists natively, so an import would not be processed |
 | `POST /api/exports` | No data-set export renderer exists natively; the personal data archive is available |
 | `/api/reports/*` (4), `/api/projections/*` (2) | Reports and projections are not computed natively |
-| `/api/installment-plans` and `/api/installment-plans/{id}` (4) | Splitting a purchase into installments assigned to billing cycles is not implemented |
 | `POST /api/recurring-transactions/materialize` | Occurrences are not materialized natively |
 | `GET /api/budgets/{id}/consumption`, `GET /api/goals/{id}/progress` | Consumption and progress are not computed natively |
 | `POST /api/transactions/{id}/reconcile` | Needs imported records, which the native core does not create |
@@ -110,6 +109,22 @@ transfer cascade of the HTTP host's transaction store, with its validation messa
   leg and the transfer. A transfer left half-deleted is deleted whole.
 - A leg's update may change only its description, category and tags (`400` otherwise).
 - A transfer whose destination is a statement pays it, as settling the statement does (below).
+
+### Installment plans ported from the HTTP API
+
+Installment plans (UC-36) follow the HTTP host's `RecordInstallmentPlanCommandHandler`,
+`InstallmentPlan.TrySplit` and `EfInstallmentPlanStore`:
+
+- A purchase is split into card charges that add up to its total. The first one takes the
+  rounding remainder.
+- Each charge falls in the billing cycle after the previous one, on the purchase's day of the
+  month, clamped to that cycle. Each is assigned to its cycle's statement, late-arriving after a
+  settled one.
+- In another currency the total is converted at the purchase date's rate, and each installment
+  keeps its share of the original amount.
+- Installments carry `installmentPlanId` and `installmentNumber`. One is deleted, restored or
+  erased only with the whole plan, and keeps its amount, direction and date (`400` otherwise).
+- A plan with an installment in a settled statement is frozen (`409`).
 
 ### Credit-card statements ported from the HTTP API
 
