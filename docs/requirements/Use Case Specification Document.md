@@ -121,15 +121,16 @@ graph LR
 | UC-36 | HTTP + native. Installments are split, assigned to billing cycles and deleted or restored with their plan as the HTTP host does. |
 | UC-37, UC-39 | HTTP + native. |
 | UC-38 | HTTP + native. Offline, the run is one store transaction: a store failure records nothing and answers `500` instead of being reported per occurrence (AF-04). |
-| UC-40 | HTTP only (native `501`). Reconciliation needs imported records, which the native core does not create. |
+| UC-40 | HTTP only (native `501`). Reconciling a transaction with an imported record is not implemented natively. |
 | UC-41 … UC-48 | HTTP + native. Category reassignment (UC-44), counterparty merging and category suggestion (UC-47) apply the HTTP rules, messages and statuses; a transaction or recurring rule naming a counterparty is linked to it as over HTTP. |
 | UC-49 | HTTP + native. |
 | UC-50 | HTTP + native. |
 | UC-51 | HTTP + native. |
 | UC-52 … UC-53 | HTTP + native. |
 | UC-54 … UC-58 | HTTP only. Pluggy discovery and every connection operation require its remote service and are deliberately absent from the native header. |
-| UC-59, UC-60, UC-62 | HTTP only (native `501`). The native core has no workbook or PDF statement parser, so it queues no import and retries none. |
-| UC-61, UC-63 | HTTP + native reads. Natively they list only the import jobs earlier versions accepted without processing, reported as failed with the reason, and no imported records. |
+| UC-59 | HTTP + native. Natively the workbook travels as base64 in the JSON body's `content`, beside the HTTP form's fields. A text amount with a comma is read the pt-BR way first. |
+| UC-60 | HTTP only (native `501`). The native core has no PDF statement parser. |
+| UC-61 … UC-63 | HTTP + native. Natively a job's counts come from the records it stored. An import that earlier versions accepted without processing reads as failed with the reason, and cannot be retried: its file was not kept. |
 | UC-64 … UC-66 | HTTP + native. Attachments. |
 | UC-67 … UC-69 | HTTP + native. Natively a drill-down key is signed per process, so a restart expires it. |
 | UC-70 … UC-72 | HTTP + native. Natively the projection horizon's maximum is the HTTP default, 366 days. |

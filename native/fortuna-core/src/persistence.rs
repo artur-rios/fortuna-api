@@ -1034,6 +1034,104 @@ impl RecordTransaction<'_> {
         Ok(removed > 0)
     }
 
+    /// Queues a new job of `kind` for the owner, pending, with the file it processes.
+    pub(crate) fn create_job_with_file(
+        &self,
+        kind: &str,
+        request: &Value,
+        content: &[u8],
+    ) -> Result<Value, StoreError> {
+        let id = Uuid::new_v4();
+        let request_json = serde_json::to_string(request).map_err(|_| StoreError)?;
+        self.transaction
+            .execute(
+                "INSERT INTO native_operation_job(public_id, user_id, kind, status, progress, request_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 1, 0, ?4, ?5, ?5)",
+                params![id.to_string(), self.user_id.to_string(), kind, request_json, self.timestamp],
+            )
+            .map_err(|_| StoreError)?;
+        self.transaction
+            .execute(
+                "INSERT INTO native_import_file(job_id, content) VALUES (?1, ?2)",
+                params![id.to_string(), content],
+            )
+            .map_err(|_| StoreError)?;
+        Ok(job_json(
+            id,
+            kind,
+            (1, 0, None),
+            request,
+            self.timestamp,
+            self.timestamp,
+        ))
+    }
+
+    /// The owner's job `id`, of any kind.
+    pub(crate) fn job(&self, id: Uuid) -> Result<Option<Value>, StoreError> {
+        self.transaction
+            .query_row(
+                "SELECT kind, status, progress, request_json, created_at, updated_at, failure_reason
+                 FROM native_operation_job WHERE user_id = ?1 AND public_id = ?2",
+                params![self.user_id.to_string(), id.to_string()],
+                |row| {
+                    let kind: String = row.get(0)?;
+                    let request_json: String = row.get(3)?;
+                    let request = serde_json::from_str(&request_json).unwrap_or(Value::Null);
+                    let failure_reason: Option<String> = row.get(6)?;
+                    Ok(job_json(
+                        id,
+                        &kind,
+                        (row.get(1)?, row.get(2)?, failure_reason.as_deref()),
+                        &request,
+                        &row.get::<_, String>(4)?,
+                        &row.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| StoreError)
+    }
+
+    /// Moves the owner's job `id` to `status`, stamped with this transaction's time.
+    pub(crate) fn set_job_state(
+        &self,
+        id: Uuid,
+        status: i64,
+        progress: i64,
+        failure_reason: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.transaction
+            .execute(
+                "UPDATE native_operation_job
+                 SET status = ?1, progress = ?2, failure_reason = ?3, updated_at = ?4
+                 WHERE user_id = ?5 AND public_id = ?6",
+                params![
+                    status,
+                    progress,
+                    failure_reason,
+                    self.timestamp,
+                    self.user_id.to_string(),
+                    id.to_string()
+                ],
+            )
+            .map_err(|_| StoreError)?;
+        Ok(())
+    }
+
+    /// The file the owner's job `id` processes, when it is kept.
+    pub(crate) fn job_file(&self, id: Uuid) -> Result<Option<Vec<u8>>, StoreError> {
+        self.transaction
+            .query_row(
+                "SELECT file.content FROM native_import_file AS file
+                 JOIN native_operation_job AS job ON job.public_id = file.job_id
+                 WHERE job.user_id = ?1 AND file.job_id = ?2",
+                params![self.user_id.to_string(), id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| StoreError)
+    }
+
     /// Stores a new record; the identifier may be chosen by the caller, the lifecycle fields
     /// never are.
     pub(crate) fn insert(&self, resource: &str, mut body: Value) -> Result<Value, StoreError> {
@@ -1433,6 +1531,17 @@ fn migrate(database_path: &Path) -> rusqlite::Result<()> {
         )?;
         transaction.commit()?;
     }
+    // Version 8 (6 and 7 are data migrations, see `NativeStore::initialize`): an import keeps
+    // its file beside its job, so the job can run in the background and be retried after a
+    // failure, as the HTTP host keeps the file in the job's payload.
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS native_import_file (
+             job_id TEXT PRIMARY KEY NOT NULL
+                 REFERENCES native_operation_job(public_id) ON DELETE CASCADE,
+             content BLOB NOT NULL
+         );
+         INSERT OR IGNORE INTO native_schema_migration(version) VALUES (8);",
+    )?;
     Ok(())
 }
 
