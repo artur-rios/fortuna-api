@@ -19,6 +19,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod aggregation;
 mod classification;
+mod export;
 mod installment;
 mod materialize;
 mod operation;
@@ -1205,7 +1206,7 @@ mod tests {
         // Every eligible route is exported; the ones the core does not implement are reported
         // as such instead of as available operations.
         assert_eq!(116, operations.len() + not_implemented.len());
-        assert_eq!(111, operations.len());
+        assert_eq!(112, operations.len());
         assert!(!operations.iter().any(|operation| {
             operation["method"] == "POST" && operation["path"] == "/api/imports/excel"
         }));
@@ -1582,17 +1583,12 @@ mod tests {
             &serde_json::json!({"token":token,"body":{"fileName":"records.xlsx","content":"AA=="}})
                 .to_string(),
         );
-        // Imports and exports are not implemented offline and say so rather than pretending.
+        // Imports are not implemented offline and say so rather than pretending.
         assert_eq!(
             FORTUNA_STATUS_NOT_IMPLEMENTED, import.status,
             "{}",
             import.body
         );
-        let export = call(
-            fortuna_api_exports_post,
-            &serde_json::json!({"token":token,"body":{"dataSet":1}}).to_string(),
-        );
-        assert_eq!(FORTUNA_STATUS_NOT_IMPLEMENTED, export.status);
         stop();
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
     }
@@ -2856,7 +2852,6 @@ mod tests {
                 "fortuna_api_import_jobs_by_id_retry_post",
                 fortuna_api_import_jobs_by_id_retry_post,
             ),
-            ("fortuna_api_exports_post", fortuna_api_exports_post),
             (
                 "fortuna_api_transactions_by_id_reconcile_post",
                 fortuna_api_transactions_by_id_reconcile_post,
@@ -7347,6 +7342,271 @@ mod tests {
                 "PageSize must be at least 1."
             ]),
             body_of(&checked)["errors"]
+        );
+
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Data-set exports (UC-73, #200)
+
+    fn exported(token: &str, body: Value) -> (Value, Vec<u8>) {
+        let response = call(
+            fortuna_api_exports_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        let body = body_of(&response);
+        let content = STANDARD
+            .decode(body["data"]["content"].as_str().unwrap())
+            .unwrap();
+        (body, content)
+    }
+
+    #[test]
+    fn given_records_when_exported_then_csv_xlsx_and_pdf_carry_rows_and_totals() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let ledger = aggregation_ledger(&token);
+        let request = |format: &str, extra: Value| {
+            let mut body = serde_json::json!({"recordSet": " Transactions ",
+                "columns": ["categoryName", "amount", "occurredOn"],
+                "filters": [{"field": "direction", "operator": "eq", "value": "Expense"},
+                    {"field": "amount", "operator": "gte", "value": "50"}],
+                "sorts": [{"field": "amount"}], "format": format});
+            for (field, value) in extra.as_object().unwrap() {
+                body[field] = value.clone();
+            }
+            body
+        };
+
+        // CSV in the locale asked for: its separator, numbers and dates; the currency column
+        // added for the money column; totals by currency without a display currency.
+        let (csv, content) = exported(
+            &token,
+            request("CSV", serde_json::json!({"locale": "en-us"})),
+        );
+        assert_eq!("The export was created successfully.", csv["messages"][0]);
+        let data = &csv["data"];
+        assert_eq!(
+            (1, 1, 3, "text/csv; charset=utf-8"),
+            (
+                data["delivery"].as_i64().unwrap(),
+                data["format"].as_i64().unwrap(),
+                data["rowCount"].as_i64().unwrap(),
+                data["contentType"].as_str().unwrap()
+            )
+        );
+        let file_name = data["fileName"].as_str().unwrap();
+        assert!(
+            file_name.starts_with("fortuna-transactions-") && file_name.ends_with(".csv"),
+            "{file_name}"
+        );
+        assert_eq!("fortuna-transactions-.csv".len() + 14, file_name.len());
+        assert_eq!(&[0xEF, 0xBB, 0xBF], &content[..3]);
+        assert_eq!(
+            "categoryName,amount,occurredOn,currencyCode\n\
+             Food,50,1/20/2026,BRL\n\
+             Groceries,100,1/10/2026,BRL\n\
+             Rent,300,2/5/2026,BRL\n\
+             \n\
+             Totals\n\
+             Column,Currency,Value\n\
+             amount,BRL,450\n",
+            String::from_utf8(content[3..].to_vec()).unwrap()
+        );
+
+        // The default locale is pt-BR; text that could run as a formula is neutralized and
+        // text holding the separator is quoted; a display currency converts the totals.
+        expense(&token, &ledger.wallet, &ledger.food, "12.5", "2026-03-01");
+        let formula = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": ledger.wallet, "direction": 1,
+                "amount": "1", "occurredOn": "2026-03-02", "categoryId": ledger.food,
+                "description": "=SUM(A1);x"}),
+        );
+        let (_, content) = exported(
+            &token,
+            serde_json::json!({"recordSet": "transactions",
+                "columns": ["description", "amount", "occurredOn", "currencyCode"],
+                "filters": [{"field": "occurredOn", "operator": "gte", "value": "2026-02-10"}],
+                "sorts": [{"field": "occurredOn"}], "format": "csv",
+                "displayCurrencyCode": "brl"}),
+        );
+        assert_eq!(
+            "description;amount;occurredOn;currencyCode\n\
+             ;10;10/02/2026;USD\n\
+             ;12,5;01/03/2026;BRL\n\
+             \"'=SUM(A1);x\";1;02/03/2026;BRL\n\
+             \n\
+             Totals\n\
+             Column;Currency;Value\n\
+             amount;BRL;63,5\n",
+            String::from_utf8(content[3..].to_vec()).unwrap()
+        );
+        assert!(!formula.is_empty());
+
+        // A workbook: one sheet of the same cells, the totals below a blank row.
+        let (xlsx, content) = exported(&token, request(" Excel ", serde_json::json!({})));
+        assert_eq!(
+            (
+                2,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ),
+            (
+                xlsx["data"]["format"].as_i64().unwrap(),
+                xlsx["data"]["contentType"].as_str().unwrap()
+            )
+        );
+        assert!(
+            xlsx["data"]["fileName"]
+                .as_str()
+                .unwrap()
+                .ends_with(".xlsx")
+        );
+        let mut workbook = ZipArchive::new(Cursor::new(content)).unwrap();
+        let mut sheet = String::new();
+        workbook
+            .by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut sheet)
+            .unwrap();
+        let cells: Vec<(String, String)> = sheet
+            .split("<c r=\"")
+            .skip(1)
+            .map(|cell| {
+                let reference = cell.split('"').next().unwrap().to_owned();
+                let text = cell
+                    .split("<t>")
+                    .nth(1)
+                    .unwrap()
+                    .split("</t>")
+                    .next()
+                    .unwrap();
+                (reference, text.to_owned())
+            })
+            .collect();
+        let expected: Vec<(String, String)> = [
+            ("A1", "categoryName"),
+            ("B1", "amount"),
+            ("C1", "occurredOn"),
+            ("D1", "currencyCode"),
+            ("A2", "Food"),
+            ("B2", "50"),
+            ("C2", "20/01/2026"),
+            ("D2", "BRL"),
+            ("A3", "Groceries"),
+            ("B3", "100"),
+            ("C3", "10/01/2026"),
+            ("D3", "BRL"),
+            ("A4", "Rent"),
+            ("B4", "300"),
+            ("C4", "05/02/2026"),
+            ("D4", "BRL"),
+            ("A6", "Totals"),
+            ("A7", "Column"),
+            ("B7", "Currency"),
+            ("C7", "Value"),
+            ("A8", "amount"),
+            ("B8", "BRL"),
+            ("C8", "450"),
+        ]
+        .iter()
+        .map(|(reference, text)| ((*reference).to_owned(), (*text).to_owned()))
+        .collect();
+        assert_eq!(expected, cells);
+        assert!(!sheet.contains("<row r=\"5\""), "{sheet}");
+        for part in [
+            "[Content_Types].xml",
+            "_rels/.rels",
+            "xl/workbook.xml",
+            "xl/_rels/workbook.xml.rels",
+        ] {
+            assert!(workbook.by_name(part).is_ok(), "{part}");
+        }
+
+        // A PDF: a title, the header, one line per row and the totals, with a valid xref.
+        let (pdf, content) = exported(
+            &token,
+            request("pdf", serde_json::json!({"locale": "en-US"})),
+        );
+        assert_eq!("application/pdf", pdf["data"]["contentType"]);
+        let text = content
+            .iter()
+            .map(|byte| char::from(*byte))
+            .collect::<String>();
+        assert!(text.starts_with("%PDF-1.4\n") && text.ends_with("%%EOF"));
+        for line in [
+            "(Fortuna export: transactions) Tj T*",
+            "(categoryName | amount | occurredOn | currencyCode) Tj T*",
+            "(Food | 50 | 1/20/2026 | BRL) Tj T*",
+            "(Totals) Tj T*",
+            "(amount | BRL | 450) Tj T*",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
+        let start: usize = text
+            .rsplit("startxref\n")
+            .next()
+            .unwrap()
+            .trim_end_matches("\n%%EOF")
+            .parse()
+            .unwrap();
+        assert!(text[start..].starts_with("xref\n0 6\n"));
+        let second = text[start..].lines().nth(4).unwrap();
+        let offset: usize = second[..10].parse().unwrap();
+        assert!(text[offset..].starts_with("2 0 obj\n<< /Type /Pages /Count 1"));
+
+        // The validator's and the reader's refusals.
+        let refusal = |body: Value| {
+            let response = call(
+                fortuna_api_exports_post,
+                &serde_json::json!({"token": token, "body": body}).to_string(),
+            );
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, response.status,
+                "{}",
+                response.body
+            );
+            body_of(&response)["errors"].clone()
+        };
+        assert_eq!(
+            serde_json::json!([
+                "RecordSet is required.",
+                "At least one column is required.",
+                "Format must be one of: csv, xlsx, pdf."
+            ]),
+            refusal(serde_json::json!({}))
+        );
+        assert_eq!(
+            serde_json::json!([
+                "Columns must not contain duplicates.",
+                "Locale must be a specific culture name.",
+                "DisplayCurrencyCode must be a three-letter currency code.",
+                "Every filter value is required.",
+                "Every sort field is required."
+            ]),
+            refusal(
+                serde_json::json!({"recordSet": "tags", "columns": ["name", "Name"],
+                "format": "pdf", "locale": "xx-YY", "displayCurrencyCode": "EURO",
+                "filters": [{"field": "name", "value": null}], "sorts": [{"field": " "}]})
+            )
+        );
+        assert_eq!(
+            serde_json::json!(["The display currency is not supported."]),
+            refusal(request(
+                "csv",
+                serde_json::json!({"displayCurrencyCode": "XYZ"})
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Column 'colour' is not supported by record set 'tags'."]),
+            refusal(
+                serde_json::json!({"recordSet": "tags", "columns": ["colour"],
+                "format": "csv"})
+            )
         );
 
         stop();

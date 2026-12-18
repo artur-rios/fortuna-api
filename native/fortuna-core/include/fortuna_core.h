@@ -161,7 +161,6 @@ extern "C" {
  * Exported but not implemented offline: each of these always answers
  * FORTUNA_STATUS_NOT_IMPLEMENTED (501) with a failure envelope stating the reason, and
  * fortuna_capabilities lists it under notImplemented instead of operations:
- *   POST /api/exports
  *   POST /api/import-jobs/{id}/retry
  *   POST /api/imports/excel
  *   POST /api/imports/pdf
