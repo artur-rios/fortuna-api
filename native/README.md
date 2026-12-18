@@ -68,7 +68,7 @@ HTTP-host health routes are not exported at all.
 
 ### Exported but not implemented offline
 
-Every eligible route has an export, so the ABI stays stable, but 4 of them are not implemented by the
+Every eligible route has an export, so the ABI stays stable, but 2 of them are not implemented by the
 native core. Each answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
 error names the route and the reason, before and after initialization alike, and does no work: no job
 is queued, no record is stored. `fortuna_capabilities` lists them under `notImplemented` (same fields
@@ -77,8 +77,8 @@ available offline without calling them. The generated header lists them too.
 
 | Routes | Why |
 | --- | --- |
-| `POST /api/imports/excel`, `POST /api/imports/pdf`, `POST /api/import-jobs/{id}/retry` | No workbook or PDF statement parser exists natively, so an import would not be processed |
-| `POST /api/transactions/{id}/reconcile` | Needs imported records, which the native core does not create |
+| `POST /api/imports/pdf` | No PDF statement parser exists natively, so an import would not be processed |
+| `POST /api/transactions/{id}/reconcile` | Reconciling with an imported record is not implemented natively |
 
 Earlier versions answered these with a success while doing nothing: imports and exports returned
 `202` and marked their job completed without parsing or rendering anything, and the rest stored the
@@ -86,8 +86,39 @@ request as one generic record. Schema migration 5 marks every such import and ex
 the reason, so a client shows that the file was never imported. The generic records are kept and
 are part of the personal data archive.
 
-Import-job reads (`GET /api/import-jobs`, `GET /api/import-jobs/{id}`, its `records`) and
-`GET /api/exports/{id}` remain available, so those jobs can still be seen.
+Those jobs can still be read through `GET /api/import-jobs` and `GET /api/exports/{id}`. Their files
+were not kept, so retrying one answers `409`.
+
+### Excel imports ported from the HTTP API
+
+`POST /api/imports/excel` (UC-59), `GET /api/import-jobs`, `GET /api/import-jobs/{id}`, its `records`
+(UC-61, UC-63) and `POST /api/import-jobs/{id}/retry` (UC-62) follow the HTTP host's validator, command
+handlers, `ExcelWorkbookParser`, `ExcelImportJobHandler`, `EfExcelImportStore` and import-job queries:
+
+- **Request:** the HTTP form's fields as JSON (`targetId`, `targetType`, `dateColumn`, `amountColumn`,
+  `directionColumn`, `descriptionColumn`, `categoryColumn`, `externalIdColumn`,
+  `createMissingCategories`), with `fileName` and the workbook as base64 in `content` in place of
+  `File`. Up to 10 MiB, as `FORTUNA_EXCEL_IMPORT_MAX_BYTES` defaults. The header is checked at
+  once, and the import is queued (`202`) and processed by a worker.
+- **Rows:** the first sheet's first used row names the columns. A date cell or serial number is a
+  date; text is read day first when it has a slash, else month first. A number cell is an amount;
+  text with a comma is read the pt-BR way first. Directions take the parser's English and
+  Portuguese words, or `1` and `2`.
+- **Outcomes:** every row is stored as an imported record, `Imported`, `Duplicate` or `Rejected`
+  with the parser's reason. A duplicate has the date, the stored amount and the target of a
+  transaction that existed before the import, and its external id when the row has one, or
+  repeats a row of the same file. An amount beyond `numeric(19,4)` fails the whole import and
+  keeps nothing.
+- **Transactions:** an imported row becomes a reconciled transaction marked as imported from
+  Excel. A missing category is created when asked, else the row goes to `Uncategorized`. A card
+  charge joins its billing cycle's statement, the next open one when that cycle is settled.
+- **Jobs:** schema migration 8 keeps each import's file beside its job, so a failed job can be
+  retried. A job's counts come from its records. The list filters by `sourceType` and `status`
+  and sorts as the HTTP host does.
+
+The core reads the workbook with `calamine`. Text cells follow the parser's own rules. The HTTP host
+first converts a cell with ClosedXML, which in its invariant culture reads a text `12,50` as `1250`.
+Cell text in `rawPayload` is written as ClosedXML's defaults write it (`1/10/2026`, `TRUE`, `1E+15`).
 
 ### Transfers ported from the HTTP API
 

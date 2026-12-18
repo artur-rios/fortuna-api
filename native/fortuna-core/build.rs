@@ -145,12 +145,11 @@ fn exclusion_reason(_method: &str, path: &str) -> Option<&'static str> {
 /// `FORTUNA_STATUS_NOT_IMPLEMENTED` (501) instead of reporting success for work it did not do,
 /// and `fortuna_capabilities` lists it under `notImplemented` rather than `operations`.
 fn not_implemented_reason(method: &str, path: &str) -> Option<&'static str> {
-    const IMPORTS: &str = "File ingestion is not implemented by the native core: it has no workbook or PDF statement parser, so an offline import would not be processed.";
+    const IMPORTS: &str = "PDF invoice import is not implemented by the native core: it has no PDF statement parser, so an offline import would not be processed.";
     const RECONCILIATION: &str =
-        "Reconciliation needs imported records, which the native core does not create.";
+        "Reconciling a transaction with an imported record is not implemented by the native core.";
     match (method, path) {
-        ("post", "/api/imports/excel" | "/api/imports/pdf") => Some(IMPORTS),
-        ("post", "/api/import-jobs/{id}/retry") => Some(IMPORTS),
+        ("post", "/api/imports/pdf") => Some(IMPORTS),
         ("post", "/api/transactions/{id}/reconcile") => Some(RECONCILIATION),
         _ => None,
     }

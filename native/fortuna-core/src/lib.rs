@@ -20,6 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod aggregation;
 mod classification;
 mod export;
+mod import;
 mod installment;
 mod materialize;
 mod operation;
@@ -1206,14 +1207,14 @@ mod tests {
         // Every eligible route is exported; the ones the core does not implement are reported
         // as such instead of as available operations.
         assert_eq!(116, operations.len() + not_implemented.len());
-        assert_eq!(112, operations.len());
+        assert_eq!(114, operations.len());
         assert!(!operations.iter().any(|operation| {
-            operation["method"] == "POST" && operation["path"] == "/api/imports/excel"
+            operation["method"] == "POST" && operation["path"] == "/api/imports/pdf"
         }));
         assert!(not_implemented.iter().any(|operation| {
             operation["method"] == "POST"
-                && operation["path"] == "/api/imports/excel"
-                && operation["symbol"] == "fortuna_api_imports_excel_post"
+                && operation["path"] == "/api/imports/pdf"
+                && operation["symbol"] == "fortuna_api_imports_pdf_post"
                 && operation["longRunning"] == true
         }));
         assert!(operations.iter().any(|operation| {
@@ -1579,11 +1580,11 @@ mod tests {
         );
 
         let import = call(
-            fortuna_api_imports_excel_post,
-            &serde_json::json!({"token":token,"body":{"fileName":"records.xlsx","content":"AA=="}})
+            fortuna_api_imports_pdf_post,
+            &serde_json::json!({"token":token,"body":{"fileName":"invoice.pdf","content":"AA=="}})
                 .to_string(),
         );
-        // Imports are not implemented offline and say so rather than pretending.
+        // PDF imports are not implemented offline and say so rather than pretending.
         assert_eq!(
             FORTUNA_STATUS_NOT_IMPLEMENTED, import.status,
             "{}",
@@ -2409,7 +2410,7 @@ mod tests {
     }
 
     #[test]
-    fn given_jobs_of_each_kind_when_read_through_job_routes_then_kinds_stay_apart_and_retry_is_not_implemented()
+    fn given_jobs_of_each_kind_when_read_through_job_routes_then_kinds_stay_apart_and_retry_needs_the_file()
      {
         let _guard = test_guard();
         stop();
@@ -2466,12 +2467,12 @@ mod tests {
             body_of(&listed)["data"][0]["failureReason"]
         );
 
-        // Nothing would process a requeued import, so retrying is refused, not faked.
+        // An import failed before files were kept has nothing to process again.
         let retried = call(fortuna_api_import_jobs_by_id_retry_post, &import_route);
+        assert_eq!(FORTUNA_STATUS_CONFLICT, retried.status, "{}", retried.body);
         assert_eq!(
-            FORTUNA_STATUS_NOT_IMPLEMENTED, retried.status,
-            "{}",
-            retried.body
+            "The source file is no longer retained. Upload the file again to create a new import job.",
+            body_of(&retried)["errors"][0]
         );
         let status: i64 = connection
             .query_row(
@@ -2843,15 +2844,7 @@ mod tests {
     /// availability contract instead of re-deriving it from the generator under test.
     fn unimplemented_exports() -> Vec<(&'static str, NativeOperationFunction)> {
         vec![
-            (
-                "fortuna_api_imports_excel_post",
-                fortuna_api_imports_excel_post,
-            ),
             ("fortuna_api_imports_pdf_post", fortuna_api_imports_pdf_post),
-            (
-                "fortuna_api_import_jobs_by_id_retry_post",
-                fortuna_api_import_jobs_by_id_retry_post,
-            ),
             (
                 "fortuna_api_transactions_by_id_reconcile_post",
                 fortuna_api_transactions_by_id_reconcile_post,
@@ -7342,6 +7335,871 @@ mod tests {
                 "PageSize must be at least 1."
             ]),
             body_of(&checked)["errors"]
+        );
+
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Excel imports and import jobs (UC-59, UC-61 … UC-63, #200)
+
+    enum Sheet {
+        Text(&'static str),
+        Owned(String),
+        Number(f64),
+        Date(f64),
+        Bool(bool),
+        Empty,
+    }
+
+    /// An xlsx workbook of one sheet, its cells typed as Excel stores them: text inline, numbers
+    /// and booleans as values, dates as serial numbers in a date format.
+    fn workbook(rows: Vec<Vec<Sheet>>) -> Vec<u8> {
+        let mut sheet = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet \
+             xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>",
+        );
+        for (index, cells) in rows.iter().enumerate() {
+            let row = index + 1;
+            sheet.push_str(&format!("<row r=\"{row}\">"));
+            for (column, cell) in cells.iter().enumerate() {
+                let reference =
+                    format!("{}{row}", char::from(b'A' + u8::try_from(column).unwrap()));
+                let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;");
+                sheet.push_str(&match cell {
+                    Sheet::Text(text) => format!(
+                        "<c r=\"{reference}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
+                        escape(text)
+                    ),
+                    Sheet::Owned(text) => format!(
+                        "<c r=\"{reference}\" t=\"inlineStr\"><is><t>{}</t></is></c>",
+                        escape(text)
+                    ),
+                    Sheet::Number(value) => format!("<c r=\"{reference}\"><v>{value}</v></c>"),
+                    Sheet::Date(serial) => {
+                        format!("<c r=\"{reference}\" s=\"1\"><v>{serial}</v></c>")
+                    }
+                    Sheet::Bool(flag) => {
+                        format!("<c r=\"{reference}\" t=\"b\"><v>{}</v></c>", u8::from(*flag))
+                    }
+                    Sheet::Empty => String::new(),
+                });
+            }
+            sheet.push_str("</row>");
+        }
+        sheet.push_str("</sheetData></worksheet>");
+        let parts = [
+            ("[Content_Types].xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/></Types>".to_owned()),
+            ("_rels/.rels", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>".to_owned()),
+            ("xl/workbook.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Transactions\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>".to_owned()),
+            ("xl/_rels/workbook.xml.rels", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>".to_owned()),
+            ("xl/styles.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"1\"><font/></fonts><fills count=\"1\"><fill/></fills><borders count=\"1\"><border/></borders><cellStyleXfs count=\"1\"><xf/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\"/><xf numFmtId=\"14\" applyNumberFormat=\"1\"/></cellXfs></styleSheet>".to_owned()),
+            ("xl/worksheets/sheet1.xml", sheet),
+        ];
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, content) in parts {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zip, content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn headers() -> Vec<Sheet> {
+        [
+            "Date",
+            "Amount",
+            "Direction",
+            "Memo",
+            "Category",
+            "Id",
+            "Extra",
+        ]
+        .map(Sheet::Text)
+        .into_iter()
+        .collect()
+    }
+
+    fn import_body(target: &str, target_type: Value, content: &[u8], extra: Value) -> Value {
+        let mut body = serde_json::json!({"targetId": target, "targetType": target_type,
+            "fileName": "bank.xlsx", "content": STANDARD.encode(content),
+            "dateColumn": "Date", "amountColumn": "Amount", "directionColumn": "Direction",
+            "descriptionColumn": "Memo", "categoryColumn": "Category",
+            "externalIdColumn": "Id", "createMissingCategories": true});
+        for (field, value) in extra.as_object().unwrap() {
+            body[field] = value.clone();
+        }
+        body
+    }
+
+    fn import(token: &str, body: Value) -> Response {
+        call(
+            fortuna_api_imports_excel_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        )
+    }
+
+    /// Waits for an import job to finish and answers it.
+    fn finished_job(token: &str, id: &str) -> Value {
+        (0..500)
+            .find_map(|_| {
+                let response = call(
+                    fortuna_api_import_jobs_by_id_get,
+                    &serde_json::json!({"token": token, "route": {"id": id}}).to_string(),
+                );
+                assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+                let job = body_of(&response);
+                if matches!(job["data"]["status"].as_i64(), Some(3 | 4)) {
+                    Some(job)
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    None
+                }
+            })
+            .expect("the import did not finish")
+    }
+
+    fn imported(token: &str, body: Value) -> Value {
+        let response = import(token, body);
+        assert_eq!(
+            FORTUNA_STATUS_ACCEPTED, response.status,
+            "{}",
+            response.body
+        );
+        let queued = body_of(&response);
+        assert_eq!("Excel import queued successfully.", queued["messages"][0]);
+        assert_eq!(1, queued["data"]["status"]);
+        finished_job(token, queued["data"]["importJobId"].as_str().unwrap())["data"].clone()
+    }
+
+    fn counts(job: &Value) -> (i64, i64, i64, i64, i64) {
+        (
+            job["status"].as_i64().unwrap(),
+            job["processedCount"].as_i64().unwrap(),
+            job["importedCount"].as_i64().unwrap(),
+            job["duplicateCount"].as_i64().unwrap(),
+            job["rejectedCount"].as_i64().unwrap(),
+        )
+    }
+
+    fn records_of(token: &str, job: &Value) -> Vec<Value> {
+        let response = call(
+            fortuna_api_import_jobs_by_id_records_get,
+            &serde_json::json!({"token": token, "route": {"id": job["id"]}}).to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        let body = body_of(&response);
+        assert_eq!(
+            "Import job records listed successfully.",
+            body["messages"][0]
+        );
+        body["data"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn given_a_workbook_when_imported_then_rows_become_transactions_duplicates_and_rejections() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let wallet = account_in(&token, "Wallet", "BRL", "0");
+        let food = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Food"}),
+        );
+        let mut rows = vec![headers()];
+        rows.extend([
+            // Typed date and amount; the category matches an existing one ignoring case.
+            vec![
+                Sheet::Date(46032.0),
+                Sheet::Number(10.0),
+                Sheet::Text("expense"),
+                Sheet::Text("Lunch & <tea>"),
+                Sheet::Text("food"),
+                Sheet::Text("A1"),
+                Sheet::Text("é"),
+            ],
+            // Text date and amount the pt-BR way; a missing category is created.
+            vec![
+                Sheet::Text("15/01/2026"),
+                Sheet::Text("12,50"),
+                Sheet::Text("Entrada"),
+                Sheet::Text("  Pay  "),
+                Sheet::Text("Salary"),
+                Sheet::Text("A2"),
+                Sheet::Empty,
+            ],
+            // The first row again: a duplicate within the file.
+            vec![
+                Sheet::Date(46032.0),
+                Sheet::Number(10.0),
+                Sheet::Text("DEBIT"),
+                Sheet::Text("Lunch"),
+                Sheet::Text("Food"),
+                Sheet::Text("A1"),
+                Sheet::Empty,
+            ],
+            vec![
+                Sheet::Text("nope"),
+                Sheet::Number(3.0),
+                Sheet::Text("expense"),
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+            ],
+            vec![
+                Sheet::Text("2026-01-11"),
+                Sheet::Text("-5"),
+                Sheet::Text("expense"),
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+            ],
+            vec![
+                Sheet::Text("2026-01-11"),
+                Sheet::Number(5.0),
+                Sheet::Text("sideways"),
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+            ],
+            // A cell only under no header: skipped, not rejected.
+            vec![
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Text("note"),
+            ],
+            vec![
+                Sheet::Text("1/13/2026"),
+                Sheet::Number(4.0),
+                Sheet::Number(1.0),
+                Sheet::Empty,
+                Sheet::Owned("c".repeat(201)),
+                Sheet::Empty,
+                Sheet::Empty,
+            ],
+            // A date serial in a plain number cell; an amount finer than stored; no category.
+            vec![
+                Sheet::Number(46033.0),
+                Sheet::Number(7.123_456),
+                Sheet::Number(2.0),
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Bool(true),
+            ],
+            vec![
+                Sheet::Text("2026-01-12"),
+                Sheet::Number(0.000_04),
+                Sheet::Text("expense"),
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+            ],
+        ]);
+        let content = workbook(rows);
+
+        let job = imported(
+            &token,
+            import_body(
+                &wallet,
+                serde_json::json!(1),
+                &content,
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!((3, 9, 3, 1, 5), counts(&job), "{job}");
+        assert_eq!(3, job["sourceType"]);
+        assert!(job["failureReason"].is_null());
+        let records = records_of(&token, &job);
+        let outcomes: Vec<(i64, Value, Value, Value)> = records
+            .iter()
+            .map(|record| {
+                (
+                    record["outcome"].as_i64().unwrap(),
+                    record["amount"].clone(),
+                    record["occurredOn"].clone(),
+                    record["rejectionReason"].clone(),
+                )
+            })
+            .collect();
+        let rejected = |reason: &str| Value::String(reason.to_owned());
+        assert_eq!(
+            vec![
+                (
+                    1,
+                    serde_json::json!("10"),
+                    serde_json::json!("2026-01-10"),
+                    Value::Null
+                ),
+                (
+                    1,
+                    serde_json::json!("12.5"),
+                    serde_json::json!("2026-01-15"),
+                    Value::Null
+                ),
+                (
+                    2,
+                    serde_json::json!("10"),
+                    serde_json::json!("2026-01-10"),
+                    Value::Null
+                ),
+                (
+                    3,
+                    serde_json::json!("3"),
+                    Value::Null,
+                    rejected("The row date could not be parsed.")
+                ),
+                (
+                    3,
+                    Value::Null,
+                    serde_json::json!("2026-01-11"),
+                    rejected("The row amount could not be parsed.")
+                ),
+                (
+                    3,
+                    serde_json::json!("5"),
+                    serde_json::json!("2026-01-11"),
+                    rejected("The row direction could not be parsed.")
+                ),
+                (
+                    3,
+                    serde_json::json!("4"),
+                    serde_json::json!("2026-01-13"),
+                    rejected("The row category cannot exceed 200 characters.")
+                ),
+                (
+                    1,
+                    serde_json::json!("7.1235"),
+                    serde_json::json!("2026-01-11"),
+                    Value::Null
+                ),
+                (
+                    3,
+                    Value::Null,
+                    serde_json::json!("2026-01-12"),
+                    rejected("The row amount could not be parsed.")
+                ),
+            ],
+            outcomes
+        );
+        // Every header column's text, escaped as System.Text.Json escapes it.
+        assert_eq!(
+            "{\"Date\":\"1/10/2026\",\"Amount\":\"10\",\"Direction\":\"expense\",\"Memo\":\"Lunch \\u0026 \\u003Ctea\\u003E\",\"Category\":\"food\",\"Id\":\"A1\",\"Extra\":\"\\u00E9\"}",
+            records[0]["rawPayload"]
+        );
+        assert_eq!(
+            "TRUE",
+            serde_json::from_str::<Value>(records[7]["rawPayload"].as_str().unwrap()).unwrap()["Extra"]
+        );
+        assert_eq!(
+            ("A1", true),
+            (
+                records[0]["externalId"].as_str().unwrap(),
+                records[0]["hasLiveTransaction"].as_bool().unwrap()
+            )
+        );
+        assert!(records[2]["transactionId"].is_null());
+
+        let lunch = transaction_of(&token, records[0]["transactionId"].as_str().unwrap());
+        assert_eq!(
+            (food.as_str(), "Lunch & <tea>", 3, true, 1, "BRL"),
+            (
+                lunch["categoryId"].as_str().unwrap(),
+                lunch["description"].as_str().unwrap(),
+                lunch["sourceType"].as_i64().unwrap(),
+                lunch["isReconciled"].as_bool().unwrap(),
+                lunch["direction"].as_i64().unwrap(),
+                lunch["currencyCode"].as_str().unwrap()
+            )
+        );
+        assert_eq!(job["id"], lunch["importJobId"]);
+        assert_eq!("10", lunch["importedAmount"]);
+        assert_eq!("2026-01-10", lunch["importedOccurredOn"]);
+        let pay = transaction_of(&token, records[1]["transactionId"].as_str().unwrap());
+        assert_eq!(
+            ("Pay", "Salary", 2),
+            (
+                pay["description"].as_str().unwrap(),
+                pay["categoryName"].as_str().unwrap(),
+                pay["direction"].as_i64().unwrap()
+            )
+        );
+        let third = transaction_of(&token, records[7]["transactionId"].as_str().unwrap());
+        assert_eq!(
+            ("Uncategorized", Value::Null),
+            (
+                third["categoryName"].as_str().unwrap(),
+                third["description"].clone()
+            )
+        );
+        assert_ne!(lunch["importedRecordId"], third["importedRecordId"]);
+
+        // Imported again, every stored row is a duplicate; deleting one transaction frees it.
+        let again = imported(
+            &token,
+            import_body(
+                &wallet,
+                serde_json::json!("Account"),
+                &content,
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!((3, 9, 0, 4, 5), counts(&again));
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &serde_json::json!({"token": token, "route": {"id": records[1]["transactionId"]}})
+                    .to_string()
+            )
+            .status
+        );
+        assert!(
+            !records_of(&token, &job)[1]["hasLiveTransaction"]
+                .as_bool()
+                .unwrap()
+        );
+        // Without category creation:
+        let third_time = imported(
+            &token,
+            import_body(
+                &wallet,
+                serde_json::json!(1),
+                &content,
+                serde_json::json!({"createMissingCategories": "false"}),
+            ),
+        );
+        // The over-long category now rejects nothing: its row goes to Uncategorized too.
+        assert_eq!((3, 9, 2, 3, 4), counts(&third_time));
+        // An existing category is still used; an unknown one goes to Uncategorized.
+        let third_records = records_of(&token, &third_time);
+        let category_of = |index: usize| {
+            transaction_of(
+                &token,
+                third_records[index]["transactionId"].as_str().unwrap(),
+            )["categoryName"]
+                .clone()
+        };
+        assert_eq!(
+            ("Salary", "Uncategorized"),
+            (
+                category_of(1).as_str().unwrap(),
+                category_of(6).as_str().unwrap()
+            )
+        );
+
+        // On a card, each charge joins its billing cycle's statement.
+        let card = create_card(&token, "BRL");
+        let charged = imported(
+            &token,
+            import_body(
+                &card,
+                serde_json::json!("creditCard"),
+                &workbook(vec![
+                    headers(),
+                    vec![
+                        Sheet::Text("2026-01-10"),
+                        Sheet::Number(30.0),
+                        Sheet::Text("expense"),
+                    ],
+                ]),
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!((3, 1, 1, 0, 0), counts(&charged));
+        let charge = transaction_of(
+            &token,
+            records_of(&token, &charged)[0]["transactionId"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(charge["statementId"].is_string(), "{charge}");
+        assert_eq!(card, charge["creditCardId"].as_str().unwrap());
+
+        // The same charge on another card is no duplicate.
+        let other_card = create_owned(
+            fortuna_api_credit_cards_post,
+            &token,
+            serde_json::json!({"name": "Other", "currencyCode": "BRL", "creditLimit": "100",
+                "closingDay": 5, "dueDay": 15}),
+        );
+        let elsewhere = imported(
+            &token,
+            import_body(
+                &other_card,
+                serde_json::json!(2),
+                &workbook(vec![
+                    headers(),
+                    vec![
+                        Sheet::Text("2026-01-10"),
+                        Sheet::Number(30.0),
+                        Sheet::Text("expense"),
+                    ],
+                ]),
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!((3, 1, 1, 0, 0), counts(&elsewhere));
+        // A duplicate needs the same amount, and the same external id when the row has one; a
+        // category is matched among root categories only; an over-long external id is dropped.
+        let groceries = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Groceries", "parentId": food}),
+        );
+        let distinct = imported(
+            &token,
+            import_body(
+                &wallet,
+                serde_json::json!(1),
+                &workbook(vec![
+                    headers(),
+                    vec![
+                        Sheet::Text("2026-01-10"),
+                        Sheet::Number(11.0),
+                        Sheet::Text("expense"),
+                    ],
+                    vec![
+                        Sheet::Text("2026-01-10"),
+                        Sheet::Number(10.0),
+                        Sheet::Text("expense"),
+                        Sheet::Empty,
+                        Sheet::Text("Groceries"),
+                        Sheet::Text("A9"),
+                    ],
+                    vec![
+                        Sheet::Text("2026-01-12"),
+                        Sheet::Number(1.0),
+                        Sheet::Text("expense"),
+                        Sheet::Empty,
+                        Sheet::Empty,
+                        Sheet::Owned("x".repeat(201)),
+                    ],
+                ]),
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!((3, 3, 3, 0, 0), counts(&distinct));
+        let distinct_records = records_of(&token, &distinct);
+        assert!(distinct_records[2]["externalId"].is_null());
+        let filed = transaction_of(
+            &token,
+            distinct_records[1]["transactionId"].as_str().unwrap(),
+        );
+        assert_eq!("Groceries", filed["categoryName"]);
+        assert_ne!(groceries.as_str(), filed["categoryId"].as_str().unwrap());
+
+        // An amount the store cannot hold fails the whole import and keeps nothing.
+        let overflow = imported(
+            &token,
+            import_body(
+                &wallet,
+                serde_json::json!(1),
+                &workbook(vec![
+                    headers(),
+                    vec![
+                        Sheet::Text("2026-02-01"),
+                        Sheet::Number(1.0),
+                        Sheet::Text("expense"),
+                        Sheet::Empty,
+                        Sheet::Text("Brand new"),
+                    ],
+                    vec![
+                        Sheet::Text("2026-02-02"),
+                        Sheet::Number(1e15),
+                        Sheet::Text("expense"),
+                    ],
+                ]),
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!((4, 0, 0, 0, 0), counts(&overflow));
+        assert_eq!(
+            "The import could not be processed.",
+            overflow["failureReason"]
+        );
+        assert!(records_of(&token, &overflow).is_empty());
+        let categories = call(
+            fortuna_api_categories_get,
+            &serde_json::json!({"token": token}).to_string(),
+        );
+        assert!(!categories.body.contains("Brand new"));
+
+        // The list filters, sorts and pages as the HTTP host does.
+        let listed = |query: Value| {
+            let response = call(
+                fortuna_api_import_jobs_get,
+                &serde_json::json!({"token": token, "query": query}).to_string(),
+            );
+            (response.status, body_of(&response))
+        };
+        let (status, all) = listed(serde_json::json!({}));
+        assert_eq!(
+            (FORTUNA_STATUS_OK, 7),
+            (status, all["totalItems"].as_i64().unwrap())
+        );
+        assert_eq!("Import jobs listed successfully.", all["messages"][0]);
+        assert_eq!(overflow["id"], all["data"][0]["id"]);
+        let (_, failed) = listed(
+            serde_json::json!({"status": "Failed", "sortBy": "createdAt", "descending": false}),
+        );
+        assert_eq!(1, failed["totalItems"]);
+        let (_, oldest) = listed(
+            serde_json::json!({"sourceType": 3, "sortBy": "updatedAt", "descending": "false", "pageSize": 1}),
+        );
+        assert_eq!(job["id"], oldest["data"][0]["id"]);
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!([
+                    "SourceType is invalid.",
+                    "Status is invalid.",
+                    "SortBy is not supported."
+                ])
+            ),
+            {
+                let (status, body) = listed(
+                    serde_json::json!({"sourceType": 9, "status": "done", "sortBy": "amount"}),
+                );
+                (status, body["errors"].clone())
+            }
+        );
+        let foreign = call(
+            fortuna_api_import_jobs_by_id_records_get,
+            &serde_json::json!({"token": token, "route": {"id": Uuid::new_v4()}}).to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, foreign.status);
+        assert_eq!(
+            "The import job was not found.",
+            body_of(&foreign)["errors"][0]
+        );
+
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_invalid_imports_when_requested_then_they_are_refused_and_failed_jobs_retry() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let wallet = account_in(&token, "Wallet", "BRL", "0");
+        let content = workbook(vec![
+            headers(),
+            vec![
+                Sheet::Text("2026-03-01"),
+                Sheet::Number(9.0),
+                Sheet::Text("expense"),
+            ],
+        ]);
+        let refused = |body: Value| {
+            let response = import(&token, body);
+            (response.status, body_of(&response)["errors"].clone())
+        };
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!([
+                    "TargetId is required.",
+                    "TargetType must be 'account' or 'creditCard'.",
+                    "A workbook file is required.",
+                    "DateColumn is required.",
+                    "AmountColumn is required.",
+                    "DirectionColumn is required."
+                ])
+            ),
+            refused(serde_json::json!({}))
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!([
+                    "TargetType must be 'account' or 'creditCard'.",
+                    "The file is not a readable Excel workbook.",
+                    "The workbook file name cannot exceed 300 characters.",
+                    "Mapped columns must be distinct."
+                ])
+            ),
+            refused(import_body(
+                &wallet,
+                serde_json::json!(3),
+                b"%PDF-1.4",
+                serde_json::json!({"fileName": "x".repeat(301), "amountColumn": " date "})
+            ))
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!(["The workbook exceeds the configured size limit."])
+            ),
+            refused(import_body(
+                &wallet,
+                serde_json::json!(1),
+                &[b'P', b'K', 3, 4].repeat(2_621_441),
+                serde_json::json!({})
+            ))
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!(["The mapped column 'Reference' was not found in the workbook."])
+            ),
+            refused(import_body(
+                &wallet,
+                serde_json::json!(1),
+                &content,
+                serde_json::json!({"externalIdColumn": "Reference"})
+            ))
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!(["The file is not a readable Excel workbook."])
+            ),
+            refused(import_body(
+                &wallet,
+                serde_json::json!(1),
+                &workbook(vec![vec![Sheet::Text("Date"), Sheet::Text("date")]]),
+                serde_json::json!({})
+            ))
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_NOT_FOUND,
+                serde_json::json!(["The import target was not found."])
+            ),
+            refused(import_body(
+                &Uuid::new_v4().to_string(),
+                serde_json::json!(1),
+                &content,
+                serde_json::json!({})
+            ))
+        );
+        let route = serde_json::json!({"token": token, "route": {"id": wallet}}).to_string();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_accounts_by_id_delete, &route).status
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_CONFLICT,
+                serde_json::json!(["The import target is deleted."])
+            ),
+            refused(import_body(
+                &wallet,
+                serde_json::json!(1),
+                &content,
+                serde_json::json!({})
+            ))
+        );
+
+        // A job whose target went away while it waited fails with the reason, and a retry
+        // processes the kept file once the target is back.
+        let connection = Connection::open(&path).unwrap();
+        let user_id: String = connection
+            .query_row("SELECT public_id FROM native_user_profile", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let job_id = Uuid::new_v4();
+        connection
+            .execute(
+                "INSERT INTO native_operation_job(public_id, user_id, kind, status, progress,
+                     request_json, created_at, updated_at)
+                 VALUES (?1, ?2, '/api/imports/excel', 1, 0, ?3, '2026-03-01T00:00:00.0000000Z',
+                     '2026-03-01T00:00:00.0000000Z')",
+                params![
+                    job_id.to_string(),
+                    user_id,
+                    serde_json::json!({"targetId": wallet, "targetType": 1,
+                        "fileName": "bank.xlsx", "createMissingCategories": false,
+                        "mapping": {"dateColumn": "Date", "amountColumn": "Amount",
+                            "directionColumn": "Direction"}})
+                    .to_string()
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO native_import_file(job_id, content) VALUES (?1, ?2)",
+                params![job_id.to_string(), content],
+            )
+            .unwrap();
+        import::process(
+            &current_core().unwrap().store,
+            Uuid::parse_str(&user_id).unwrap(),
+            job_id,
+        );
+        let failed = finished_job(&token, &job_id.to_string())["data"].clone();
+        assert_eq!(
+            (4, 0),
+            (
+                failed["status"].as_i64().unwrap(),
+                failed["processedCount"].as_i64().unwrap()
+            )
+        );
+        assert_eq!(
+            "The import target was deleted or removed while the import ran.",
+            failed["failureReason"]
+        );
+
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_accounts_by_id_restore_post, &route).status
+        );
+        let job_route = serde_json::json!({"token": token, "route": {"id": job_id}}).to_string();
+        let retried = call(fortuna_api_import_jobs_by_id_retry_post, &job_route);
+        assert_eq!(FORTUNA_STATUS_ACCEPTED, retried.status, "{}", retried.body);
+        let retried = body_of(&retried);
+        assert_eq!(
+            "Import job retry queued successfully.",
+            retried["messages"][0]
+        );
+        assert_eq!(
+            (1, 3),
+            (
+                retried["data"]["status"].as_i64().unwrap(),
+                retried["data"]["sourceType"].as_i64().unwrap()
+            )
+        );
+        let completed = finished_job(&token, &job_id.to_string())["data"].clone();
+        assert_eq!((3, 1, 1, 0, 0), counts(&completed));
+        // A finished job is not run again.
+        import::process(
+            &current_core().unwrap().store,
+            Uuid::parse_str(&user_id).unwrap(),
+            job_id,
+        );
+        assert_eq!(
+            (3, 1, 1, 0, 0),
+            counts(&finished_job(&token, &job_id.to_string())["data"])
+        );
+        let again = call(fortuna_api_import_jobs_by_id_retry_post, &job_route);
+        assert_eq!(FORTUNA_STATUS_CONFLICT, again.status);
+        assert_eq!(
+            "Only a failed import job can be retried.",
+            body_of(&again)["errors"][0]
+        );
+        let missing = call(
+            fortuna_api_import_jobs_by_id_retry_post,
+            &serde_json::json!({"token": token, "route": {"id": Uuid::new_v4()}}).to_string(),
+        );
+        assert_eq!(
+            (FORTUNA_STATUS_NOT_FOUND, "The import job was not found."),
+            (
+                missing.status,
+                body_of(&missing)["errors"][0].as_str().unwrap()
+            )
         );
 
         stop();
