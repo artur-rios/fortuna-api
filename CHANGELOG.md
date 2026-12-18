@@ -13,6 +13,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   account (`{"exists": true}`), so a client offers sign-in or creation (FR-ID-57, #308). It names no account, and
   like every local-account route it answers `404` where local accounts are off. The native core exports it as
   `fortuna_api_local_accounts_status_get`, which brings its generated route exports to 116.
+- The native core (offline mode) records, reads, deletes and restores transfers between the owner's own
+  accounts, as the HTTP API does (UC-34, UC-35, #200). Its four `/api/transfers` routes no longer answer
+  `501`, and `fortuna_capabilities` lists them under `operations`.
+  - **Recording:** both legs and the transfer are stored together, in the owner's `Transfers` category.
+  - **Currencies:** a transfer between currencies is converted at the latest rate on or before its date.
+    With no rate it is refused with `409`.
+  - **Totals:** the legs move both balances and stay out of the income and expense totals.
+  - **Lifecycle:** deleting, restoring or erasing either leg takes the other leg and the transfer with it.
+  - **Editing a leg:** only its description, category and tags may change.
+  - **Still `501`:** paying a credit-card statement with a transfer (`destinationStatementId`), until
+    statements are ported.
 
 ### Fixed
 

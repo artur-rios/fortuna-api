@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::operation::{
     OperationRequest, currency_minor_units, currency_supported, query_value, with_reference_names,
 };
+use super::transfer;
 use super::{
     Core, DataOutput, FORTUNA_STATUS_BAD_REQUEST, FORTUNA_STATUS_INTERNAL_ERROR, FORTUNA_STATUS_OK,
     INTERNAL_ERROR, serialize,
@@ -299,7 +300,12 @@ fn totals(
     rates: &[Value],
 ) -> Value {
     let mut sums = BTreeMap::<String, (Decimal, Decimal)>::new();
-    for record in matching.iter().filter(|record| is_live(record, hidden)) {
+    // `WhereNotTransfer`: a transfer moves money between the owner's accounts and is neither
+    // income nor expense (UC-34).
+    for record in matching
+        .iter()
+        .filter(|record| is_live(record, hidden) && !transfer::is_leg(record))
+    {
         let Some(code) = record["currencyCode"].as_str() else {
             continue;
         };
@@ -384,7 +390,7 @@ fn totals(
 }
 
 /// `ExchangeRateLookup.Applicable`: the latest rate for the pair on or before the date.
-fn applicable_rate<'a>(
+pub(crate) fn applicable_rate<'a>(
     rates: &'a [Value],
     base: &str,
     quote: &str,

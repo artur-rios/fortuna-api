@@ -23,6 +23,7 @@ mod persistence;
 mod personal_archive;
 mod recurrence;
 mod search;
+mod transfer;
 mod validation;
 
 use operation::{NotImplementedOperation, OperationSpec};
@@ -1197,7 +1198,7 @@ mod tests {
         // Every eligible route is exported; the ones the core does not implement are reported
         // as such instead of as available operations.
         assert_eq!(116, operations.len() + not_implemented.len());
-        assert_eq!(90, operations.len());
+        assert_eq!(94, operations.len());
         assert!(!operations.iter().any(|operation| {
             operation["method"] == "POST" && operation["path"] == "/api/imports/excel"
         }));
@@ -2872,19 +2873,6 @@ mod tests {
             (
                 "fortuna_api_projections_commitments_get",
                 fortuna_api_projections_commitments_get,
-            ),
-            ("fortuna_api_transfers_post", fortuna_api_transfers_post),
-            (
-                "fortuna_api_transfers_by_id_get",
-                fortuna_api_transfers_by_id_get,
-            ),
-            (
-                "fortuna_api_transfers_by_id_delete",
-                fortuna_api_transfers_by_id_delete,
-            ),
-            (
-                "fortuna_api_transfers_by_id_restore_post",
-                fortuna_api_transfers_by_id_restore_post,
             ),
             (
                 "fortuna_api_installment_plans_post",
@@ -4588,6 +4576,583 @@ mod tests {
                 "{query}"
             );
         }
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Transfers (UC-34, UC-35, #200).
+
+    fn routed(token: &str, id: &str) -> String {
+        serde_json::json!({"token": token, "route": {"id": id}}).to_string()
+    }
+
+    fn record_transfer(token: &str, body: Value) -> Response {
+        call(
+            fortuna_api_transfers_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        )
+    }
+
+    fn balance_of(token: &str, account: &str) -> String {
+        let response = call(
+            fortuna_api_accounts_by_id_balance_get,
+            &serde_json::json!({"token": token, "route": {"id": account},
+                "query": {"asOf": "2026-12-31"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        body_of(&response)["data"]["balance"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn transfer_of(token: &str, id: &str, include_deleted: bool) -> Response {
+        call(
+            fortuna_api_transfers_by_id_get,
+            &serde_json::json!({"token": token, "route": {"id": id},
+                "query": {"includeDeleted": include_deleted}})
+            .to_string(),
+        )
+    }
+
+    fn transaction_of(token: &str, id: &str) -> Value {
+        let response = call(
+            fortuna_api_transactions_by_id_get,
+            &serde_json::json!({"token": token, "route": {"id": id},
+                "query": {"includeDeleted": true}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        body_of(&response)["data"].clone()
+    }
+
+    #[test]
+    fn given_two_accounts_when_a_transfer_is_recorded_then_both_legs_move_the_balances_and_stay_out_of_totals()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let origin = create_account(&token, "100");
+        let destination = create_account(&token, "5");
+        let groceries = test_category(&token);
+        create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": origin, "direction": 1, "amount": "10",
+                "occurredOn": "2026-03-01", "categoryId": groceries}),
+        );
+
+        let recorded = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": origin,
+                "destinationFinancialAccountId": destination, "amount": "30.50",
+                "occurredOn": "2026-03-02"}),
+        );
+
+        assert_eq!(FORTUNA_STATUS_CREATED, recorded.status, "{}", recorded.body);
+        let body = body_of(&recorded);
+        assert_eq!("Transfer recorded successfully.", body["messages"][0]);
+        let data = &body["data"];
+        assert_eq!(origin, data["originFinancialAccountId"]);
+        assert_eq!(destination, data["destinationFinancialAccountId"]);
+        assert_eq!(Value::Null, data["destinationStatementId"]);
+        // Exact decimals, published normalized as the core publishes every amount.
+        assert_eq!("30.5", data["outboundAmount"]);
+        assert_eq!("30.5", data["inboundAmount"]);
+        assert_eq!("BRL", data["outboundCurrencyCode"]);
+        assert_eq!("BRL", data["inboundCurrencyCode"]);
+        assert_eq!(Value::Null, data["appliedRate"]);
+        assert_eq!("2026-03-02", data["occurredOn"]);
+
+        let outbound = transaction_of(&token, data["outboundTransactionId"].as_str().unwrap());
+        assert_eq!(1, outbound["direction"]);
+        assert_eq!(Value::Bool(true), outbound["isTransfer"]);
+        assert_eq!("Transfers", outbound["categoryName"]);
+        assert_eq!(origin, outbound["financialAccountId"]);
+        let inbound = transaction_of(&token, data["inboundTransactionId"].as_str().unwrap());
+        assert_eq!(2, inbound["direction"]);
+        assert_eq!(Value::Bool(true), inbound["isTransfer"]);
+        assert_eq!(destination, inbound["financialAccountId"]);
+        assert_eq!(outbound["categoryId"], inbound["categoryId"]);
+
+        // Both balances move (UC-35 step 3 in reverse) ...
+        assert_eq!("59.5", balance_of(&token, &origin));
+        assert_eq!("35.5", balance_of(&token, &destination));
+        // ... but a transfer is neither income nor expense (UC-34 step 4).
+        let search = call(
+            fortuna_api_transactions_get,
+            &serde_json::json!({"token": token, "query": {}}).to_string(),
+        );
+        let totals = &body_of(&search)["data"]["totals"]["byCurrency"][0];
+        assert_eq!("10", totals["expense"]);
+        assert_eq!("0", totals["earning"]);
+
+        let read = transfer_of(&token, data["id"].as_str().unwrap(), false);
+        assert_eq!(FORTUNA_STATUS_OK, read.status, "{}", read.body);
+        let read = body_of(&read);
+        assert_eq!("Transfer retrieved successfully.", read["messages"][0]);
+        assert_eq!(
+            data["outboundTransactionId"],
+            read["data"]["outboundTransactionId"]
+        );
+        assert_eq!(
+            data["inboundTransactionId"],
+            read["data"]["inboundTransactionId"]
+        );
+        assert_eq!(destination, read["data"]["destinationFinancialAccountId"]);
+        assert_eq!(Value::Bool(false), read["data"]["isDeleted"]);
+        assert_eq!(Value::Bool(false), read["data"]["inboundIsDeleted"]);
+
+        // A second transfer reuses the Transfers category instead of making another.
+        let again = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": destination,
+                "destinationFinancialAccountId": origin, "amount": "1",
+                "occurredOn": "2026-03-03"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, again.status, "{}", again.body);
+        let transfers_categories: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM native_offline_record
+                 WHERE resource = 'categories' AND json_extract(body_json, '$.name') = 'Transfers'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(1, transfers_categories);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_accounts_in_different_currencies_when_transferring_then_the_applicable_rate_converts_the_inbound_leg()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let reais = create_account(&token, "0");
+        let dollars = create_owned(
+            fortuna_api_accounts_post,
+            &token,
+            serde_json::json!({"name": "Dollars", "accountType": 1, "currencyCode": "USD",
+                "openingBalance": "0"}),
+        );
+        let body = serde_json::json!({"originFinancialAccountId": reais,
+            "destinationFinancialAccountId": dollars, "amount": "100",
+            "occurredOn": "2026-03-10"});
+
+        // UC-34 AF-04: no rate, no transfer.
+        let refused = record_transfer(&token, body.clone());
+        assert_eq!(FORTUNA_STATUS_CONFLICT, refused.status, "{}", refused.body);
+        assert_eq!(
+            "No exchange rate is available for the transfer date.",
+            body_of(&refused)["errors"][0]
+        );
+        let connection = Connection::open(&path).unwrap();
+        let stored = |resource: &str| -> i64 {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM native_offline_record WHERE resource = ?1",
+                    [resource],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(0, stored("transfers"));
+        assert_eq!(0, stored("transactions"));
+
+        for (rate, date) in [
+            ("0.1", "2026-03-01"),
+            ("0.19", "2026-03-09"),
+            ("0.5", "2026-03-11"),
+        ] {
+            let response = call(
+                fortuna_api_exchange_rates_post,
+                &serde_json::json!({"token": token, "body": {"baseCurrencyCode": "BRL",
+                    "quoteCurrencyCode": "USD", "rate": rate, "rateDate": date}})
+                .to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, response.status, "{}", response.body);
+        }
+
+        // UC-34 AF-03: the latest rate on or before the date, rounded to the destination's cents.
+        let recorded = record_transfer(&token, body);
+        assert_eq!(FORTUNA_STATUS_CREATED, recorded.status, "{}", recorded.body);
+        let data = &body_of(&recorded)["data"];
+        assert_eq!("100", data["outboundAmount"]);
+        assert_eq!("BRL", data["outboundCurrencyCode"]);
+        assert_eq!("19", data["inboundAmount"]);
+        assert_eq!("USD", data["inboundCurrencyCode"]);
+        assert_eq!("0.19", data["appliedRate"]);
+        assert_eq!("2026-03-09", data["rateDate"]);
+        let inbound = transaction_of(&token, data["inboundTransactionId"].as_str().unwrap());
+        assert_eq!("USD", inbound["currencyCode"]);
+        assert_eq!("100", inbound["originalAmount"]);
+        assert_eq!("BRL", inbound["originalCurrencyCode"]);
+        assert_eq!("0.19", inbound["appliedRate"]);
+        assert_eq!("2026-03-09", inbound["rateDate"]);
+
+        // A conversion that rounds to nothing is refused.
+        let tiny = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": reais,
+                "destinationFinancialAccountId": dollars, "amount": "0.01",
+                "occurredOn": "2026-03-01"}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, tiny.status, "{}", tiny.body);
+        assert_eq!(
+            "The converted amount is too small for the destination currency.",
+            body_of(&tiny)["errors"][0]
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_an_invalid_transfer_when_recorded_then_the_http_validation_messages_and_statuses_apply()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = create_account(&token, "0");
+        let other = create_account(&token, "0");
+
+        let empty = record_transfer(&token, serde_json::json!({}));
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, empty.status, "{}", empty.body);
+        assert_eq!(
+            serde_json::json!([
+                "OriginFinancialAccountId is required.",
+                "Exactly one of DestinationFinancialAccountId or DestinationStatementId is required.",
+                "Amount must be greater than zero.",
+                "OccurredOn is required."
+            ]),
+            body_of(&empty)["errors"]
+        );
+
+        let invalid = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": account,
+                "destinationFinancialAccountId": account, "amount": "1.00001",
+                "occurredOn": "2099-01-01", "ownerId": Uuid::new_v4()}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, invalid.status,
+            "{}",
+            invalid.body
+        );
+        assert_eq!(
+            serde_json::json!([
+                "Origin and destination financial accounts must be different.",
+                "Amount must contain at most 15 whole and 4 decimal digits.",
+                "OccurredOn cannot be more than one day in the future.",
+                "OwnerId cannot be supplied; ownership is fixed."
+            ]),
+            body_of(&invalid)["errors"]
+        );
+
+        let malformed = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": "nope",
+                "destinationFinancialAccountId": other, "amount": "abc",
+                "occurredOn": "2026-03-01"}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, malformed.status,
+            "{}",
+            malformed.body
+        );
+
+        let both = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": account,
+                "destinationFinancialAccountId": other,
+                "destinationStatementId": Uuid::new_v4(), "amount": "1",
+                "occurredOn": "2026-03-01"}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, both.status, "{}", both.body);
+
+        // UC-34 AF-02: an account that is not the owner's, or is deleted, is not found.
+        let unknown = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": account,
+                "destinationFinancialAccountId": Uuid::new_v4(), "amount": "1",
+                "occurredOn": "2026-03-01"}),
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status, "{}", unknown.body);
+        assert_eq!(
+            "Destination financial account not found.",
+            body_of(&unknown)["errors"][0]
+        );
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_accounts_by_id_delete, &routed(&token, &other)).status
+        );
+        let deleted_origin = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": other,
+                "destinationFinancialAccountId": account, "amount": "1",
+                "occurredOn": "2026-03-01"}),
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, deleted_origin.status);
+        assert_eq!(
+            "Origin financial account not found.",
+            body_of(&deleted_origin)["errors"][0]
+        );
+
+        // Paying a statement needs the billing cycles the core does not keep yet.
+        let statement = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": account,
+                "destinationStatementId": Uuid::new_v4(), "amount": "1",
+                "occurredOn": "2026-03-01"}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_NOT_IMPLEMENTED, statement.status,
+            "{}",
+            statement.body
+        );
+        assert!(
+            body_of(&statement)["errors"][0]
+                .as_str()
+                .is_some_and(|error| error.contains("not available offline"))
+        );
+
+        let connection = Connection::open(&path).unwrap();
+        let transfers: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM native_offline_record WHERE resource IN ('transfers', 'transactions')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(0, transfers);
+        assert_eq!(
+            FORTUNA_STATUS_NOT_FOUND,
+            transfer_of(&token, &Uuid::new_v4().to_string(), true).status
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_transfer_when_deleted_and_restored_then_both_legs_follow_together() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let origin = create_account(&token, "100");
+        let destination = create_account(&token, "0");
+        let recorded = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": origin,
+                "destinationFinancialAccountId": destination, "amount": "40",
+                "occurredOn": "2026-03-02"}),
+        );
+        let data = body_of(&recorded)["data"].clone();
+        let id = data["id"].as_str().unwrap();
+        let outbound = data["outboundTransactionId"].as_str().unwrap();
+        let inbound = data["inboundTransactionId"].as_str().unwrap();
+
+        let restore_live = call(
+            fortuna_api_transfers_by_id_restore_post,
+            &routed(&token, id),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_CONFLICT, restore_live.status,
+            "{}",
+            restore_live.body
+        );
+        assert_eq!(
+            "Transfer must be soft-deleted before it can be restored.",
+            body_of(&restore_live)["errors"][0]
+        );
+
+        let deleted = call(fortuna_api_transfers_by_id_delete, &routed(&token, id));
+        assert_eq!(FORTUNA_STATUS_OK, deleted.status, "{}", deleted.body);
+        let deleted = body_of(&deleted);
+        assert_eq!("Transfer deleted successfully.", deleted["messages"][0]);
+        assert_eq!(serde_json::json!({"id": id}), deleted["data"]);
+        assert_eq!(
+            FORTUNA_STATUS_NOT_FOUND,
+            transfer_of(&token, id, false).status
+        );
+        let read = body_of(&transfer_of(&token, id, true));
+        assert_eq!(Value::Bool(true), read["data"]["isDeleted"]);
+        assert_eq!(Value::Bool(true), read["data"]["outboundIsDeleted"]);
+        assert_eq!(Value::Bool(true), read["data"]["inboundIsDeleted"]);
+        assert_eq!(
+            Value::Bool(true),
+            transaction_of(&token, outbound)["isDeleted"]
+        );
+        assert_eq!(
+            Value::Bool(true),
+            transaction_of(&token, inbound)["isDeleted"]
+        );
+        assert_eq!("100", balance_of(&token, &origin));
+        assert_eq!("0", balance_of(&token, &destination));
+
+        let restored = call(
+            fortuna_api_transfers_by_id_restore_post,
+            &routed(&token, id),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, restored.status, "{}", restored.body);
+        assert_eq!(
+            "Transfer restored successfully.",
+            body_of(&restored)["messages"][0]
+        );
+        let read = body_of(&transfer_of(&token, id, false));
+        assert_eq!(Value::Bool(false), read["data"]["isDeleted"]);
+        assert_eq!(
+            Value::Bool(false),
+            transaction_of(&token, outbound)["isDeleted"]
+        );
+        assert_eq!(
+            Value::Bool(false),
+            transaction_of(&token, inbound)["isDeleted"]
+        );
+        assert_eq!("60", balance_of(&token, &origin));
+
+        let missing = call(
+            fortuna_api_transfers_by_id_delete,
+            &routed(&token, &Uuid::new_v4().to_string()),
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, missing.status);
+        assert_eq!("Transfer not found.", body_of(&missing)["errors"][0]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_transfer_leg_when_changed_or_deleted_directly_then_the_whole_transfer_follows_http()
+    {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let origin = create_account(&token, "100");
+        let destination = create_account(&token, "0");
+        let recorded = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": origin,
+                "destinationFinancialAccountId": destination, "amount": "40",
+                "occurredOn": "2026-03-02"}),
+        );
+        let data = body_of(&recorded)["data"].clone();
+        let id = data["id"].as_str().unwrap();
+        let outbound = data["outboundTransactionId"].as_str().unwrap();
+        let inbound = data["inboundTransactionId"].as_str().unwrap();
+        let leg = transaction_of(&token, inbound);
+        let update = |changes: Value| {
+            let mut body = serde_json::json!({"amount": leg["amount"], "direction": 2,
+                "occurredOn": "2026-03-02", "categoryId": leg["categoryId"],
+                "description": null, "counterparty": null, "tags": []});
+            for (key, value) in changes.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            call(
+                fortuna_api_transactions_by_id_put,
+                &serde_json::json!({"token": token, "route": {"id": inbound}, "body": body})
+                    .to_string(),
+            )
+        };
+
+        // Only the description, category and tags of a leg may change.
+        for change in [
+            serde_json::json!({"amount": "41"}),
+            serde_json::json!({"direction": 1}),
+            serde_json::json!({"occurredOn": "2026-03-03"}),
+            serde_json::json!({"counterparty": "Someone"}),
+        ] {
+            let refused = update(change.clone());
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                "{change}: {}",
+                refused.body
+            );
+            assert_eq!(
+                "A transfer leg permits changes only to Description, CategoryId, and Tags.",
+                body_of(&refused)["errors"][0]
+            );
+        }
+        let described = update(serde_json::json!({"amount": "40.00", "description": "Savings"}));
+        assert_eq!(FORTUNA_STATUS_OK, described.status, "{}", described.body);
+        assert_eq!("Savings", body_of(&described)["data"]["description"]);
+        assert_eq!(Value::Bool(true), body_of(&described)["data"]["isTransfer"]);
+
+        // UC-35 AF-01: deleting one leg deletes the other and the transfer.
+        let hard_live = call(
+            fortuna_api_transactions_by_id_hard_delete,
+            &routed(&token, outbound),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_CONFLICT, hard_live.status,
+            "{}",
+            hard_live.body
+        );
+        let deleted = call(
+            fortuna_api_transactions_by_id_delete,
+            &routed(&token, inbound),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, deleted.status, "{}", deleted.body);
+        assert_eq!(
+            Value::Bool(true),
+            transaction_of(&token, outbound)["isDeleted"]
+        );
+        assert_eq!(
+            Value::Bool(true),
+            body_of(&transfer_of(&token, id, true))["data"]["isDeleted"]
+        );
+
+        // Restoring one leg restores both, and the transfer.
+        let restored = call(
+            fortuna_api_transactions_by_id_restore_post,
+            &routed(&token, outbound),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, restored.status, "{}", restored.body);
+        assert_eq!(
+            Value::Bool(false),
+            transaction_of(&token, inbound)["isDeleted"]
+        );
+        assert_eq!(FORTUNA_STATUS_OK, transfer_of(&token, id, false).status);
+
+        // UC-35 AF-03: a transfer left half-deleted by an earlier version is deleted whole.
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "UPDATE native_offline_record SET is_deleted = 1,
+                     body_json = json_set(body_json, '$.isDeleted', json('true'))
+                 WHERE public_id = ?1",
+                [inbound],
+            )
+            .unwrap();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_transfers_by_id_delete, &routed(&token, id)).status
+        );
+        assert_eq!(
+            Value::Bool(true),
+            transaction_of(&token, outbound)["isDeleted"]
+        );
+
+        // Erasing a leg for good erases the transfer and both legs.
+        let erased = call(
+            fortuna_api_transactions_by_id_hard_delete,
+            &routed(&token, outbound),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, erased.status, "{}", erased.body);
+        let remaining: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM native_offline_record WHERE resource IN ('transfers', 'transactions')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(0, remaining);
         stop();
         let _ = std::fs::remove_file(path);
     }

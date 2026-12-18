@@ -987,6 +987,38 @@ impl RecordTransaction<'_> {
         .collect()
     }
 
+    /// The owner's record `id` of `resource`, soft-deleted or not.
+    pub(crate) fn get(&self, resource: &str, id: Uuid) -> Result<Option<Value>, StoreError> {
+        self.transaction
+            .query_row(
+                "SELECT body_json FROM native_offline_record
+                 WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+                params![self.user_id.to_string(), resource, id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| StoreError)?
+            .map(|json| serde_json::from_str(&json).map_err(|_| StoreError))
+            .transpose()
+    }
+
+    /// Erases the owner's record `id` of `resource` for good, auditing it as a hard delete.
+    /// Returns whether it existed.
+    pub(crate) fn remove(&self, resource: &str, id: Uuid) -> Result<bool, StoreError> {
+        let removed = self
+            .transaction
+            .execute(
+                "DELETE FROM native_offline_record
+                 WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+                params![self.user_id.to_string(), resource, id.to_string()],
+            )
+            .map_err(|_| StoreError)?;
+        if removed > 0 {
+            self.audit(resource, id, "HardDelete")?;
+        }
+        Ok(removed > 0)
+    }
+
     /// Stores a new record; the identifier may be chosen by the caller, the lifecycle fields
     /// never are.
     pub(crate) fn insert(&self, resource: &str, mut body: Value) -> Result<Value, StoreError> {

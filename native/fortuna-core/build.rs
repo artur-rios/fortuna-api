@@ -148,7 +148,6 @@ fn not_implemented_reason(method: &str, path: &str) -> Option<&'static str> {
     const IMPORTS: &str = "File ingestion is not implemented by the native core: it has no workbook or PDF statement parser, so an offline import would not be processed.";
     const EXPORTS: &str = "Data-set exports are not implemented by the native core; the personal data archive (POST /api/me/data-export) is available offline.";
     const REPORTS: &str = "Reports and projections are not computed by the native core.";
-    const TRANSFERS: &str = "Transfers are not implemented by the native core: it does not create the paired transaction legs, currency conversion and lifecycle cascade of a transfer.";
     const INSTALLMENTS: &str = "Installment plans are not implemented by the native core: it does not split a purchase into installments assigned to billing cycles.";
     const STATEMENTS: &str = "Credit-card statements are not implemented by the native core: it does not assign charges to billing cycles, close or settle them.";
     const MATERIALIZATION: &str = "Recurring occurrences are not materialized by the native core.";
@@ -163,7 +162,6 @@ fn not_implemented_reason(method: &str, path: &str) -> Option<&'static str> {
         (_, path) if path.starts_with("/api/reports/") || path.starts_with("/api/projections/") => {
             Some(REPORTS)
         }
-        (_, path) if path.starts_with("/api/transfers") => Some(TRANSFERS),
         (_, path) if path.starts_with("/api/installment-plans") => Some(INSTALLMENTS),
         (_, path) if path.starts_with("/api/statements/") => Some(STATEMENTS),
         ("get", "/api/credit-cards/{id}/statements") => Some(STATEMENTS),

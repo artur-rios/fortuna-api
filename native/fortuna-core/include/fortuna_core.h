@@ -183,10 +183,6 @@ extern "C" {
  *   POST /api/statements/{id}/close
  *   POST /api/statements/{id}/settle
  *   POST /api/transactions/{id}/reconcile
- *   POST /api/transfers
- *   DELETE /api/transfers/{id}
- *   GET /api/transfers/{id}
- *   POST /api/transfers/{id}/restore
  *
  * Call fortuna_capabilities to discover the machine-readable availability contract.
  */

@@ -68,7 +68,7 @@ HTTP-host health routes are not exported at all.
 
 ### Exported but not implemented offline
 
-Every eligible route has an export, so the ABI stays stable, but 26 of them are not implemented by the
+Every eligible route has an export, so the ABI stays stable, but 22 of them are not implemented by the
 native core. Each answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
 error names the route and the reason, before and after initialization alike, and does no work: no job
 is queued, no record is stored. `fortuna_capabilities` lists them under `notImplemented` (same fields
@@ -80,9 +80,8 @@ available offline without calling them. The generated header lists them too.
 | `POST /api/imports/excel`, `POST /api/imports/pdf`, `POST /api/import-jobs/{id}/retry` | No workbook or PDF statement parser exists natively, so an import would not be processed |
 | `POST /api/exports` | No data-set export renderer exists natively; the personal data archive is available |
 | `/api/reports/*` (4), `/api/projections/*` (2) | Reports and projections are not computed natively |
-| `/api/transfers` and `/api/transfers/{id}` (4) | Paired transaction legs, conversion and lifecycle cascade are not implemented |
 | `/api/installment-plans` and `/api/installment-plans/{id}` (4) | Splitting a purchase into installments assigned to billing cycles is not implemented |
-| `GET /api/statements/{id}`, `POST /api/statements/{id}/close`, `POST /api/statements/{id}/settle`, `GET /api/credit-cards/{id}/statements` | Charges are not assigned to billing cycles natively |
+| `GET /api/statements/{id}`, `POST /api/statements/{id}/close`, `POST /api/statements/{id}/settle`, `GET /api/credit-cards/{id}/statements` | Charges are not assigned to billing cycles natively. For the same reason `POST /api/transfers` answers `501` when it names a `destinationStatementId` |
 | `POST /api/recurring-transactions/materialize` | Occurrences are not materialized natively |
 | `GET /api/budgets/{id}/consumption`, `GET /api/goals/{id}/progress` | Consumption and progress are not computed natively |
 | `POST /api/transactions/{id}/reconcile` | Needs imported records, which the native core does not create |
@@ -95,6 +94,22 @@ are part of the personal data archive.
 
 Import-job reads (`GET /api/import-jobs`, `GET /api/import-jobs/{id}`, its `records`) and
 `GET /api/exports/{id}` remain available, so those jobs can still be seen.
+
+### Transfers ported from the HTTP API
+
+Transfers between the owner's own accounts (UC-34, UC-35) follow `RecordTransferCommandHandler` and the
+transfer cascade of the HTTP host's transaction store, with its validation messages and statuses:
+
+- A transfer is two transactions in the owner's root `Transfers` category, created on first use: an expense
+  on the origin and an earning on the destination. They are stored together with the `transfers` record
+  that pairs them, or not at all. Each leg answers `isTransfer: true`.
+- Between currencies, the inbound leg is converted at the latest rate on or before the transfer date and
+  rounded to the destination's minor units. It records the original amount, currency, rate and rate
+  date. With no rate the transfer is refused with `409`.
+- Legs move both balances but are left out of the income and expense totals of `GET /api/transactions`.
+- Deleting, restoring or permanently deleting either leg, or the transfer, does the same to the other
+  leg and the transfer. A transfer left half-deleted is deleted whole.
+- A leg's update may change only its description, category and tags (`400` otherwise).
 
 ### Classification rules ported from the HTTP API
 
