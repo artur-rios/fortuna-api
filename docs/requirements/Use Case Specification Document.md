@@ -120,7 +120,7 @@ graph LR
 | UC-34 … UC-35 | HTTP + native, paying a statement with a transfer (UC-34 AF-06) included. |
 | UC-36 | HTTP + native. Installments are split, assigned to billing cycles and deleted or restored with their plan as the HTTP host does. |
 | UC-37, UC-39 | HTTP + native. |
-| UC-38 | HTTP only (native `501`). Recurring occurrences are not materialized natively. |
+| UC-38 | HTTP + native. Offline, the run is one store transaction: a store failure records nothing and answers `500` instead of being reported per occurrence (AF-04). |
 | UC-40 | HTTP only (native `501`). Reconciliation needs imported records, which the native core does not create. |
 | UC-41 … UC-48 | HTTP + native. Category reassignment (UC-44), counterparty merging and category suggestion (UC-47) apply the HTTP rules, messages and statuses; a transaction or recurring rule naming a counterparty is linked to it as over HTTP. |
 | UC-49 | HTTP only (native `501`). Budgets are defined natively (UC-48), but consumption is not computed. |

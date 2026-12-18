@@ -68,7 +68,7 @@ HTTP-host health routes are not exported at all.
 
 ### Exported but not implemented offline
 
-Every eligible route has an export, so the ABI stays stable, but 14 of them are not implemented by the
+Every eligible route has an export, so the ABI stays stable, but 13 of them are not implemented by the
 native core. Each answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
 error names the route and the reason, before and after initialization alike, and does no work: no job
 is queued, no record is stored. `fortuna_capabilities` lists them under `notImplemented` (same fields
@@ -80,7 +80,6 @@ available offline without calling them. The generated header lists them too.
 | `POST /api/imports/excel`, `POST /api/imports/pdf`, `POST /api/import-jobs/{id}/retry` | No workbook or PDF statement parser exists natively, so an import would not be processed |
 | `POST /api/exports` | No data-set export renderer exists natively; the personal data archive is available |
 | `/api/reports/*` (4), `/api/projections/*` (2) | Reports and projections are not computed natively |
-| `POST /api/recurring-transactions/materialize` | Occurrences are not materialized natively |
 | `GET /api/budgets/{id}/consumption`, `GET /api/goals/{id}/progress` | Consumption and progress are not computed natively |
 | `POST /api/transactions/{id}/reconcile` | Needs imported records, which the native core does not create |
 
@@ -109,6 +108,22 @@ transfer cascade of the HTTP host's transaction store, with its validation messa
   leg and the transfer. A transfer left half-deleted is deleted whole.
 - A leg's update may change only its description, category and tags (`400` otherwise).
 - A transfer whose destination is a statement pays it, as settling the statement does (below).
+
+### Recurring materialization ported from the HTTP API
+
+`POST /api/recurring-transactions/materialize` (UC-38) follows the HTTP host's
+`EfRecurringTransactionStore.MaterializeAsync`:
+
+- Every live rule that has started records each occurrence due through today, from the day after its
+  `lastMaterializedOn` marker, oldest rule first. Each occurrence carries `recurringTransactionId`
+  and is never recorded twice, and the marker only moves forward.
+- An occurrence with an imported twin (same target, direction, amount and date) is
+  `isPossibleDuplicate`. A card occurrence is assigned to its statement.
+- A rule whose account, card or category is deleted is skipped with the reason.
+- Clients can't set `lastMaterializedOn`, `recurringTransactionId` or `isPossibleDuplicate`.
+- One difference: the run is one store transaction, so a store failure answers `500` and records
+  nothing, where the HTTP host reports the failed occurrence and goes on (UC-38 AF-04). The next run
+  starts again from the same markers.
 
 ### Installment plans ported from the HTTP API
 

@@ -169,7 +169,6 @@ extern "C" {
  *   POST /api/imports/pdf
  *   GET /api/projections/cash-flow
  *   GET /api/projections/commitments
- *   POST /api/recurring-transactions/materialize
  *   GET /api/reports/aggregate
  *   GET /api/reports/drill-down
  *   GET /api/reports/net-position
