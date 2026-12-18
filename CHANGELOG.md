@@ -60,6 +60,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- An Excel import reads a text amount with a comma as a decimal comma, as meant: `12,50` is 12.50 and
+  `0,5` is 0.5 (UC-59). In the server's invariant culture they were read as 1250 and 5, and a date
+  typed in the amount column was stored as its Excel serial instead of being rejected. Only number
+  cells are now read as numbers; text goes through the parser's pt-BR, then invariant, reading.
 - The native core (offline mode) now follows the HTTP API in places where it stored or answered whatever it was
   given (#201):
   - **Transactions are validated** on create and update, with the HTTP validators' rules, messages and order. A

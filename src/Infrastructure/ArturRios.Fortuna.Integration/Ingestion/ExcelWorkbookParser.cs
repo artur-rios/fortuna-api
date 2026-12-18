@@ -188,7 +188,9 @@ public sealed class ExcelWorkbookParser : IExcelWorkbookParser
 
     private static decimal? Amount(IXLCell cell)
     {
-        if (cell.TryGetValue<decimal>(out var typed))
+        // Only a number cell is read as a number: ClosedXML would parse text in the current
+        // culture, and the invariant one reads "12,50" as 1250 and a date as its serial.
+        if (cell.DataType == XLDataType.Number && cell.TryGetValue<decimal>(out var typed))
         {
             return typed;
         }
