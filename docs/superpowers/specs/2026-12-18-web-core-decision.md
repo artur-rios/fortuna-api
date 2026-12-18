@@ -32,6 +32,8 @@ migrating the database. "Write 10 000" is 10 000 sequential `POST /api/transacti
 "Read 10 000" is the 101 pages of `GET /api/transactions` (PageSize 100). "Durable write" is one more POST
 followed by whatever makes it durable.
 
+Every figure is a single run on a shared server, so differences of less than about 20% are noise.
+
 ### Chosen option (wasm32-unknown-unknown + OPFS sahpool), size-optimized build, one cached connection
 
 | Browser | Cold start, 1st / 2nd launch (module ready) | Authenticate (Argon2) | Write 10 000 | Durable write | Read 10 000, 1st / 2nd launch | Data after restart |
@@ -48,13 +50,17 @@ followed by whatever makes it durable.
 | Firefox | 380.0 s | 21.0 s / 23.5 s | 792 / 404 ms | 185.6 s | 17.7 s / 16.3 s | 487 / 257 ms |
 | WebKit | 117.8 s | 10.7 s / 11.3 s | 621 / 188 ms | 48.1 s | 9.5 s / 9.8 s | 320 / 203 ms |
 
-A durable single write at 10 000 rows took 6–37 ms. The database file was 11.2 MB after 10 001 transactions.
+A durable single write at 10 000 rows took 11 / 37 / 18 ms (Chromium / Firefox / WebKit) with the per-call
+connection, and 6 / 13 / 7 ms with the cached one. The size-optimized build in the first table took 4 / 19 / 6 ms.
+The database file was 11.2 MB after 10 001 transactions.
 
 **Native baseline** (same core, x86_64 release build, WAL on local disk, same scenario through the C ABI):
 initialize 25 ms, authenticate 20 ms, **write 10 000: 14.9 s, read 10 000: 12.7 s**. Reading costs about the same
 in the browser as natively. That is the core's own cost: `GET /api/transactions` loads and filters every
 transaction for each page, so 100 pages cost about 100 full scans. Writing is 2.6–13.5× slower than native,
-mostly in the OPFS flush on each commit, and Firefox's flush is the slowest.
+mostly in the OPFS flush on each commit, and Firefox's flush is the slowest. The two are not like for like: the
+native run uses WAL, while the browser uses a rollback journal (see "Journal mode" below), which writes more per
+commit. The ratio is an upper bound on what the browser alone costs.
 
 ### Bundle size
 
@@ -79,6 +85,12 @@ local mode. It can be fetched lazily, after the Flutter app has started.
      that cost grows with the database.
    - The whole database is held in wasm memory.
    - Firefox warns that Rust's emscripten output uses the deprecated legacy exception-handling `try` instruction.
+
+   In its favour: the emscripten target builds std with `panic = "unwind"` on wasm exceptions, so `guarded_call`'s
+   `catch_unwind` still turns a panic into a 500, as it does natively. On `wasm32-unknown-unknown`, a panic kills
+   the instance (see "A panic kills the core" under the risks). That is a real point for emscripten, but it does
+   not change the decision: the worker restart described there covers it, while durability and the toolchain do
+   not have a workaround.
 
    It is rejected for weaker durability and a separate toolchain (emsdk, linked by hand). It is the fallback if
    OPFS ever proves unusable.
@@ -107,7 +119,10 @@ local mode. It can be fetched lazily, after the Flutter app has started.
 1. **No threads on the web.** `Core::spawn_worker` uses `std::thread::spawn`, which panics on
    `wasm32-unknown-unknown`. The spike ran the work inline under `cfg(target_family = "wasm")`. The 202 + job
    route contract still holds: the job is complete when it is first polled. However, a long import or archive
-   blocks the worker, and every other call, until it finishes. Part B decides between inline work and chunked
+   blocks the worker, and every other call, until it finishes. That blocking, not the cost per commit, is the
+   web cost of an import: an import already applies all its rows in one transaction (`store.write(…, |records|
+   apply(records, job_id, request, &rows))` in `import.rs`, and the same for an invoice), and
+   `NativeStore::transact` commits once per call. Part B decides between inline work and chunked
    work (`wasm_bindgen_futures::spawn_local`, yielding between chunks).
 2. **Keep one connection open.** Today every call opens and closes a `Connection`. In the browser, caching one
    per database halved the write time (Chromium 105 → 52 s, Firefox 380 → 186 s, WebKit 118 → 48 s). `sahpool`
@@ -136,14 +151,56 @@ local mode. It can be fetched lazily, after the Flutter app has started.
   open the database while the first holds it. This was not exercised in the spike. Part B needs tab
   coordination, for example Web Locks with a "Fortuna is open in another tab" state, or `pause()`/`resume()`
   handing the pool over.
-- **Storage can be evicted.** `navigator.storage.persisted()` was `false` in every run. The design already plans
-  `navigator.storage.persist()`, the install prompt and backup reminders. Private-browsing modes may refuse or
-  wipe OPFS. That was not tested, so the app must report a failed `installOpfs()` instead of hanging.
+- **A panic kills the core.** Natively, every route goes through `guarded_call` (`lib.rs`), whose `catch_unwind`
+  turns a panic into a 500 and leaves the core running. On `wasm32-unknown-unknown`, stable Rust builds std with
+  `panic = "abort"` (`rustc --print cfg --target wasm32-unknown-unknown` reports `panic="abort"`). A panic
+  therefore traps the whole instance: JS sees a `RuntimeError: unreachable`, and the core is left in the middle of
+  a call, with a lock held or a transaction open. Every later call on that worker must be treated as failed. The
+  worker also keeps holding the OPFS sync access handles until it is terminated, so a new worker cannot open the
+  database until the old one is gone. Part B's web dispatcher must:
+  - detect a dead worker: a trap reported in the reply, an `error` event, or no reply within a timeout;
+  - `terminate()` it, which releases the handles;
+  - start a new worker, then re-run `installOpfs()` and `fortuna_initialize` (tokens are in memory, so the user
+    signs in again unless part B keeps sessions elsewhere);
+  - answer the request that was in flight as a failure (a 500-like `CoreUnavailable`). A write that trapped before
+    its commit rolled back, so retrying is safe only for reads and idempotent routes. The UI decides for the
+    others;
+  - report the panic message: install a panic hook (for example `console_error_panic_hook`) that posts the
+    message before the trap.
+- **Storage can be evicted, and asking to keep it differs by engine.** `navigator.storage.persisted()` was `false`
+  in every run. `persist()` was never requested in the spike, so none of what follows was tested here. Without
+  persistent mode, an origin's data is "best effort" and can be evicted under storage pressure, which also covers
+  OPFS. Engines answer `persist()` differently:
+  - **Chromium** grants or denies without a prompt, by heuristics: site engagement, an installed web app, a
+    bookmark, notification permission.
+  - **Firefox** shows a permission prompt and grants it if the user accepts.
+  - **Safari/WebKit** grants it "based on heuristics like whether the website is opened as a Home Screen Web App"
+    (WebKit, *Updates to Storage Policy*, 2023). Persistent mode excludes the origin from quota eviction.
+    Separately, Safari's Intelligent Tracking Prevention deletes "all of a website's script-writable storage after
+    seven days of Safari use without user interaction on the site" (WebKit, *Full Third-Party Cookie Blocking and
+    More*, 2020). That post lists IndexedDB, LocalStorage, media keys, SessionStorage and Service Worker
+    registrations and cache, but it predates OPFS. The 2023 post lists "File System" among the storage types its
+    policy covers and says sites "not interacted with by the user for some time" can be evicted. **Unconfirmed:**
+    whether the 7-day rule deletes OPFS. Plan as if it does. Home Screen web apps are not part of Safari: they
+    "have their own counter of days of use", and WebKit does not expect their first-party data to be deleted.
+
+  Private-browsing modes may refuse or wipe OPFS. That was not tested either, so the app must report a failed
+  `installOpfs()` instead of hanging. Part B's data-safety plan can choose among these, and can combine them:
+  - always request `persist()` when local mode is chosen, and show its result;
+  - require, or strongly push, installing the app as a web app. On Safari this is the only reliable protection
+    from the 7-day rule, and it improves Chromium's grant;
+  - remind the user to save the archive backup (export) regularly, more often while the storage is not
+    persistent;
+  - state the risk where the user picks local mode on the web.
 - **Real Safari** (macOS and iOS) was not available here. Only Playwright's WebKit build on Linux ran. Verify
   on a device before release.
 - **Firefox writes are slow**: about 20 ms per commit with the cached connection. That is fine for a person's
-  clicks but slow for bulk work (imports, archive restore). Those paths should batch their writes into a few
-  transactions.
+  clicks. It hurts flows that send one request per row, such as a client loop of `POST /api/transactions` like
+  this spike's, or a sync that replays an outbox one record at a time. Such flows need a batch route that commits
+  once. Imports already commit once (see "No threads on the web"). The archive restore that Project 2 needs does
+  not exist in the core yet (only the export, in `personal_archive.rs`). It must restore the whole archive in one
+  `NativeStore::write` transaction, which also gives the all-or-nothing behaviour an import into an empty
+  database wants.
 - **Reads cost O(all transactions) per page in the core itself.** This is the same natively (12.7 s for 100
   pages at 10 000 rows), so it is a core optimization, not a web one, but the web inherits it.
 - **Number precision across JS:** the harness's `JSON.parse` showed `123456789012345.6789` as `…345.67`. The
