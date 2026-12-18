@@ -12,7 +12,7 @@ int main(void) {
 
     /* An export the core does not implement answers 501 without initialization. */
     response = NULL;
-    status = fortuna_api_imports_excel_post("{}", &response);
+    status = fortuna_api_imports_pdf_post("{}", &response);
     if (response != NULL) {
         fortuna_string_free(response);
     }

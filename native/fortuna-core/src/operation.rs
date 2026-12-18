@@ -18,6 +18,7 @@ use zeroize::Zeroize;
 use super::aggregation;
 use super::classification::{self, CounterpartyLink, CounterpartyRename};
 use super::export;
+use super::import;
 use super::installment;
 use super::materialize;
 use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
@@ -309,8 +310,17 @@ fn execute_authenticated(
     if operation.path == "/api/me/data-export/{jobId}" {
         return get_personal_archive(core, request, user_id);
     }
-    if operation.path.starts_with("/api/import-jobs") || operation.path == "/api/exports/{id}" {
-        return job_operation(core, operation, request, user_id);
+    if operation.path == import::EXCEL {
+        return import::excel(core, request, user_id, &timestamp);
+    }
+    if operation.path == "/api/import-jobs/{id}/retry" {
+        return import::retry(core, request, user_id, &timestamp);
+    }
+    if operation.path.starts_with("/api/import-jobs") {
+        return import::read(core, operation.path, request, user_id);
+    }
+    if operation.path == "/api/exports/{id}" {
+        return export_job(core, request, user_id);
     }
     if operation.path == "/api/exchange-rates" && operation.method == "POST" {
         return record_manual_rate(core, request, user_id, &timestamp);
@@ -1061,62 +1071,23 @@ fn nested_operation(
     }
 }
 
-fn job_operation(
-    core: &Core,
-    operation: OperationSpec,
-    request: &OperationRequest,
-    user_id: Uuid,
-) -> (c_int, String) {
-    if operation.path == "/api/import-jobs" {
-        return match core.store.list_jobs(user_id) {
-            Ok(jobs) => paginated(
-                jobs.into_iter()
-                    .filter(|job| {
-                        job["kind"]
-                            .as_str()
-                            .is_some_and(|kind| kind.starts_with("/api/imports/"))
-                    })
-                    .map(import_job_output)
-                    .collect(),
-                request,
-                "Import jobs retrieved successfully.",
-            ),
-            Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
-        };
-    }
+/// `GET /api/exports/{id}`: exports are delivered at once offline, so only a job an earlier
+/// version queued can be read, as it was left.
+fn export_job(core: &Core, request: &OperationRequest, user_id: Uuid) -> (c_int, String) {
     let Some(id) = route_uuid(request, "id") else {
         return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_REQUEST);
     };
-    // Import-job routes see only import jobs and the export route only export jobs, as in the
-    // HTTP host, where they are separate tables; any other kind is indistinguishable from missing.
-    let import_route = operation.path.starts_with("/api/import-jobs");
-    let records_route = operation.path.ends_with("/records");
+    // The export route sees only export jobs, as in the HTTP host, where jobs of each kind have
+    // their own table; any other kind is indistinguishable from missing.
     match core.store.get_job(user_id, id) {
         Ok(Some(job))
-            if job["kind"].as_str().is_some_and(|kind| {
-                if import_route {
-                    kind.starts_with("/api/imports/")
-                } else {
-                    kind.starts_with("/api/exports")
-                }
-            }) =>
+            if job["kind"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("/api/exports")) =>
         {
-            if records_route {
-                // The native core creates no imported records: an import job never ran here.
-                return paginated(
-                    Vec::<Value>::new(),
-                    request,
-                    "Imported records retrieved successfully.",
-                );
-            }
-            let data = if import_route {
-                import_job_output(job)
-            } else {
-                export_job_output(job)
-            };
             success(
                 FORTUNA_STATUS_OK,
-                data,
+                export_job_output(job),
                 "Operation job retrieved successfully.",
             )
         }
@@ -1165,30 +1136,6 @@ pub(crate) fn account_balance(
                 total + amount
             }
         })
-}
-
-fn import_job_output(job: Value) -> Value {
-    let source_type = match job["kind"].as_str() {
-        Some("/api/imports/excel") => 3,
-        Some("/api/imports/pdf") => 4,
-        _ => 1,
-    };
-    serde_json::json!({
-        "id": job["id"],
-        "connectionId": null,
-        "sourceType": source_type,
-        "status": job["status"],
-        "processedCount": 0,
-        "importedCount": 0,
-        "duplicateCount": 0,
-        "rejectedCount": 0,
-        "periodStart": null,
-        "periodEnd": null,
-        "failureReason": job["failureReason"],
-        "progress": job["progress"],
-        "createdAt": job["createdAt"],
-        "updatedAt": job["updatedAt"],
-    })
 }
 
 fn export_job_output(job: Value) -> Value {
