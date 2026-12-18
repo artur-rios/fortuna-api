@@ -7,6 +7,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.4.1] - 2026-12-18
+
+### Fixed
+
+- Operators: the Operations & Infrastructure Document (6.1) gave production's Fortuna sender as `fortuna@example.com`.
+  It names `fortuna@mail.techcraftsmen.dev` now, on the domain Hermes sends from rather than the web domain, and says
+  that the scope's invitation link is fortuna-ui's `/sign-up`: it has no `/invitation` page (#307).
+
 ## [4.4.0] - 2026-12-17
 
 ### Added
@@ -543,7 +551,8 @@ holders sign in again.
 - A public liveness check that reports the API contract version, an administrator-only detailed health check, and
   Prometheus metrics on a private port.
 
-[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.4.0...HEAD
+[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.4.1...HEAD
+[4.4.1]: https://github.com/artur-rios/fortuna-api/compare/v4.4.0...v4.4.1
 [4.4.0]: https://github.com/artur-rios/fortuna-api/compare/v4.3.0...v4.4.0
 [4.3.0]: https://github.com/artur-rios/fortuna-api/compare/v4.2.0...v4.3.0
 [4.2.0]: https://github.com/artur-rios/fortuna-api/compare/v4.1.0...v4.2.0
