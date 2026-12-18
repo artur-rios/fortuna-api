@@ -54,6 +54,7 @@ impl NativeStore {
         let store = Self { database_path };
         store.link_named_counterparties()?;
         store.assign_statements()?;
+        store.mark_manual_sources()?;
         Ok(store)
     }
 
@@ -67,6 +68,20 @@ impl NativeStore {
     /// Version 7: see [`crate::statement::assign_unassigned`].
     fn assign_statements(&self) -> Result<(), StoreError> {
         self.once_per_owner(7, crate::statement::assign_unassigned)
+    }
+
+    /// Version 9: earlier versions stored transactions without a source. Each one without is
+    /// `Manual`, as the HTTP host's are; the records' own timestamps are kept.
+    fn mark_manual_sources(&self) -> Result<(), StoreError> {
+        self.once_per_owner(9, |records| {
+            for mut transaction in records.records(TRANSACTIONS, true)? {
+                if transaction["sourceType"].is_null() {
+                    transaction["sourceType"] = Value::from(MANUAL_SOURCE);
+                    records.rewrite_keeping_timestamp(TRANSACTIONS, &transaction)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Runs data migration `version` over each owner's records once, recording it as applied.
@@ -1172,6 +1187,10 @@ impl RecordTransaction<'_> {
             Value::String(self.timestamp.to_owned()),
         );
         object.insert("isDeleted".to_owned(), Value::Bool(false));
+        // `FinancialTransaction`'s default: a transaction no import names is manual.
+        if resource == TRANSACTIONS && object.get("sourceType").is_none_or(Value::is_null) {
+            object.insert("sourceType".to_owned(), Value::from(MANUAL_SOURCE));
+        }
         let body_json = serde_json::to_string(&body).map_err(|_| StoreError)?;
         self.transaction
             .execute(
@@ -1572,6 +1591,9 @@ pub(crate) fn record_id(record: &Value) -> Option<Uuid> {
         .and_then(|value| Uuid::parse_str(value).ok())
 }
 
+const TRANSACTIONS: &str = "transactions";
+/// `TransactionSourceType.Manual`.
+const MANUAL_SOURCE: i64 = 1;
 const UNPROCESSED_IMPORT: &str = "This file was not processed: file imports are not available offline. Import it through the hosted API.";
 const UNPROCESSED_EXPORT: &str =
     "No file was produced: data-set exports are not available offline.";

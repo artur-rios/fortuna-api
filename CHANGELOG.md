@@ -78,6 +78,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- The native core (offline mode) reads a transaction that no import stored as manual (`sourceType` 1), as the
+  HTTP API does, instead of 0. Schema migration 9 marks the transactions stored by earlier versions once. A
+  transaction's source, reconciliation and import figures can no longer be set through its create or update body:
+  the HTTP API binds none of them.
 - The native core (offline mode) answers `null` for an optional nested object that is absent, as the HTTP API
   does, instead of an object of empty defaults (such as an unreconciled transaction's `reconciliation`).
 - An Excel import reads a text amount with a comma as a decimal comma, as meant: `12,50` is 12.50 and
