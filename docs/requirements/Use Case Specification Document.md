@@ -118,7 +118,7 @@ graph LR
 | UC-20 … UC-23 | HTTP + native. Charges are assigned to billing cycles natively; statements are listed, read, closed and settled with the HTTP rules, messages and statuses. |
 | UC-24 … UC-33 | HTTP + native. Investments and transactions. |
 | UC-34 … UC-35 | HTTP + native, paying a statement with a transfer (UC-34 AF-06) included. |
-| UC-36 | HTTP only (native `501`). The native core does not split an installment purchase across billing cycles. |
+| UC-36 | HTTP + native. Installments are split, assigned to billing cycles and deleted or restored with their plan as the HTTP host does. |
 | UC-37, UC-39 | HTTP + native. |
 | UC-38 | HTTP only (native `501`). Recurring occurrences are not materialized natively. |
 | UC-40 | HTTP only (native `501`). Reconciliation needs imported records, which the native core does not create. |
@@ -126,7 +126,7 @@ graph LR
 | UC-49 | HTTP only (native `501`). Budgets are defined natively (UC-48), but consumption is not computed. |
 | UC-50 | HTTP + native. |
 | UC-51 | HTTP only (native `501`). Goals are defined natively (UC-50), but progress is not computed. |
-| UC-52 … UC-53 | HTTP + native, except deleting and restoring installment plans (native `501`, see UC-36). |
+| UC-52 … UC-53 | HTTP + native. |
 | UC-54 … UC-58 | HTTP only. Pluggy discovery and every connection operation require its remote service and are deliberately absent from the native header. |
 | UC-59, UC-60, UC-62 | HTTP only (native `501`). The native core has no workbook or PDF statement parser, so it queues no import and retries none. |
 | UC-61, UC-63 | HTTP + native reads. Natively they list only the import jobs earlier versions accepted without processing, reported as failed with the reason, and no imported records. |

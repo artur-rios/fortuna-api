@@ -167,10 +167,6 @@ extern "C" {
  *   POST /api/import-jobs/{id}/retry
  *   POST /api/imports/excel
  *   POST /api/imports/pdf
- *   POST /api/installment-plans
- *   DELETE /api/installment-plans/{id}
- *   GET /api/installment-plans/{id}
- *   POST /api/installment-plans/{id}/restore
  *   GET /api/projections/cash-flow
  *   GET /api/projections/commitments
  *   POST /api/recurring-transactions/materialize

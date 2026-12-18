@@ -958,7 +958,7 @@ fn card_of(
     }
 }
 
-fn cycle_days(card: &Value) -> Option<(u32, u32)> {
+pub(crate) fn cycle_days(card: &Value) -> Option<(u32, u32)> {
     let day = |name: &str| {
         card[name]
             .as_u64()
