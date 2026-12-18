@@ -35,8 +35,8 @@ const TRANSFERS: &str = "transfers";
 const CARDS: &str = "credit-cards";
 const ACCOUNTS: &str = "accounts";
 
-const OPEN: i64 = 1;
-const CLOSED: i64 = 2;
+pub(crate) const OPEN: i64 = 1;
+pub(crate) const CLOSED: i64 = 2;
 const SETTLED: i64 = 3;
 
 const CLOSED_SUCCESSFULLY: &str = "Credit card statement closed successfully.";
@@ -715,7 +715,10 @@ fn purchase_total(charges: &[Value]) -> Decimal {
     })
 }
 
-fn amount_due(records: &RecordTransaction<'_>, statement: &Value) -> Result<Decimal, StoreError> {
+pub(crate) fn amount_due(
+    records: &RecordTransaction<'_>,
+    statement: &Value,
+) -> Result<Decimal, StoreError> {
     let id = record_id(statement).ok_or(StoreError)?;
     let charges: Vec<Value> = records
         .records(TRANSACTIONS, false)?

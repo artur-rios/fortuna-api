@@ -537,7 +537,7 @@ fn goal_progress(
 
 /// `InvestmentPositionReader`: the latest live valuation on or before `as_of`, plus the live
 /// movements after it (dated later, or the same day and recorded after it) up to `as_of`.
-fn investment_position(
+pub(crate) fn investment_position(
     records: &RecordTransaction<'_>,
     investment: &Value,
     as_of: NaiveDate,

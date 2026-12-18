@@ -24,6 +24,7 @@ mod operation;
 mod persistence;
 mod personal_archive;
 mod planning;
+mod projection;
 mod recurrence;
 mod search;
 mod statement;
@@ -1202,7 +1203,7 @@ mod tests {
         // Every eligible route is exported; the ones the core does not implement are reported
         // as such instead of as available operations.
         assert_eq!(116, operations.len() + not_implemented.len());
-        assert_eq!(105, operations.len());
+        assert_eq!(108, operations.len());
         assert!(!operations.iter().any(|operation| {
             operation["method"] == "POST" && operation["path"] == "/api/imports/excel"
         }));
@@ -2863,20 +2864,8 @@ mod tests {
                 fortuna_api_reports_drill_down_get,
             ),
             (
-                "fortuna_api_reports_net_position_get",
-                fortuna_api_reports_net_position_get,
-            ),
-            (
                 "fortuna_api_reports_table_post",
                 fortuna_api_reports_table_post,
-            ),
-            (
-                "fortuna_api_projections_cash_flow_get",
-                fortuna_api_projections_cash_flow_get,
-            ),
-            (
-                "fortuna_api_projections_commitments_get",
-                fortuna_api_projections_commitments_get,
             ),
             (
                 "fortuna_api_transactions_by_id_reconcile_post",
@@ -6746,6 +6735,490 @@ mod tests {
         );
         assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status);
         assert_eq!("Goal not found.", body_of(&unknown)["errors"][0]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Net position and projections (UC-70, UC-71, UC-72, #200).
+
+    fn queried(function: NativeOperationFunction, token: &str, query: Value) -> Response {
+        call(
+            function,
+            &serde_json::json!({"token": token, "query": query}).to_string(),
+        )
+    }
+
+    #[test]
+    fn given_accounts_cards_and_investments_when_the_net_position_is_asked_then_each_currency_nets_and_converts()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let today = chrono::Utc::now().date_naive();
+        let day = |offset: i64| (today + chrono::Duration::days(offset)).to_string();
+        let category = test_category(&token);
+        let wallet = account_in(&token, "Wallet", "BRL", "1000");
+        create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": wallet, "direction": 2, "amount": "200",
+                "occurredOn": day(-1), "categoryId": category, "tags": []}),
+        );
+        expense(&token, &wallet, &category, "50", &day(0));
+        expense(&token, &wallet, &category, "999", &day(1));
+        account_in(&token, "Dollars", "USD", "100");
+        rate(&token, "USD", "BRL", "5", "2026-01-01");
+        let closed = account_in(&token, "Closed", "BRL", "5000");
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_accounts_by_id_delete, &routed(&token, &closed)).status
+        );
+        let card = create_card(&token, "BRL");
+        charge(&token, &card, &category, 1, "300", &day(0));
+        let fund = create_owned(
+            fortuna_api_investments_post,
+            &token,
+            serde_json::json!({"instrument": "Fund", "investmentType": 1, "currencyCode": "BRL"}),
+        );
+        let valued = call(
+            fortuna_api_investments_by_id_valuations_post,
+            &serde_json::json!({"token": token, "route": {"id": fund},
+                "body": {"value": "500", "valuedOn": day(-1)}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, valued.status, "{}", valued.body);
+
+        let position = queried(
+            fortuna_api_reports_net_position_get,
+            &token,
+            serde_json::json!({}),
+        );
+
+        assert_eq!(FORTUNA_STATUS_OK, position.status, "{}", position.body);
+        let position = body_of(&position);
+        assert_eq!(
+            serde_json::json!(["The net position was retrieved successfully."]),
+            position["messages"]
+        );
+        let data = &position["data"];
+        assert_eq!(today.to_string(), data["asOf"]);
+        assert_eq!("BRL", data["displayCurrencyCode"]);
+        // 1150 + 500 - 300, plus 100 USD at 5.
+        assert_eq!("1850", data["total"]);
+        assert_eq!(Value::Bool(true), data["isFullyConverted"]);
+        assert_eq!(serde_json::json!([]), data["missingRates"]);
+        assert_eq!(
+            serde_json::json!([
+                {"sourceCurrencyCode": "BRL", "financialAccounts": "1150", "investments": "500",
+                    "creditCards": "300", "sourceNet": "1350", "displayNet": "1350",
+                    "appliedRate": null, "rateDate": null, "rateSource": null,
+                    "unconvertedReason": null},
+                {"sourceCurrencyCode": "USD", "financialAccounts": "100", "investments": "0",
+                    "creditCards": "0", "sourceNet": "100", "displayNet": "500",
+                    "appliedRate": "5", "rateDate": "2026-01-01", "rateSource": 2,
+                    "unconvertedReason": null}
+            ]),
+            data["currencyGroups"]
+        );
+
+        // Before the records were created only the accounts' opening balances count.
+        let yesterday = body_of(&queried(
+            fortuna_api_reports_net_position_get,
+            &token,
+            serde_json::json!({"asOf": day(-1), "displayCurrencyCode": "brl"}),
+        ));
+        assert_eq!("1500", yesterday["data"]["total"]);
+        assert_eq!(
+            "1000",
+            yesterday["data"]["currencyGroups"][0]["financialAccounts"]
+        );
+        assert_eq!("0", yesterday["data"]["currencyGroups"][0]["creditCards"]);
+        assert_eq!("0", yesterday["data"]["currencyGroups"][0]["investments"]);
+
+        let euros = create_card(&token, "EUR");
+        charge(&token, &euros, &category, 1, "10", &day(0));
+        let partial = body_of(&queried(
+            fortuna_api_reports_net_position_get,
+            &token,
+            serde_json::json!({}),
+        ));
+        assert_eq!(
+            serde_json::json!([
+                "The net position was returned by source currency because one or more rates were unavailable."
+            ]),
+            partial["messages"]
+        );
+        assert_eq!(Value::Null, partial["data"]["total"]);
+        assert_eq!(Value::Bool(false), partial["data"]["isFullyConverted"]);
+        assert_eq!(
+            serde_json::json!([{"baseCurrencyCode": "EUR", "quoteCurrencyCode": "BRL"}]),
+            partial["data"]["missingRates"]
+        );
+        let eur = &partial["data"]["currencyGroups"][1];
+        assert_eq!("EUR", eur["sourceCurrencyCode"]);
+        assert_eq!("-10", eur["sourceNet"]);
+        assert_eq!(Value::Null, eur["displayNet"]);
+        assert_eq!(
+            "No exchange rate has ever been stored for this currency pair.",
+            eur["unconvertedReason"]
+        );
+
+        let invalid = queried(
+            fortuna_api_reports_net_position_get,
+            &token,
+            serde_json::json!({"displayCurrencyCode": "US", "asOf": "1800-01-01"}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, invalid.status,
+            "{}",
+            invalid.body
+        );
+        assert_eq!(
+            serde_json::json!([
+                "DisplayCurrencyCode must be a three-letter currency code.",
+                "AsOf must be between 1900-01-01 and 2100-12-31."
+            ]),
+            body_of(&invalid)["errors"]
+        );
+        let unsupported = queried(
+            fortuna_api_reports_net_position_get,
+            &token,
+            serde_json::json!({"displayCurrencyCode": "XYZ"}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, unsupported.status);
+        let unsupported = body_of(&unsupported);
+        assert_eq!(
+            "The display currency is not supported.",
+            unsupported["errors"][0]
+        );
+        assert_eq!(
+            "Currency 'XYZ' is not present in the reference set.",
+            unsupported["messages"][0]
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_installments_and_closed_statements_when_commitments_are_listed_then_each_is_due_converted_and_ordered()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let today = chrono::Utc::now().date_naive();
+        let category = test_category(&token);
+        let card = create_card(&token, "BRL");
+        charge(&token, &card, &category, 1, "120", "2026-01-10");
+        let past = body_of(&statements_of(&token, &card, serde_json::json!({})))["data"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_statements_by_id_close_post,
+                &routed(&token, &past)
+            )
+            .status
+        );
+        let plan = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "90", "installmentCount": 3,
+                "purchasedOn": today.to_string()}),
+        );
+        let installments = body_of(&plan)["data"]["installments"].clone();
+
+        let listed = queried(
+            fortuna_api_projections_commitments_get,
+            &token,
+            serde_json::json!({"horizonDays": 366}),
+        );
+
+        assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+        let listed = body_of(&listed);
+        assert_eq!(
+            serde_json::json!(["The committed obligations were retrieved successfully."]),
+            listed["messages"]
+        );
+        let data = &listed["data"];
+        assert_eq!(today.to_string(), data["asOf"]);
+        assert_eq!(
+            (today + chrono::Duration::days(366)).to_string(),
+            data["through"]
+        );
+        // The installment dated today is not future; the two others are, due with their
+        // statements; the overdue statement comes first.
+        assert_eq!("180", data["total"]);
+        let items = data["items"].as_array().unwrap();
+        assert_eq!(3, items.len());
+        assert_eq!(past, items[0]["id"]);
+        assert_eq!(2, items[0]["kind"]);
+        assert_eq!(Value::Bool(true), items[0]["isOverdue"]);
+        let past_statement = statement_of(&token, &past);
+        let due =
+            NaiveDate::parse_from_str(past_statement["dueDate"].as_str().unwrap(), "%Y-%m-%d")
+                .unwrap();
+        assert_eq!((today - due).num_days(), items[0]["daysOverdue"]);
+        assert_eq!(past_statement["periodStart"], items[0]["cycleStart"]);
+        assert_eq!("120", items[0]["amount"]);
+        assert_eq!("120", items[0]["displayAmount"]);
+        for (item, installment) in items[1..]
+            .iter()
+            .zip(installments.as_array().unwrap()[1..].iter())
+        {
+            assert_eq!(installment["transactionId"], item["id"]);
+            assert_eq!(1, item["kind"]);
+            assert_eq!(Value::Bool(false), item["isOverdue"]);
+            assert_eq!(0, item["daysOverdue"]);
+            assert_eq!("30", item["amount"]);
+            let statement = statement_of(&token, installment["statementId"].as_str().unwrap());
+            assert_eq!(statement["dueDate"], item["dueDate"]);
+            assert_eq!(statement["periodEnd"], item["cycleEnd"]);
+        }
+        let period_totals: Vec<&str> = data["periods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|period| period["total"].as_str().unwrap())
+            .collect();
+        assert_eq!(vec!["120", "30", "30"], period_totals);
+        assert!(
+            data["periods"][0]["periodStart"]
+                .as_str()
+                .unwrap()
+                .ends_with("-01")
+        );
+
+        let short = body_of(&queried(
+            fortuna_api_projections_commitments_get,
+            &token,
+            serde_json::json!({"horizonDays": 1}),
+        ));
+        assert_eq!("120", short["data"]["total"]);
+
+        let euros = create_card(&token, "EUR");
+        charge(&token, &euros, &category, 1, "10", "2026-01-10");
+        let euro_statement = body_of(&statements_of(&token, &euros, serde_json::json!({})))["data"]
+            [0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        call(
+            fortuna_api_statements_by_id_close_post,
+            &routed(&token, &euro_statement),
+        );
+        let partial = body_of(&queried(
+            fortuna_api_projections_commitments_get,
+            &token,
+            serde_json::json!({"horizonDays": 30}),
+        ));
+        assert_eq!(
+            serde_json::json!([
+                "The committed obligations include source amounts because one or more rates were unavailable."
+            ]),
+            partial["messages"]
+        );
+        assert_eq!(Value::Null, partial["data"]["total"]);
+        assert_eq!(
+            serde_json::json!([{"baseCurrencyCode": "EUR", "quoteCurrencyCode": "BRL"}]),
+            partial["data"]["missingRates"]
+        );
+
+        for (horizon, error) in [
+            (0, "HorizonDays must be greater than zero."),
+            (
+                367,
+                "HorizonDays cannot exceed the configured maximum of 366 days.",
+            ),
+        ] {
+            let refused = queried(
+                fortuna_api_projections_commitments_get,
+                &token,
+                serde_json::json!({"horizonDays": horizon}),
+            );
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                "{}",
+                refused.body
+            );
+            assert_eq!(error, body_of(&refused)["errors"][0]);
+        }
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_rules_obligations_and_history_when_cash_flow_is_projected_then_each_period_rolls_the_balance_forward()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let today = chrono::Utc::now().date_naive();
+        let day = |offset: i64| (today + chrono::Duration::days(offset)).to_string();
+        let category = test_category(&token);
+        let wallet = account_in(&token, "Wallet", "BRL", "1000");
+        expense(&token, &wallet, &category, "100", &day(0));
+        account_in(&token, "Dollars", "USD", "10");
+        rate(&token, "USD", "BRL", "5", "2026-01-01");
+        let project = |query: Value| queried(fortuna_api_projections_cash_flow_get, &token, query);
+
+        let flat = project(serde_json::json!({"horizonDays": 14, "periodicity": 1,
+            "includeEstimate": true}));
+        assert_eq!(FORTUNA_STATUS_OK, flat.status, "{}", flat.body);
+        let flat = body_of(&flat);
+        assert_eq!(
+            serde_json::json!(["The cash-flow projection was retrieved successfully."]),
+            flat["messages"]
+        );
+        assert_eq!("950", flat["data"]["startingBalance"]);
+        assert_eq!(
+            "No recurring transactions or committed obligations fall within the horizon.",
+            flat["data"]["flatReason"]
+        );
+        assert_eq!(
+            "The estimated component was omitted because fewer than 30 days of history are available.",
+            flat["data"]["estimateOmittedReason"]
+        );
+        assert_eq!(14, flat["data"]["periods"].as_array().unwrap().len());
+        assert_eq!(
+            serde_json::json!([{"baseCurrencyCode": "USD", "quoteCurrencyCode": "BRL",
+                "rate": "5", "rateDate": "2026-01-01", "source": 2}]),
+            flat["data"]["rates"]
+        );
+
+        // A weekly earning from tomorrow, an overdue statement and older history.
+        let rule = create_owned(
+            fortuna_api_recurring_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": wallet, "categoryId": category,
+                "direction": 2, "amount": "10", "frequency": 1, "startsOn": day(1)}),
+        );
+        let card = create_card(&token, "BRL");
+        charge(&token, &card, &category, 1, "300", "2026-01-10");
+        let statement =
+            body_of(&statements_of(&token, &card, serde_json::json!({})))["data"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        call(
+            fortuna_api_statements_by_id_close_post,
+            &routed(&token, &statement),
+        );
+        let old = expense(&token, &wallet, &category, "90", &day(-40));
+
+        let daily = body_of(&project(serde_json::json!({"horizonDays": 14,
+            "periodicity": "Daily", "includeEstimate": true})));
+
+        let data = &daily["data"];
+        assert_eq!(Value::Null, data["flatReason"]);
+        assert_eq!(Value::Null, data["estimateOmittedReason"]);
+        assert_eq!(1, data["periodicity"]);
+        assert_eq!("860", data["startingBalance"]);
+        let periods = data["periods"].as_array().unwrap();
+        assert_eq!(day(1), periods[0]["periodStart"]);
+        assert_eq!(day(1), periods[0]["periodEnd"]);
+        assert_eq!(day(14), periods[13]["periodEnd"]);
+        // 190 spent over the 41 days observed.
+        assert_eq!(
+            serde_json::json!([
+                {"kind": 1, "amount": "860"},
+                {"kind": 2, "amount": "10"},
+                {"kind": 3, "amount": "-300"},
+                {"kind": 4, "amount": "-4.63"}
+            ]),
+            periods[0]["figures"]
+        );
+        assert_eq!("860", periods[0]["openingBalance"]);
+        assert_eq!("565.37", periods[0]["closingBalance"]);
+        assert_eq!(
+            serde_json::json!([{"kind": 4, "amount": "-4.63"}]),
+            periods[1]["figures"]
+        );
+        assert_eq!(periods[0]["closingBalance"], periods[1]["openingBalance"]);
+        assert_eq!("10", periods[7]["figures"][0]["amount"]);
+
+        let monthly = body_of(&project(serde_json::json!({"horizonDays": 60})));
+        let periods = monthly["data"]["periods"].as_array().unwrap();
+        assert_eq!(3, monthly["data"]["periodicity"]);
+        let last = periods.last().unwrap();
+        assert_eq!(day(60), last["periodEnd"]);
+        let first_end =
+            NaiveDate::parse_from_str(periods[0]["periodEnd"].as_str().unwrap(), "%Y-%m-%d")
+                .unwrap();
+        assert_eq!(1, chrono::Datelike::day(&first_end.succ_opt().unwrap()));
+        let projected: rust_decimal::Decimal = periods
+            .iter()
+            .flat_map(|period| period["figures"].as_array().unwrap().iter())
+            .filter(|figure| figure["kind"] == 2)
+            .map(|figure| {
+                figure["amount"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<rust_decimal::Decimal>()
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(rust_decimal::Decimal::from(90), projected);
+        assert_eq!("650", last["closingBalance"]);
+
+        // A rule's occurrences already materialized are not projected again, and materialized
+        // occurrences only date the history the estimate averages.
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "UPDATE native_offline_record
+                 SET body_json = json_set(body_json, '$.lastMaterializedOn', ?2)
+                 WHERE public_id = ?1",
+                [&rule, &day(1)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE native_offline_record
+                 SET body_json = json_set(body_json, '$.recurringTransactionId', ?2)
+                 WHERE public_id = ?1",
+                [&old, &rule],
+            )
+            .unwrap();
+        let later = body_of(&project(serde_json::json!({"horizonDays": 14,
+            "periodicity": 1, "includeEstimate": true})));
+        let periods = later["data"]["periods"].as_array().unwrap();
+        assert_eq!(
+            serde_json::json!([
+                {"kind": 1, "amount": "860"},
+                {"kind": 3, "amount": "-300"},
+                {"kind": 4, "amount": "-2.44"}
+            ]),
+            periods[0]["figures"]
+        );
+        assert_eq!("10", periods[7]["figures"][0]["amount"]);
+
+        for (query, error) in [
+            (
+                serde_json::json!({}),
+                "HorizonDays must be greater than zero.",
+            ),
+            (
+                serde_json::json!({"horizonDays": 400}),
+                "HorizonDays cannot exceed the configured maximum of 366 days.",
+            ),
+            (
+                serde_json::json!({"horizonDays": 10, "periodicity": 9}),
+                "Periodicity is not supported.",
+            ),
+        ] {
+            let refused = project(query.clone());
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                "{query}: {}",
+                refused.body
+            );
+            assert_eq!(error, body_of(&refused)["errors"][0], "{query}");
+        }
         stop();
         let _ = std::fs::remove_file(path);
     }

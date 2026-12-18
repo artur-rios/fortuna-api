@@ -165,11 +165,8 @@ extern "C" {
  *   POST /api/import-jobs/{id}/retry
  *   POST /api/imports/excel
  *   POST /api/imports/pdf
- *   GET /api/projections/cash-flow
- *   GET /api/projections/commitments
  *   GET /api/reports/aggregate
  *   GET /api/reports/drill-down
- *   GET /api/reports/net-position
  *   POST /api/reports/table
  *   POST /api/transactions/{id}/reconcile
  *
