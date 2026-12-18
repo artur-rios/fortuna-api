@@ -22,6 +22,7 @@ mod operation;
 mod persistence;
 mod personal_archive;
 mod recurrence;
+mod search;
 mod validation;
 
 use operation::{NotImplementedOperation, OperationSpec};
@@ -4295,6 +4296,299 @@ mod tests {
             .unwrap();
         assert_eq!(0, unfinished);
         drop(connection);
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn given_transactions_when_searched_then_filters_sorting_and_totals_follow_http() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let wallet = create_account(&token, "0");
+        let dollars = create_owned(
+            fortuna_api_accounts_post,
+            &token,
+            serde_json::json!({"name": "Dollars", "accountType": 1, "currencyCode": "USD",
+                "openingBalance": "0"}),
+        );
+        let food = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Food"}),
+        );
+        let fun = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Fun"}),
+        );
+        let record = |account: &str,
+                      direction: i64,
+                      amount: &str,
+                      on: &str,
+                      category: &str,
+                      description: &str,
+                      counterparty: Option<&str>| {
+            create_owned(
+                fortuna_api_transactions_post,
+                &token,
+                serde_json::json!({"financialAccountId": account, "direction": direction,
+                    "amount": amount, "occurredOn": on, "categoryId": category,
+                    "description": description, "counterparty": counterparty}),
+            )
+        };
+        let market = record(
+            &wallet,
+            1,
+            "10.00",
+            "2026-03-01",
+            &food,
+            "Weekly MARKET",
+            Some("Mercado"),
+        );
+        let salary = record(&wallet, 2, "100", "2026-03-05", &fun, "Salary", None);
+        let coffee = record(&dollars, 1, "5", "2026-03-03", &food, "Coffee", None);
+        let removed = record(&wallet, 1, "1", "2026-02-01", &food, "Removed", None);
+        let route = |id: &str| serde_json::json!({"token": token, "route": {"id": id}}).to_string();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_transactions_by_id_delete, &route(&removed)).status
+        );
+        let tag = create_owned(
+            fortuna_api_tags_post,
+            &token,
+            serde_json::json!({"name": "Weekly"}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_tags_by_tag_id_post,
+                &serde_json::json!({"token": token, "route": {"id": market, "tagId": tag}})
+                    .to_string(),
+            )
+            .status
+        );
+        let mercado = transaction_field(&token, &market, "counterpartyId");
+
+        let search = |query: Value| {
+            call(
+                fortuna_api_transactions_get,
+                &serde_json::json!({"token": token, "query": query}).to_string(),
+            )
+        };
+        let ids = |response: &Response| -> Vec<String> {
+            assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+            body_of(response)["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        // No filter: the live transactions, latest first (#201).
+        let all = search(serde_json::json!({}));
+        assert_eq!(
+            vec![&salary, &coffee, &market],
+            ids(&all).iter().collect::<Vec<_>>()
+        );
+        assert_eq!(3, body_of(&all)["data"]["totalItems"]);
+        // Each filter narrows as the HTTP store's does.
+        for (query, expected) in [
+            (
+                serde_json::json!({"From": "2026-03-02", "To": "2026-03-04"}),
+                vec![&coffee],
+            ),
+            (
+                serde_json::json!({"FinancialAccountId": dollars}),
+                vec![&coffee],
+            ),
+            (serde_json::json!({"CategoryId": fun}), vec![&salary]),
+            (serde_json::json!({"TagId": tag}), vec![&market]),
+            (
+                serde_json::json!({"CounterpartyId": mercado}),
+                vec![&market],
+            ),
+            (serde_json::json!({"Direction": 2}), vec![&salary]),
+            (
+                serde_json::json!({"MinimumAmount": "5", "MaximumAmount": "10"}),
+                vec![&coffee, &market],
+            ),
+            (serde_json::json!({"Text": "  market "}), vec![&market]),
+            (serde_json::json!({"DeletedOnly": "true"}), vec![&removed]),
+            (
+                serde_json::json!({"IncludeDeleted": true}),
+                vec![&salary, &coffee, &market, &removed],
+            ),
+            (
+                serde_json::json!({"SortBy": "amount", "Descending": "false"}),
+                vec![&coffee, &market, &salary],
+            ),
+            (
+                serde_json::json!({"SortBy": "Category", "Descending": false}),
+                vec![&coffee, &market, &salary],
+            ),
+            (
+                serde_json::json!({"PageSize": 2, "PageNumber": 2}),
+                vec![&market],
+            ),
+        ] {
+            let response = search(query.clone());
+            let found = ids(&response);
+            let mut found: Vec<&String> = found.iter().collect();
+            let mut expected = expected;
+            if query.get("SortBy") == Some(&serde_json::json!("Category")) {
+                // Food holds two: only the category order is the HTTP host's to keep.
+                found[..2].sort();
+                expected[..2].sort();
+            }
+            assert_eq!(expected, found, "{query}");
+        }
+
+        // Totals: each currency's live expenses and earnings, and the display figure only once
+        // every currency converts.
+        let totals = body_of(&all)["data"]["totals"].clone();
+        assert_eq!("BRL", totals["displayCurrencyCode"]);
+        assert_eq!(false, totals["isFullyConverted"]);
+        assert_eq!(
+            serde_json::json!([{"baseCurrencyCode": "USD", "quoteCurrencyCode": "BRL"}]),
+            totals["missingRates"]
+        );
+        assert_eq!(Value::Null, totals["displayExpense"]);
+        let brl = &totals["byCurrency"][0];
+        assert_eq!(
+            ("BRL", "10", "100", "90", "10", "100", "90"),
+            (
+                brl["currencyCode"].as_str().unwrap(),
+                brl["expense"].as_str().unwrap(),
+                brl["earning"].as_str().unwrap(),
+                brl["net"].as_str().unwrap(),
+                brl["displayExpense"].as_str().unwrap(),
+                brl["displayEarning"].as_str().unwrap(),
+                brl["displayNet"].as_str().unwrap(),
+            )
+        );
+        let usd = &totals["byCurrency"][1];
+        assert_eq!("USD", usd["currencyCode"]);
+        assert_eq!("5", usd["expense"]);
+        assert_eq!(Value::Null, usd["displayExpense"]);
+        assert_eq!(
+            "No exchange rate has ever been stored for this currency pair.",
+            usd["unconvertedReason"]
+        );
+        assert_eq!(
+            vec![
+                "Transactions retrieved successfully.",
+                "Figure returned with unconverted currency groups."
+            ],
+            body_of(&all)["messages"].as_array().unwrap().clone()
+        );
+
+        let rate = call(
+            fortuna_api_exchange_rates_post,
+            &serde_json::json!({"token": token, "body": {"baseCurrencyCode": "USD",
+                "quoteCurrencyCode": "BRL", "rate": "5.12345", "rateDate": "2026-03-01"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, rate.status, "{}", rate.body);
+        let converted = search(serde_json::json!({"FigureDate": "2026-03-10"}));
+        let totals = body_of(&converted)["data"]["totals"].clone();
+        assert_eq!(true, totals["isFullyConverted"], "{}", converted.body);
+        assert_eq!(serde_json::json!([]), totals["missingRates"]);
+        // 5 USD at 5.12345 is 25.61725, rounded to BRL's cents only in the totals.
+        assert_eq!("35.62", totals["displayExpense"]);
+        assert_eq!("100", totals["displayEarning"]);
+        assert_eq!("64.38", totals["displayNet"]);
+        assert_eq!("25.62", totals["byCurrency"][1]["displayExpense"]);
+        assert_eq!("5.12345", totals["byCurrency"][1]["appliedRate"]);
+        assert_eq!("2026-03-01", totals["byCurrency"][1]["rateDate"]);
+        assert_eq!(
+            vec!["Transactions retrieved successfully."],
+            body_of(&converted)["messages"].as_array().unwrap().clone()
+        );
+        // Before the rate's date nothing converts; in the display currency USD everything does.
+        let early = search(serde_json::json!({"FigureDate": "2026-02-28"}));
+        assert_eq!(false, body_of(&early)["data"]["totals"]["isFullyConverted"]);
+        let in_dollars = search(serde_json::json!({"DisplayCurrencyCode": " usd ",
+            "FinancialAccountId": dollars}));
+        assert_eq!(
+            "USD",
+            body_of(&in_dollars)["data"]["totals"]["displayCurrencyCode"]
+        );
+        assert_eq!(
+            "5",
+            body_of(&in_dollars)["data"]["totals"]["displayExpense"]
+        );
+
+        // A transaction whose category is deleted is hidden with it, and left out of totals.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_categories_by_id_delete, &route(&fun)).status
+        );
+        let without_fun = search(serde_json::json!({}));
+        assert_eq!(
+            vec![&coffee, &market],
+            ids(&without_fun).iter().collect::<Vec<_>>()
+        );
+        let with_deleted = search(serde_json::json!({"IncludeDeleted": true}));
+        assert_eq!(4, ids(&with_deleted).len());
+        assert_eq!(
+            "0",
+            body_of(&with_deleted)["data"]["totals"]["byCurrency"][0]["earning"]
+        );
+
+        // Invalid searches are refused with the HTTP validator's messages, in its order.
+        for (query, errors) in [
+            (
+                serde_json::json!({"From": "2026-03-02", "To": "2026-03-01", "SortBy": "Nope"}),
+                vec!["From cannot be later than To.", "SortBy is not supported."],
+            ),
+            (
+                serde_json::json!({"MinimumAmount": "-1", "MaximumAmount": "-2"}),
+                vec![
+                    "MinimumAmount cannot be negative.",
+                    "MaximumAmount cannot be negative.",
+                    "MinimumAmount cannot be greater than MaximumAmount.",
+                ],
+            ),
+            (
+                serde_json::json!({"MinimumAmount": "1.00001", "CategoryId": Uuid::nil()}),
+                vec![
+                    "CategoryId cannot be empty.",
+                    "Amount must contain at most 15 whole and 4 decimal digits.",
+                ],
+            ),
+            (
+                serde_json::json!({"Text": "t".repeat(501), "DisplayCurrencyCode": "EURO",
+                    "Direction": 3, "PageNumber": 0}),
+                vec![
+                    "PageNumber must be at least 1.",
+                    "Direction must be Expense or Earning.",
+                    "Text cannot exceed 500 characters.",
+                    "DisplayCurrencyCode must contain three characters.",
+                ],
+            ),
+            (
+                serde_json::json!({"From": "yesterday"}),
+                vec!["From: The request is invalid."],
+            ),
+            (
+                serde_json::json!({"DisplayCurrencyCode": "XYZ"}),
+                vec!["CurrencyCode is not supported."],
+            ),
+        ] {
+            let response = search(query.clone());
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, response.status,
+                "{query}: {}",
+                response.body
+            );
+            assert_eq!(
+                errors,
+                body_of(&response)["errors"].as_array().unwrap().clone(),
+                "{query}"
+            );
+        }
+        stop();
         let _ = std::fs::remove_file(path);
     }
 }
