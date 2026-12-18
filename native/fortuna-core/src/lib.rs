@@ -23,6 +23,7 @@ mod materialize;
 mod operation;
 mod persistence;
 mod personal_archive;
+mod planning;
 mod recurrence;
 mod search;
 mod statement;
@@ -1201,7 +1202,7 @@ mod tests {
         // Every eligible route is exported; the ones the core does not implement are reported
         // as such instead of as available operations.
         assert_eq!(116, operations.len() + not_implemented.len());
-        assert_eq!(103, operations.len());
+        assert_eq!(105, operations.len());
         assert!(!operations.iter().any(|operation| {
             operation["method"] == "POST" && operation["path"] == "/api/imports/excel"
         }));
@@ -2876,14 +2877,6 @@ mod tests {
             (
                 "fortuna_api_projections_commitments_get",
                 fortuna_api_projections_commitments_get,
-            ),
-            (
-                "fortuna_api_budgets_by_id_consumption_get",
-                fortuna_api_budgets_by_id_consumption_get,
-            ),
-            (
-                "fortuna_api_goals_by_id_progress_get",
-                fortuna_api_goals_by_id_progress_get,
             ),
             (
                 "fortuna_api_transactions_by_id_reconcile_post",
@@ -6321,6 +6314,438 @@ mod tests {
             &routed(&token, &rule),
         );
         assert_eq!(today, body_of(&read)["data"]["lastMaterializedOn"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+    // Budget consumption and goal progress (UC-49, UC-51, #200).
+
+    fn consumption(token: &str, budget: &str, period_start: Option<&str>) -> Response {
+        let mut request = serde_json::json!({"token": token, "route": {"id": budget}});
+        if let Some(period_start) = period_start {
+            request["query"] = serde_json::json!({"periodStart": period_start});
+        }
+        call(
+            fortuna_api_budgets_by_id_consumption_get,
+            &request.to_string(),
+        )
+    }
+
+    fn expense(token: &str, account: &str, category: &str, amount: &str, on: &str) -> String {
+        create_owned(
+            fortuna_api_transactions_post,
+            token,
+            serde_json::json!({"financialAccountId": account, "direction": 1, "amount": amount,
+                "occurredOn": on, "categoryId": category, "tags": []}),
+        )
+    }
+
+    fn account_in(token: &str, name: &str, currency: &str, opening: &str) -> String {
+        create_owned(
+            fortuna_api_accounts_post,
+            token,
+            serde_json::json!({"name": name, "accountType": 1, "currencyCode": currency,
+                "openingBalance": opening}),
+        )
+    }
+
+    fn rate(token: &str, base: &str, quote: &str, rate: &str, on: &str) {
+        let stored = call(
+            fortuna_api_exchange_rates_post,
+            &serde_json::json!({"token": token, "body": {"baseCurrencyCode": base,
+                "quoteCurrencyCode": quote, "rate": rate, "rateDate": on}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, stored.status, "{}", stored.body);
+    }
+
+    #[test]
+    fn given_a_budget_when_its_consumption_is_asked_then_covered_expenses_of_the_period_are_converted_and_summed()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let wallet = account_in(&token, "Wallet", "BRL", "1000");
+        let dollars = account_in(&token, "Dollars", "USD", "1000");
+        let food = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Food"}),
+        );
+        let groceries = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Groceries", "parentId": food}),
+        );
+        let other = test_category(&token);
+        rate(&token, "USD", "BRL", "5", "2026-02-01");
+        let budget = create_owned(
+            fortuna_api_budgets_post,
+            &token,
+            serde_json::json!({"amount": "100", "currencyCode": "BRL", "periodType": 1,
+                "periodStart": "2026-01-31", "includeDescendants": true,
+                "categoryIds": [food]}),
+        );
+        // The period containing 10 March counts from the anchor: 28 February to 30 March.
+        expense(&token, &wallet, &groceries, "30", "2026-03-05");
+        expense(&token, &wallet, &food, "50", "2026-02-28");
+        expense(&token, &dollars, &food, "10", "2026-03-01");
+        expense(&token, &wallet, &food, "1000", "2026-03-31");
+        expense(&token, &wallet, &food, "1000", "2026-02-27");
+        expense(&token, &wallet, &other, "1000", "2026-03-05");
+        create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": wallet, "direction": 2, "amount": "1000",
+                "occurredOn": "2026-03-05", "categoryId": food, "tags": []}),
+        );
+        let deleted = expense(&token, &wallet, &food, "1000", "2026-03-05");
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(&token, &deleted)
+            )
+            .status
+        );
+        // A transfer leg moved to a covered category is still no expense.
+        let transfer = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": wallet,
+                "destinationFinancialAccountId": account_in(&token, "Savings", "BRL", "0"),
+                "amount": "1000", "occurredOn": "2026-03-05"}),
+        );
+        let leg = body_of(&transfer)["data"]["outboundTransactionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let moved = call(
+            fortuna_api_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": leg}, "body": {"amount": "1000",
+                "direction": 1, "occurredOn": "2026-03-05", "categoryId": food, "tags": []}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, moved.status, "{}", moved.body);
+
+        let answered = consumption(&token, &budget, Some("2026-03-10"));
+
+        assert_eq!(FORTUNA_STATUS_OK, answered.status, "{}", answered.body);
+        let answered = body_of(&answered);
+        assert_eq!(
+            serde_json::json!(["Budget consumption retrieved successfully."]),
+            answered["messages"]
+        );
+        let data = &answered["data"];
+        assert_eq!(budget, data["budgetId"]);
+        assert_eq!("100", data["budgetAmount"]);
+        assert_eq!("BRL", data["currencyCode"]);
+        assert_eq!("2026-03-10", data["requestedDate"]);
+        assert_eq!("2026-02-28", data["periodStart"]);
+        assert_eq!("2026-03-30", data["periodEnd"]);
+        assert_eq!("130", data["spent"]);
+        assert_eq!("0", data["remaining"]);
+        assert_eq!(Value::Bool(true), data["isExceeded"]);
+        assert_eq!("30", data["overage"]);
+        assert_eq!(Value::Bool(true), data["isCovered"]);
+        assert_eq!(Value::Bool(true), data["isFullyConverted"]);
+        assert_eq!(Value::Null, data["reason"]);
+        assert_eq!(
+            serde_json::json!([
+                {"sourceCurrencyCode": "BRL", "sourceAmount": "80", "convertedAmount": "80",
+                    "appliedRate": null, "rateDate": null, "rateSource": null,
+                    "unconvertedReason": null},
+                {"sourceCurrencyCode": "USD", "sourceAmount": "10", "convertedAmount": "50",
+                    "appliedRate": "5", "rateDate": "2026-02-01", "rateSource": 2,
+                    "unconvertedReason": null}
+            ]),
+            data["conversions"]
+        );
+
+        // Without descendants only the budget's own categories count.
+        let own = create_owned(
+            fortuna_api_budgets_post,
+            &token,
+            serde_json::json!({"amount": "500", "currencyCode": "BRL", "periodType": 2,
+                "periodStart": "2026-01-01", "includeDescendants": false,
+                "categoryIds": [food]}),
+        );
+        let quarter = body_of(&consumption(&token, &own, Some("2026-03-10")));
+        assert_eq!("2026-01-01", quarter["data"]["periodStart"]);
+        assert_eq!("2026-03-31", quarter["data"]["periodEnd"]);
+        assert_eq!("2100", quarter["data"]["spent"]);
+        assert_eq!("0", quarter["data"]["remaining"]);
+        assert_eq!("1600", quarter["data"]["overage"]);
+
+        let early = consumption(&token, &budget, Some("2026-01-30"));
+        assert_eq!(FORTUNA_STATUS_OK, early.status, "{}", early.body);
+        let early = body_of(&early);
+        assert_eq!(
+            serde_json::json!(["The requested period precedes the budget's start."]),
+            early["messages"]
+        );
+        assert_eq!(Value::Bool(false), early["data"]["isCovered"]);
+        assert_eq!(Value::Bool(true), early["data"]["isFullyConverted"]);
+        assert_eq!(
+            "The requested period precedes the budget's start.",
+            early["data"]["reason"]
+        );
+        assert_eq!(Value::Null, early["data"]["periodStart"]);
+        assert_eq!(Value::Null, early["data"]["spent"]);
+        assert_eq!(serde_json::json!([]), early["data"]["conversions"]);
+
+        // Without a period it is today's; with no rate the figure is left unconverted.
+        let euros = account_in(&token, "Euros", "EUR", "0");
+        let today = chrono::Utc::now().date_naive().to_string();
+        expense(&token, &euros, &other, "7", &today);
+        let travel = create_owned(
+            fortuna_api_budgets_post,
+            &token,
+            serde_json::json!({"amount": "100", "currencyCode": "BRL", "periodType": 3,
+                "periodStart": "2026-01-01", "includeDescendants": false,
+                "categoryIds": [other]}),
+        );
+        let partial = body_of(&consumption(&token, &travel, None));
+        assert_eq!(
+            serde_json::json!([
+                "Budget consumption retrieved successfully.",
+                "Figure returned with unconverted currency groups."
+            ]),
+            partial["messages"]
+        );
+        assert_eq!(today, partial["data"]["requestedDate"]);
+        assert_eq!(Value::Null, partial["data"]["spent"]);
+        assert_eq!(Value::Null, partial["data"]["isExceeded"]);
+        assert_eq!(Value::Bool(false), partial["data"]["isFullyConverted"]);
+        let unconverted = partial["data"]["conversions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["sourceCurrencyCode"] == "EUR")
+            .unwrap();
+        assert_eq!(Value::Null, unconverted["convertedAmount"]);
+        assert_eq!(
+            "No exchange rate has ever been stored for this currency pair.",
+            unconverted["unconvertedReason"]
+        );
+
+        let invalid = consumption(&token, &budget, Some("March"));
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, invalid.status,
+            "{}",
+            invalid.body
+        );
+        let unknown = consumption(&token, &Uuid::new_v4().to_string(), None);
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status);
+        assert_eq!("Budget not found.", body_of(&unknown)["errors"][0]);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_budgets_by_id_delete, &routed(&token, &budget)).status
+        );
+        assert_eq!(
+            FORTUNA_STATUS_NOT_FOUND,
+            consumption(&token, &budget, None).status
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_goal_when_its_progress_is_asked_then_linked_balances_and_positions_are_converted_and_summed()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let today = chrono::Utc::now().date_naive();
+        let day = |offset: i64| (today + chrono::Duration::days(offset)).to_string();
+        let category = test_category(&token);
+        let alpha = account_in(&token, "Alpha", "BRL", "300");
+        create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": alpha, "direction": 2, "amount": "100",
+                "occurredOn": day(-1), "categoryId": category, "tags": []}),
+        );
+        expense(&token, &alpha, &category, "999", &day(1));
+        let beta = account_in(&token, "Beta", "USD", "50");
+        rate(&token, "USD", "BRL", "5", "2026-01-01");
+        let closed = account_in(&token, "Closed", "BRL", "5000");
+        let fund = create_owned(
+            fortuna_api_investments_post,
+            &token,
+            serde_json::json!({"instrument": "Fund", "investmentType": 1, "currencyCode": "BRL"}),
+        );
+        let child = |kind: &str, body: Value| {
+            let function = if kind == "valuations" {
+                fortuna_api_investments_by_id_valuations_post
+            } else {
+                fortuna_api_investments_by_id_movements_post
+            };
+            let stored = call(
+                function,
+                &serde_json::json!({"token": token, "route": {"id": fund}, "body": body})
+                    .to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, stored.status, "{}", stored.body);
+        };
+        // The latest valuation, then the movements after it up to today.
+        child(
+            "movements",
+            serde_json::json!({"movementType": 1, "amount": "999",
+            "occurredOn": day(-20)}),
+        );
+        child(
+            "valuations",
+            serde_json::json!({"value": "100", "valuedOn": day(-15)}),
+        );
+        child(
+            "valuations",
+            serde_json::json!({"value": "200", "valuedOn": day(-10)}),
+        );
+        child(
+            "movements",
+            serde_json::json!({"movementType": 1, "amount": "50",
+            "occurredOn": day(-5)}),
+        );
+        child(
+            "movements",
+            serde_json::json!({"movementType": 2, "amount": "20",
+            "occurredOn": day(-3)}),
+        );
+        child(
+            "movements",
+            serde_json::json!({"movementType": 3, "amount": "4",
+            "occurredOn": day(-2)}),
+        );
+        child(
+            "movements",
+            serde_json::json!({"movementType": 4, "amount": "2",
+            "occurredOn": day(-1)}),
+        );
+        child(
+            "movements",
+            serde_json::json!({"movementType": 1, "amount": "999",
+            "occurredOn": day(1)}),
+        );
+        let goal = create_owned(
+            fortuna_api_goals_post,
+            &token,
+            serde_json::json!({"name": "House", "targetAmount": "1000", "currencyCode": "BRL",
+                "targetDate": day(10), "accountIds": [beta, closed, alpha],
+                "investmentIds": [fund]}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_accounts_by_id_delete, &routed(&token, &closed)).status
+        );
+
+        let progress = call(fortuna_api_goals_by_id_progress_get, &routed(&token, &goal));
+
+        assert_eq!(FORTUNA_STATUS_OK, progress.status, "{}", progress.body);
+        let progress = body_of(&progress);
+        assert_eq!(
+            serde_json::json!(["Goal progress retrieved successfully."]),
+            progress["messages"]
+        );
+        let data = &progress["data"];
+        assert_eq!(goal, data["goalId"]);
+        assert_eq!("1000", data["targetAmount"]);
+        assert_eq!("BRL", data["currencyCode"]);
+        assert_eq!(day(10), data["targetDate"]);
+        assert_eq!(today.to_string(), data["asOf"]);
+        // 400 + 50 USD at 5 + (200 + 50 - 20 + 4 - 2).
+        assert_eq!("882", data["currentAmount"]);
+        assert_eq!("118", data["shortfall"]);
+        assert_eq!("0.882", data["proportionReached"]);
+        assert_eq!(Value::Bool(false), data["isReached"]);
+        assert_eq!(10, data["daysRemaining"]);
+        assert_eq!(Value::Bool(false), data["isPastDue"]);
+        assert_eq!(Value::Bool(true), data["isFullyConverted"]);
+        let resources = data["resources"].as_array().unwrap();
+        let names: Vec<&str> = resources
+            .iter()
+            .map(|resource| resource["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(vec!["Alpha", "Beta", "Closed", "Fund"], names);
+        assert_eq!(
+            serde_json::json!({"id": alpha, "name": "Alpha", "resourceType": 1,
+                "sourceCurrencyCode": "BRL", "sourceAmount": "400", "convertedAmount": "400",
+                "appliedRate": null, "rateDate": null, "rateSource": null, "isIncluded": true,
+                "exclusionReason": null, "unconvertedReason": null}),
+            resources[0]
+        );
+        assert_eq!("250", resources[1]["convertedAmount"]);
+        assert_eq!("5", resources[1]["appliedRate"]);
+        assert_eq!("2026-01-01", resources[1]["rateDate"]);
+        assert_eq!(2, resources[1]["rateSource"]);
+        assert_eq!(Value::Bool(false), resources[2]["isIncluded"]);
+        assert_eq!(
+            "The linked resource is soft-deleted.",
+            resources[2]["exclusionReason"]
+        );
+        assert_eq!(Value::Null, resources[2]["sourceAmount"]);
+        assert_eq!(2, resources[3]["resourceType"]);
+        assert_eq!("232", resources[3]["sourceAmount"]);
+
+        // A past goal not reached is past due; an unconverted resource leaves no total.
+        let euros = account_in(&token, "Euros", "EUR", "10");
+        let late = create_owned(
+            fortuna_api_goals_post,
+            &token,
+            serde_json::json!({"name": "Late", "targetAmount": "100", "currencyCode": "BRL",
+                "targetDate": day(-1), "accountIds": [alpha], "investmentIds": []}),
+        );
+        let late = body_of(&call(
+            fortuna_api_goals_by_id_progress_get,
+            &routed(&token, &late),
+        ));
+        assert_eq!(-1, late["data"]["daysRemaining"]);
+        assert_eq!(Value::Bool(true), late["data"]["isReached"]);
+        assert_eq!(Value::Bool(false), late["data"]["isPastDue"]);
+        assert_eq!("4", late["data"]["proportionReached"]);
+        let unconverted = create_owned(
+            fortuna_api_goals_post,
+            &token,
+            serde_json::json!({"name": "Trip", "targetAmount": "100000", "currencyCode": "BRL",
+                "targetDate": day(-1), "accountIds": [euros, alpha], "investmentIds": []}),
+        );
+        let partial = body_of(&call(
+            fortuna_api_goals_by_id_progress_get,
+            &routed(&token, &unconverted),
+        ));
+        assert_eq!(
+            serde_json::json!([
+                "Goal progress retrieved successfully.",
+                "Figure returned with unconverted currency groups."
+            ]),
+            partial["messages"]
+        );
+        assert_eq!(Value::Null, partial["data"]["currentAmount"]);
+        assert_eq!(Value::Null, partial["data"]["isPastDue"]);
+        assert_eq!(Value::Bool(false), partial["data"]["isFullyConverted"]);
+        assert_eq!(
+            "No exchange rate has ever been stored for this currency pair.",
+            partial["data"]["resources"][1]["unconvertedReason"]
+        );
+        let behind = create_owned(
+            fortuna_api_goals_post,
+            &token,
+            serde_json::json!({"name": "Behind", "targetAmount": "100000", "currencyCode": "BRL",
+                "targetDate": day(-1), "accountIds": [alpha], "investmentIds": []}),
+        );
+        let behind = body_of(&call(
+            fortuna_api_goals_by_id_progress_get,
+            &routed(&token, &behind),
+        ));
+        assert_eq!(Value::Bool(true), behind["data"]["isPastDue"]);
+        assert_eq!("0.004", behind["data"]["proportionReached"]);
+
+        let unknown = call(
+            fortuna_api_goals_by_id_progress_get,
+            &routed(&token, &Uuid::new_v4().to_string()),
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status);
+        assert_eq!("Goal not found.", body_of(&unknown)["errors"][0]);
         stop();
         let _ = std::fs::remove_file(path);
     }
