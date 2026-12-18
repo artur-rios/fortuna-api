@@ -4914,6 +4914,57 @@
           "Other"
         ]
       },
+      "GetLocalAccountStatusQueryOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "exists": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "GetLocalAccountStatusQueryOutputDataOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GetLocalAccountStatusQueryOutput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "messages": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "success": {
+            "readOnly": true,
+            "type": "boolean"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "GetRegistrationModeThroughApiCommandOutput": {
         "additionalProperties": false,
         "properties": {
@@ -31047,6 +31098,108 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RegenerateLocalAccountRecoveryCodesCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Internal Server Error. An unexpected failure: `errors` holds a generic message and nothing of the exception. As `application/json` only. A failure that escapes the exception handler itself (in the code that runs ahead of it, or while it writes) is answered by Kestrel with this status and no body."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
+          },
+          "504": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Gateway Timeout. Traefik, in front of the API where it is deployed behind it, could not connect to the API in time (30 s by default): `text/plain`, \"Gateway Timeout\"."
+          },
+          "505": {
+            "description": "HTTP Version Not Supported. Kestrel refused the request before the API saw it: it names an HTTP version Kestrel does not speak. No body."
+          }
+        },
+        "tags": [
+          "LocalAccounts"
+        ]
+      }
+    },
+    "/api/local-accounts/status": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetLocalAccountStatusQueryOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetLocalAccountStatusQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetLocalAccountStatusQueryOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetLocalAccountStatusQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "Bad Request. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+          },
+          "401": {
+            "description": "Unauthorized. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetLocalAccountStatusQueryOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetLocalAccountStatusQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "Not Found. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "408": {
+            "description": "Request Timeout. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
+          },
+          "414": {
+            "description": "URI Too Long. Kestrel refused the request before the API saw it: its request line is longer than the limit (8 KB by default). No body."
+          },
+          "429": {
+            "description": "Too Many Requests. The caller's address has spent this group of operations' budget (10 a minute). No body."
+          },
+          "431": {
+            "description": "Request Header Fields Too Large. Kestrel refused the request before the API saw it: its headers are larger than the limit (32 KB, or 100 headers, by default). No body."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GetLocalAccountStatusQueryOutputDataOutput"
                 }
               }
             },
