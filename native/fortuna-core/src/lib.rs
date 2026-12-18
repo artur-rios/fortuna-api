@@ -8152,16 +8152,6 @@ mod tests {
             "The import target was deleted or removed while the import ran.",
             failed["failureReason"]
         );
-        // A finished job is not run again.
-        import::process(
-            &current_core().unwrap().store,
-            Uuid::parse_str(&user_id).unwrap(),
-            job_id,
-        );
-        assert_eq!(
-            4,
-            finished_job(&token, &job_id.to_string())["data"]["status"]
-        );
 
         assert_eq!(
             FORTUNA_STATUS_OK,
@@ -8184,6 +8174,16 @@ mod tests {
         );
         let completed = finished_job(&token, &job_id.to_string())["data"].clone();
         assert_eq!((3, 1, 1, 0, 0), counts(&completed));
+        // A finished job is not run again.
+        import::process(
+            &current_core().unwrap().store,
+            Uuid::parse_str(&user_id).unwrap(),
+            job_id,
+        );
+        assert_eq!(
+            (3, 1, 1, 0, 0),
+            counts(&finished_job(&token, &job_id.to_string())["data"])
+        );
         let again = call(fortuna_api_import_jobs_by_id_retry_post, &job_route);
         assert_eq!(FORTUNA_STATUS_CONFLICT, again.status);
         assert_eq!(
