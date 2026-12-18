@@ -162,7 +162,6 @@ extern "C" {
  * FORTUNA_STATUS_NOT_IMPLEMENTED (501) with a failure envelope stating the reason, and
  * fortuna_capabilities lists it under notImplemented instead of operations:
  *   GET /api/budgets/{id}/consumption
- *   GET /api/credit-cards/{id}/statements
  *   POST /api/exports
  *   GET /api/goals/{id}/progress
  *   POST /api/import-jobs/{id}/retry
@@ -179,9 +178,6 @@ extern "C" {
  *   GET /api/reports/drill-down
  *   GET /api/reports/net-position
  *   POST /api/reports/table
- *   GET /api/statements/{id}
- *   POST /api/statements/{id}/close
- *   POST /api/statements/{id}/settle
  *   POST /api/transactions/{id}/reconcile
  *
  * Call fortuna_capabilities to discover the machine-readable availability contract.

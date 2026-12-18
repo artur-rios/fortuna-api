@@ -19,6 +19,7 @@ use super::classification::{self, CounterpartyLink, CounterpartyRename};
 use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
 use super::recurrence;
 use super::search;
+use super::statement::{self, UpdatePlan};
 use super::transfer::{self, LegStep};
 use super::validation;
 use super::{
@@ -309,6 +310,11 @@ fn execute_authenticated(
     }
     if operation.path == "/api/exchange-rates/convert" {
         return convert_figure(core, request, user_id);
+    }
+    if operation.path.starts_with("/api/statements/")
+        || operation.path == "/api/credit-cards/{id}/statements"
+    {
+        return statement::execute(core, operation, request, user_id, &timestamp);
     }
     if operation.path.starts_with("/api/transfers") {
         return transfer::execute(core, operation, request, user_id, &timestamp);
@@ -657,6 +663,7 @@ fn execute_record_operation(
         let mut body = request_body(request);
         if resource == "transactions" {
             transfer::drop_leg_fields(&mut body);
+            statement::drop_assignment_fields(&mut body);
         }
         if let Err(response) = validate(resource, &body, true) {
             return response;
@@ -671,6 +678,9 @@ fn execute_record_operation(
             };
             core.store.write(user_id, timestamp, |records| {
                 classification::apply_counterparty_link(records, &mut body, link)?;
+                if resource == "transactions" {
+                    statement::assign(records, &mut body)?;
+                }
                 records.insert(resource, body)
             })
         } else {
@@ -719,9 +729,24 @@ fn execute_record_operation(
         }
         if resource == "transactions" {
             transfer::drop_leg_fields(&mut body);
+            statement::drop_assignment_fields(&mut body);
             match transfer::leg_update_refusal(core, user_id, id, &body) {
                 Ok(None) => {}
                 Ok(Some(error)) => return failure(FORTUNA_STATUS_BAD_REQUEST, error),
+                Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+            }
+            let plan = core.store.write(user_id, timestamp, |records| {
+                statement::plan_update(records, id, &body)
+            });
+            match plan {
+                Ok(UpdatePlan::Keep) => {}
+                Ok(UpdatePlan::Frozen) => {
+                    return failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN);
+                }
+                Ok(UpdatePlan::Assign(statement_id, late)) => {
+                    body["statementId"] = Value::String(statement_id.to_string());
+                    body["isLateArriving"] = Value::Bool(late);
+                }
                 Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
             }
         }
@@ -787,6 +812,9 @@ fn execute_record_operation(
                 FORTUNA_STATUS_CONFLICT,
                 soft_deletion_required(resource, SoftDeletionStep::HardDelete),
             ),
+            Ok(DeletionOutcome::Frozen) => {
+                failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN)
+            }
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
@@ -802,6 +830,9 @@ fn execute_record_operation(
                 FORTUNA_STATUS_CONFLICT,
                 soft_deletion_required(resource, SoftDeletionStep::Restore),
             ),
+            Ok(DeletionOutcome::Frozen) => {
+                failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN)
+            }
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
@@ -818,10 +849,24 @@ fn lifecycle(
     step: LegStep,
     timestamp: &str,
 ) -> Result<DeletionOutcome, persistence::StoreError> {
-    if resource == "transactions"
-        && let Some(outcome) = transfer::leg_lifecycle(core, user_id, id, step, timestamp)?
-    {
-        return Ok(outcome);
+    if resource == "transactions" {
+        if let Some(outcome) = transfer::leg_lifecycle(core, user_id, id, step, timestamp)? {
+            return Ok(outcome);
+        }
+        // As `EfTransactionStore`: not found, then not soft-deleted, then a settled statement.
+        let refusal = core.store.read(user_id, |records| {
+            let Some(transaction) = records.get("transactions", id)? else {
+                return Ok(Some(DeletionOutcome::NotFound));
+            };
+            let deleted = transaction["isDeleted"].as_bool().unwrap_or(false);
+            if !matches!(step, LegStep::Delete) && !deleted {
+                return Ok(Some(DeletionOutcome::NotSoftDeleted));
+            }
+            Ok(statement::frozen(records, &[transaction])?.then_some(DeletionOutcome::Frozen))
+        })?;
+        if let Some(outcome) = refusal {
+            return Ok(outcome);
+        }
     }
     let (deleted, hard) = match step {
         LegStep::Delete => (true, false),
@@ -1866,7 +1911,7 @@ fn page_parameter(request: &OperationRequest, name: &str) -> Option<Option<usize
     Some(parsed.and_then(|number| usize::try_from(number).ok()))
 }
 
-fn paginated<T: Serialize>(
+pub(crate) fn paginated<T: Serialize>(
     data: Vec<T>,
     request: &OperationRequest,
     message: &str,

@@ -115,9 +115,9 @@ graph LR
 | UC-03 … UC-07 | HTTP + native. Native local-account creation, authentication, recovery, code regeneration, profile read and currency reference data use the generated offline exports. |
 | UC-08 | HTTP only. Synchronization requires the remote exchange-rate source; native supports manual rates and conversion through UC-09 and UC-10. |
 | UC-09 … UC-19 | HTTP + native. Manual rates, conversion, financial accounts, balances and credit cards retain owner scoping and publish exact decimals as invariant JSON strings in both transports. |
-| UC-20 … UC-23 | HTTP only (native `501`). The native core does not assign charges to billing cycles, so a card's statements, a statement, closing and settlement are not available offline. |
+| UC-20 … UC-23 | HTTP + native. Charges are assigned to billing cycles natively; statements are listed, read, closed and settled with the HTTP rules, messages and statuses. |
 | UC-24 … UC-33 | HTTP + native. Investments and transactions. |
-| UC-34 … UC-35 | HTTP + native, except paying a statement with a transfer (UC-34 AF-06), which is HTTP only (native `501`) while statements are (UC-20 … UC-23). |
+| UC-34 … UC-35 | HTTP + native, paying a statement with a transfer (UC-34 AF-06) included. |
 | UC-36 | HTTP only (native `501`). The native core does not split an installment purchase across billing cycles. |
 | UC-37, UC-39 | HTTP + native. |
 | UC-38 | HTTP only (native `501`). Recurring occurrences are not materialized natively. |

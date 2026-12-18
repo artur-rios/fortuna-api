@@ -68,7 +68,7 @@ HTTP-host health routes are not exported at all.
 
 ### Exported but not implemented offline
 
-Every eligible route has an export, so the ABI stays stable, but 22 of them are not implemented by the
+Every eligible route has an export, so the ABI stays stable, but 18 of them are not implemented by the
 native core. Each answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
 error names the route and the reason, before and after initialization alike, and does no work: no job
 is queued, no record is stored. `fortuna_capabilities` lists them under `notImplemented` (same fields
@@ -81,7 +81,6 @@ available offline without calling them. The generated header lists them too.
 | `POST /api/exports` | No data-set export renderer exists natively; the personal data archive is available |
 | `/api/reports/*` (4), `/api/projections/*` (2) | Reports and projections are not computed natively |
 | `/api/installment-plans` and `/api/installment-plans/{id}` (4) | Splitting a purchase into installments assigned to billing cycles is not implemented |
-| `GET /api/statements/{id}`, `POST /api/statements/{id}/close`, `POST /api/statements/{id}/settle`, `GET /api/credit-cards/{id}/statements` | Charges are not assigned to billing cycles natively. For the same reason `POST /api/transfers` answers `501` when it names a `destinationStatementId` |
 | `POST /api/recurring-transactions/materialize` | Occurrences are not materialized natively |
 | `GET /api/budgets/{id}/consumption`, `GET /api/goals/{id}/progress` | Consumption and progress are not computed natively |
 | `POST /api/transactions/{id}/reconcile` | Needs imported records, which the native core does not create |
@@ -110,6 +109,26 @@ transfer cascade of the HTTP host's transaction store, with its validation messa
 - Deleting, restoring or permanently deleting either leg, or the transfer, does the same to the other
   leg and the transfer. A transfer left half-deleted is deleted whole.
 - A leg's update may change only its description, category and tags (`400` otherwise).
+- A transfer whose destination is a statement pays it, as settling the statement does (below).
+
+### Credit-card statements ported from the HTTP API
+
+Statements (UC-20 … UC-23) follow the HTTP host's `BillingCycle`, `CreditCardStatementResolver` and
+`EfCreditCardStatementStore`:
+
+- Every card charge belongs to the statement of its billing cycle (`statementId`). The statement is
+  created open on first use. A charge dated in a settled cycle goes to the next open statement and is
+  marked `isLateArriving`. Changing a charge's date to another cycle moves it there.
+- A statement's purchase total is computed from its live charges (expenses less earnings), and its
+  amount due adds the previous balance.
+- `POST /api/statements/{id}/close` closes an open statement. `POST /api/statements/{id}/settle`, or a
+  transfer to the statement, pays a closed one with a transfer from an account, converted across
+  currencies at the latest rate. What is left unpaid becomes the previous balance of the next
+  statement that is not settled.
+- A settled statement is frozen: its charges and its payment can't be repriced, moved, deleted or
+  restored (`409`).
+- Schema migration 7 assigns the card charges that earlier versions stored to their statements, once,
+  keeping their timestamps.
 
 ### Classification rules ported from the HTTP API
 

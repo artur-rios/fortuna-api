@@ -23,6 +23,7 @@ mod persistence;
 mod personal_archive;
 mod recurrence;
 mod search;
+mod statement;
 mod transfer;
 mod validation;
 
@@ -1198,7 +1199,7 @@ mod tests {
         // Every eligible route is exported; the ones the core does not implement are reported
         // as such instead of as available operations.
         assert_eq!(116, operations.len() + not_implemented.len());
-        assert_eq!(94, operations.len());
+        assert_eq!(98, operations.len());
         assert!(!operations.iter().any(|operation| {
             operation["method"] == "POST" && operation["path"] == "/api/imports/excel"
         }));
@@ -2893,22 +2894,6 @@ mod tests {
             (
                 "fortuna_api_recurring_transactions_materialize_post",
                 fortuna_api_recurring_transactions_materialize_post,
-            ),
-            (
-                "fortuna_api_statements_by_id_get",
-                fortuna_api_statements_by_id_get,
-            ),
-            (
-                "fortuna_api_statements_by_id_close_post",
-                fortuna_api_statements_by_id_close_post,
-            ),
-            (
-                "fortuna_api_statements_by_id_settle_post",
-                fortuna_api_statements_by_id_settle_post,
-            ),
-            (
-                "fortuna_api_credit_cards_by_id_statements_get",
-                fortuna_api_credit_cards_by_id_statements_get,
             ),
             (
                 "fortuna_api_budgets_by_id_consumption_get",
@@ -4904,7 +4889,7 @@ mod tests {
             body_of(&deleted_origin)["errors"][0]
         );
 
-        // Paying a statement needs the billing cycles the core does not keep yet.
+        // A statement that is not the owner's is not found either.
         let statement = record_transfer(
             &token,
             serde_json::json!({"originFinancialAccountId": account,
@@ -4912,14 +4897,13 @@ mod tests {
                 "occurredOn": "2026-03-01"}),
         );
         assert_eq!(
-            FORTUNA_STATUS_NOT_IMPLEMENTED, statement.status,
+            FORTUNA_STATUS_NOT_FOUND, statement.status,
             "{}",
             statement.body
         );
-        assert!(
+        assert_eq!(
+            "Credit card statement not found.",
             body_of(&statement)["errors"][0]
-                .as_str()
-                .is_some_and(|error| error.contains("not available offline"))
         );
 
         let connection = Connection::open(&path).unwrap();
@@ -5153,6 +5137,486 @@ mod tests {
             )
             .unwrap();
         assert_eq!(0, remaining);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Credit-card statements (UC-20 … UC-23, #200).
+
+    fn create_card(token: &str, currency: &str) -> String {
+        create_owned(
+            fortuna_api_credit_cards_post,
+            token,
+            serde_json::json!({"name": format!("Card {currency}"), "currencyCode": currency,
+                "creditLimit": "5000", "closingDay": 5, "dueDay": 15}),
+        )
+    }
+
+    fn charge(
+        token: &str,
+        card: &str,
+        category: &str,
+        direction: i64,
+        amount: &str,
+        on: &str,
+    ) -> String {
+        create_owned(
+            fortuna_api_transactions_post,
+            token,
+            serde_json::json!({"creditCardId": card, "direction": direction, "amount": amount,
+                "occurredOn": on, "categoryId": category}),
+        )
+    }
+
+    fn statements_of(token: &str, card: &str, query: Value) -> Response {
+        call(
+            fortuna_api_credit_cards_by_id_statements_get,
+            &serde_json::json!({"token": token, "route": {"id": card}, "query": query}).to_string(),
+        )
+    }
+
+    fn statement_of(token: &str, id: &str) -> Value {
+        let response = call(fortuna_api_statements_by_id_get, &routed(token, id));
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        body_of(&response)["data"].clone()
+    }
+
+    fn settle(token: &str, statement: &str, body: Value) -> Response {
+        call(
+            fortuna_api_statements_by_id_settle_post,
+            &serde_json::json!({"token": token, "route": {"id": statement}, "body": body})
+                .to_string(),
+        )
+    }
+
+    #[test]
+    fn given_card_charges_when_recorded_then_each_belongs_to_its_billing_cycle_statement() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let early = charge(&token, &card, &category, 1, "100", "2026-03-01");
+        let refund = charge(&token, &card, &category, 2, "20", "2026-03-02");
+        let later = charge(&token, &card, &category, 1, "7.5", "2026-03-06");
+
+        let early_record = transaction_of(&token, &early);
+        let statement = early_record["statementId"].as_str().unwrap().to_owned();
+        assert_eq!(Value::Bool(false), early_record["isLateArriving"]);
+        assert_eq!(statement, transaction_of(&token, &refund)["statementId"]);
+        let next = transaction_of(&token, &later)["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(statement, next);
+
+        // Newest period first, by default.
+        let listed = statements_of(&token, &card, serde_json::json!({}));
+        assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+        let listed = body_of(&listed);
+        assert_eq!(
+            "Credit card statements listed successfully.",
+            listed["messages"][0]
+        );
+        assert_eq!(2, listed["totalItems"]);
+        assert_eq!(next, listed["data"][0]["id"]);
+        let first = &listed["data"][1];
+        assert_eq!(statement, first["id"]);
+        assert_eq!(card, first["creditCardId"]);
+        assert_eq!("BRL", first["currencyCode"]);
+        assert_eq!("2026-02-06", first["periodStart"]);
+        assert_eq!("2026-03-05", first["periodEnd"]);
+        assert_eq!("2026-03-05", first["closingDate"]);
+        assert_eq!("2026-03-15", first["dueDate"]);
+        assert_eq!("Open", first["status"]);
+        assert_eq!("80", first["purchaseTotal"]);
+        assert_eq!("80", first["amountDue"]);
+        assert_eq!("0", first["previousBalance"]);
+        assert_eq!(Value::Null, first["settlementTransactionId"]);
+        assert_eq!("Expense", first["transactions"][0]["direction"]);
+        assert_eq!("Earning", first["transactions"][1]["direction"]);
+        assert_eq!(refund, first["transactions"][1]["id"]);
+
+        let read = call(
+            fortuna_api_statements_by_id_get,
+            &routed(&token, &statement),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, read.status, "{}", read.body);
+        assert_eq!(
+            "Credit card statement retrieved successfully.",
+            body_of(&read)["messages"][0]
+        );
+
+        // Filtering and sorting as the HTTP list does.
+        let ascending = body_of(&statements_of(
+            &token,
+            &card,
+            serde_json::json!({"SortBy": "periodEnd", "Descending": false}),
+        ));
+        assert_eq!(statement, ascending["data"][0]["id"]);
+        let overlapping = body_of(&statements_of(
+            &token,
+            &card,
+            serde_json::json!({"From": "2026-03-10", "To": "2026-03-31", "Status": "Open"}),
+        ));
+        assert_eq!(1, overlapping["totalItems"]);
+        assert_eq!(next, overlapping["data"][0]["id"]);
+        let invalid = statements_of(
+            &token,
+            &card,
+            serde_json::json!({"PageNumber": 0, "Status": 9, "From": "2026-04-01",
+                "To": "2026-03-01", "SortBy": "nope"}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, invalid.status,
+            "{}",
+            invalid.body
+        );
+        assert_eq!(
+            serde_json::json!([
+                "PageNumber must be at least 1.",
+                "Status must be Open, Closed or Settled.",
+                "From must be on or before To.",
+                "SortBy is not supported."
+            ]),
+            body_of(&invalid)["errors"]
+        );
+        let unknown_card =
+            statements_of(&token, &Uuid::new_v4().to_string(), serde_json::json!({}));
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown_card.status);
+        assert_eq!(
+            "Credit card not found.",
+            body_of(&unknown_card)["errors"][0]
+        );
+        let unknown = call(
+            fortuna_api_statements_by_id_get,
+            &routed(&token, &Uuid::new_v4().to_string()),
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status);
+        assert_eq!(
+            "Credit card statement not found.",
+            body_of(&unknown)["errors"][0]
+        );
+
+        // Moving a charge to another cycle moves it to that cycle's statement.
+        let moved = call(
+            fortuna_api_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": early}, "body": {
+                "amount": "100", "direction": 1, "occurredOn": "2026-03-10",
+                "categoryId": category, "tags": []}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, moved.status, "{}", moved.body);
+        assert_eq!(next, body_of(&moved)["data"]["statementId"]);
+        assert_eq!("-20", statement_of(&token, &statement)["purchaseTotal"]);
+        assert_eq!("107.5", statement_of(&token, &next)["purchaseTotal"]);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(&token, &later)
+            )
+            .status
+        );
+        assert_eq!("100", statement_of(&token, &next)["purchaseTotal"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_closed_statement_when_settled_then_the_rest_carries_over_and_it_is_frozen() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = create_account(&token, "500");
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let purchase = charge(&token, &card, &category, 1, "80", "2026-03-01");
+        charge(&token, &card, &category, 1, "10", "2026-03-06");
+        let statement = transaction_of(&token, &purchase)["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let payment = serde_json::json!({"financialAccountId": account, "amount": "50",
+            "paymentDate": "2026-03-12"});
+
+        let open = settle(&token, &statement, payment.clone());
+        assert_eq!(FORTUNA_STATUS_CONFLICT, open.status, "{}", open.body);
+        assert_eq!(
+            "An open credit card statement must be closed before it can be settled.",
+            body_of(&open)["errors"][0]
+        );
+
+        let closed = call(
+            fortuna_api_statements_by_id_close_post,
+            &routed(&token, &statement),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, closed.status, "{}", closed.body);
+        let closed = body_of(&closed);
+        assert_eq!(
+            "Credit card statement closed successfully.",
+            closed["messages"][0]
+        );
+        assert_eq!("Closed", closed["data"]["status"]);
+        assert_eq!("80", closed["data"]["purchaseTotal"]);
+        assert_eq!("80", closed["data"]["amountDue"]);
+        assert_eq!("2026-03-15", closed["data"]["dueDate"]);
+
+        let invalid = settle(&token, &statement, serde_json::json!({}));
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, invalid.status,
+            "{}",
+            invalid.body
+        );
+        assert_eq!(
+            serde_json::json!([
+                "FinancialAccountId is required.",
+                "Amount must be greater than zero.",
+                "PaymentDate is required."
+            ]),
+            body_of(&invalid)["errors"]
+        );
+
+        let settled = settle(&token, &statement, payment.clone());
+        assert_eq!(FORTUNA_STATUS_OK, settled.status, "{}", settled.body);
+        let settled = body_of(&settled);
+        assert_eq!(
+            "Credit card statement settled successfully.",
+            settled["messages"][0]
+        );
+        let data = &settled["data"];
+        assert_eq!(statement, data["id"]);
+        assert_eq!("Settled", data["status"]);
+        assert_eq!(account, data["financialAccountId"]);
+        assert_eq!("50", data["paymentAmount"]);
+        assert_eq!("BRL", data["paymentCurrencyCode"]);
+        assert_eq!("50", data["appliedAmount"]);
+        assert_eq!("BRL", data["creditCardCurrencyCode"]);
+        assert_eq!("80", data["statementAmountDue"]);
+        assert_eq!("30", data["remainingBalance"]);
+        assert_eq!("0", data["creditAmount"]);
+        assert_eq!("2026-03-12", data["paymentDate"]);
+        let carry = data["carryStatementId"].as_str().unwrap().to_owned();
+
+        // The unpaid rest is the next statement's previous balance.
+        let next = statement_of(&token, &carry);
+        assert_eq!("2026-03-06", next["periodStart"]);
+        assert_eq!("30", next["previousBalance"]);
+        assert_eq!("40", next["amountDue"]);
+        let read = statement_of(&token, &statement);
+        assert_eq!("Settled", read["status"]);
+        assert_eq!(
+            data["inboundTransactionId"],
+            read["settlementTransactionId"]
+        );
+        assert_eq!("450", balance_of(&token, &account));
+        let inbound = transaction_of(&token, data["inboundTransactionId"].as_str().unwrap());
+        assert_eq!(card, inbound["creditCardId"]);
+        assert_eq!(Value::Bool(true), inbound["isTransfer"]);
+        assert_eq!(Value::Null, inbound["statementId"]);
+        let transfer = body_of(&transfer_of(
+            &token,
+            data["transferId"].as_str().unwrap(),
+            false,
+        ));
+        assert_eq!(statement, transfer["data"]["destinationStatementId"]);
+        assert_eq!(card, transfer["data"]["destinationCreditCardId"]);
+        assert_eq!(
+            Value::Null,
+            transfer["data"]["destinationFinancialAccountId"]
+        );
+
+        let again = settle(&token, &statement, payment);
+        assert_eq!(FORTUNA_STATUS_CONFLICT, again.status);
+        assert_eq!(
+            "The credit card statement is already settled.",
+            body_of(&again)["errors"][0]
+        );
+        let reclosed = call(
+            fortuna_api_statements_by_id_close_post,
+            &routed(&token, &statement),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, reclosed.status);
+        assert_eq!(
+            "A settled credit card statement is frozen and cannot be recomputed.",
+            body_of(&reclosed)["errors"][0]
+        );
+
+        // A settled statement's composition is frozen.
+        let frozen = "The transaction belongs to a settled statement whose composition is frozen.";
+        let deleted = call(
+            fortuna_api_transactions_by_id_delete,
+            &routed(&token, &purchase),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, deleted.status, "{}", deleted.body);
+        assert_eq!(frozen, body_of(&deleted)["errors"][0]);
+        let update = |amount: &str, description: &str| {
+            call(
+                fortuna_api_transactions_by_id_put,
+                &serde_json::json!({"token": token, "route": {"id": purchase}, "body": {
+                    "amount": amount, "direction": 1, "occurredOn": "2026-03-01",
+                    "categoryId": category, "description": description, "tags": []}})
+                .to_string(),
+            )
+        };
+        let repriced = update("81", "Groceries");
+        assert_eq!(
+            FORTUNA_STATUS_CONFLICT, repriced.status,
+            "{}",
+            repriced.body
+        );
+        assert_eq!(frozen, body_of(&repriced)["errors"][0]);
+        assert_eq!(FORTUNA_STATUS_OK, update("80", "Groceries").status);
+
+        // A charge that arrives for a settled cycle goes to the next open statement.
+        let late = charge(&token, &card, &category, 1, "5", "2026-03-04");
+        let late = transaction_of(&token, &late);
+        assert_eq!(carry, late["statementId"]);
+        assert_eq!(Value::Bool(true), late["isLateArriving"]);
+
+        // UC-35 AF-02: the payment cannot be deleted while the statement stays settled.
+        let transfer_id = data["transferId"].as_str().unwrap();
+        let refused = call(
+            fortuna_api_transfers_by_id_delete,
+            &routed(&token, transfer_id),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, refused.status, "{}", refused.body);
+        assert_eq!(
+            "The transfer settled a statement whose composition is frozen.",
+            body_of(&refused)["errors"][0]
+        );
+        let leg = call(
+            fortuna_api_transactions_by_id_delete,
+            &routed(&token, data["outboundTransactionId"].as_str().unwrap()),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, leg.status);
+        assert_eq!(frozen, body_of(&leg)["errors"][0]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_transfer_to_a_statement_when_recorded_then_it_pays_the_statement_as_settling_does() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = create_account(&token, "500");
+        let dollars = create_owned(
+            fortuna_api_accounts_post,
+            &token,
+            serde_json::json!({"name": "Dollars", "accountType": 1, "currencyCode": "USD",
+                "openingBalance": "100"}),
+        );
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let purchase = charge(&token, &card, &category, 1, "80", "2026-03-01");
+        let statement = transaction_of(&token, &purchase)["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pay = |from: &str, amount: &str, to: &str| {
+            record_transfer(
+                &token,
+                serde_json::json!({"originFinancialAccountId": from,
+                    "destinationStatementId": to, "amount": amount,
+                    "occurredOn": "2026-03-12"}),
+            )
+        };
+
+        let open = pay(&account, "80", &statement);
+        assert_eq!(FORTUNA_STATUS_CONFLICT, open.status, "{}", open.body);
+        assert_eq!(
+            "An open credit card statement must be closed before it can be settled.",
+            body_of(&open)["errors"][0]
+        );
+        let unknown = pay(&account, "80", &Uuid::new_v4().to_string());
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status);
+        assert_eq!(
+            "Credit card statement not found.",
+            body_of(&unknown)["errors"][0]
+        );
+
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_statements_by_id_close_post,
+                &routed(&token, &statement)
+            )
+            .status
+        );
+        let no_rate = pay(&dollars, "20", &statement);
+        assert_eq!(FORTUNA_STATUS_CONFLICT, no_rate.status, "{}", no_rate.body);
+        assert_eq!(
+            "No exchange rate is available for the statement payment date.",
+            body_of(&no_rate)["errors"][0]
+        );
+
+        // Paying more than is due leaves a credit and carries nothing.
+        let paid = pay(&account, "100", &statement);
+        assert_eq!(FORTUNA_STATUS_CREATED, paid.status, "{}", paid.body);
+        let paid = body_of(&paid);
+        assert_eq!("Transfer recorded successfully.", paid["messages"][0]);
+        assert_eq!(statement, paid["data"]["destinationStatementId"]);
+        assert_eq!(Value::Null, paid["data"]["destinationFinancialAccountId"]);
+        assert_eq!(account, paid["data"]["originFinancialAccountId"]);
+        assert_eq!("100", paid["data"]["outboundAmount"]);
+        assert_eq!("100", paid["data"]["inboundAmount"]);
+        let read = statement_of(&token, &statement);
+        assert_eq!("Settled", read["status"]);
+        assert_eq!(
+            paid["data"]["inboundTransactionId"],
+            read["settlementTransactionId"]
+        );
+        assert_eq!(
+            1,
+            body_of(&statements_of(&token, &card, serde_json::json!({})))["totalItems"]
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_card_charges_stored_by_an_earlier_version_when_initialized_then_they_are_assigned_once()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let purchase = charge(&token, &card, &category, 1, "12", "2026-03-01");
+        stop();
+        // What earlier versions stored: a card charge with no statement, and no statements.
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "DELETE FROM native_offline_record WHERE resource = 'statements';
+                 UPDATE native_offline_record
+                    SET body_json = json_remove(body_json, '$.statementId', '$.isLateArriving')
+                  WHERE resource = 'transactions';
+                 DELETE FROM native_schema_migration WHERE version = 7;",
+            )
+            .unwrap();
+
+        assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+        let token = token_from(&call(
+            fortuna_api_local_accounts_authenticate_post,
+            r#"{"name":"Local User","secret":"correct-horse-battery-staple"}"#,
+        ));
+        let assigned = transaction_of(&token, &purchase);
+        let statement = assigned["statementId"].as_str().unwrap();
+        assert_eq!("12", statement_of(&token, statement)["purchaseTotal"]);
+        let migrated: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = 7)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(migrated);
         stop();
         let _ = std::fs::remove_file(path);
     }

@@ -22,8 +22,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Totals:** the legs move both balances and stay out of the income and expense totals.
   - **Lifecycle:** deleting, restoring or erasing either leg takes the other leg and the transfer with it.
   - **Editing a leg:** only its description, category and tags may change.
-  - **Still `501`:** paying a credit-card statement with a transfer (`destinationStatementId`), until
-    statements are ported.
+  - **Paying a statement:** a transfer to a statement (`destinationStatementId`) settles it, as below.
+- The native core (offline mode) keeps credit-card statements as the HTTP API does (UC-20 … UC-23, #200). Its
+  four statement routes no longer answer `501`.
+  - **Billing cycles:** every card charge belongs to its billing cycle's statement (`statementId`). One
+    dated in a settled cycle goes to the next open statement as `isLateArriving`.
+  - **Routes:** statements can be listed, read, closed and settled.
+  - **Settling:** a settlement carries the unpaid rest to the next statement and freezes the settled one.
+  - **Earlier charges:** card charges stored by earlier versions are assigned to their statements once,
+    when the core starts.
 
 ### Fixed
 
