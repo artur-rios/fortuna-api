@@ -269,12 +269,14 @@ internal static partial class ArchiveComparer
             _ => null
         };
 
-        // Only integer keys are renumbered; any other JSON type, or a key no record owns, stays
-        // as written and so differs from the renumbered side.
-        if (idField is not null && IsInteger(reduced[idField]) &&
-            importedIds.TryGetValue(reduced[idField]!.ToJsonString(), out var number))
+        // Only integer keys are renumbered. A key no record owns becomes a sentinel, so it can never
+        // collide with a canonical number; any other JSON type stays as written and so differs.
+        if (idField is not null && IsInteger(reduced[idField]))
         {
-            reduced[idField] = JsonValue.Create(long.Parse(number, CultureInfo.InvariantCulture));
+            var raw = reduced[idField]!.ToJsonString();
+            reduced[idField] = importedIds.TryGetValue(raw, out var number)
+                ? JsonValue.Create(long.Parse(number, CultureInfo.InvariantCulture))
+                : JsonValue.Create("unknown-imported-record-" + raw);
         }
 
         return reduced;

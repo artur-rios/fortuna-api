@@ -171,6 +171,15 @@ public sealed class ApiArchiveFixtureTests
     }
 
     [UnitFact]
+    public void GivenLinksToRecordsTheArchiveDoesNotHold_WhenCompared_ThenTheyAreReported()
+    {
+        var expected = ImportedArchive(1, 2, 1, 2);
+        var staleLinks = ImportedArchive(5, 6, 1, 2);
+
+        Assert.NotEmpty(ArchiveComparer.Compare(expected, staleLinks));
+    }
+
+    [UnitFact]
     public void GivenImportedRecordIdsOfAnotherJsonType_WhenCompared_ThenTheyAreReported()
     {
         var integers = ImportedArchive(1, 2, 1, 2);

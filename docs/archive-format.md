@@ -104,7 +104,7 @@ Never restored, but written (the core writes every part, empty when it holds non
   the core recomputes it after a restore.
 - Every field of a restored part is in exactly one row of its table; the `createdAt`,
   `updatedAt`, `isDeleted`, `deletionCascadeId`, `userId` and `normalizedName` rows of a part
-  apply the rules of the `Common fields` section below.
+  apply the rules of the `Common fields` section below. The profile is the exception: its rows carry their own rules.
 
 ### Common fields
 
