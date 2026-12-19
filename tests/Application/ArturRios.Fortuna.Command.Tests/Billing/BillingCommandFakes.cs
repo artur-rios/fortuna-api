@@ -111,3 +111,55 @@ internal sealed class RecordingLogger<T> : ILogger<T>
         Func<TState, Exception?, string> formatter) =>
         Lines.Add((logLevel, formatter(state, exception)));
 }
+
+/// <summary>Each user's subscription, as the test wrote it.</summary>
+internal sealed class StubSubscriptionStore : ISubscriptionStore
+{
+    public Dictionary<long, Subscription> Items { get; } = [];
+
+    public Task<Subscription?> FindByUserAsync(long userId, CancellationToken cancellationToken) =>
+        Task.FromResult(Items.GetValueOrDefault(userId));
+
+    public Task<Subscription> GetOrCreateAsync(long userId, CancellationToken cancellationToken) =>
+        Task.FromResult(Items.TryGetValue(userId, out var found) ? found : Subscription.ForUser(userId));
+
+    public Task<BillingUsage> UsageAsync(long userId, CancellationToken cancellationToken) =>
+        throw new NotSupportedException();
+
+    public Task<IReadOnlyList<Subscription>> ListRunCandidatesAsync(CancellationToken cancellationToken) =>
+        throw new NotSupportedException();
+
+    public Task SaveAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public void DiscardChanges()
+    {
+    }
+
+    /// <summary>A paid subscription in <paramref name="state" /> on <paramref name="plan" />.</summary>
+    public Subscription Paid(long userId, Plan plan, SubscriptionState state)
+    {
+        var subscription = Subscription.ForUser(userId);
+        var at = DateTimeOffset.Parse("2026-09-01T00:00:00Z");
+        subscription.Apply(
+            new SubscriptionSnapshot($"sub_{userId}", $"cus_{userId}", state, plan, BillingPeriod.Monthly,
+                at.AddDays(30), false, null, null, null),
+            at,
+            at,
+            30);
+        Items[userId] = subscription;
+
+        return subscription;
+    }
+}
+
+/// <summary>Billing profiles by Heimdall subject.</summary>
+internal sealed class StubBillingProfiles : IBillingProfiles
+{
+    public Dictionary<Guid, BillingProfile> BySubject { get; } = [];
+
+    public Task<BillingRecipient?> FindRecipientAsync(long userId, CancellationToken cancellationToken) =>
+        throw new NotSupportedException();
+
+    public Task<BillingProfile?> FindByExternalSubjectAsync(Guid externalSubject, CancellationToken cancellationToken) =>
+        Task.FromResult(BySubject.GetValueOrDefault(externalSubject));
+}

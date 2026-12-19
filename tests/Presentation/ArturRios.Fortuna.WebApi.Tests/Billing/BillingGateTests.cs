@@ -8,8 +8,10 @@ using ArturRios.Fortuna.Domain.Attachments;
 using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Ingestion;
+using ArturRios.Fortuna.Domain.Jobs;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Shared.Ingestion;
+using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Util.Test.Attributes;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
@@ -102,6 +104,42 @@ public sealed class BillingGateTests : IAsyncLifetime
         await GateSupport.AssertRefusalAsync(response, HttpStatusCode.PaymentRequired, "payment-overdue");
     }
 
+    [FunctionalTheory]
+    [InlineData(SubscriptionState.Suspended, Plan.SyncOpenFinance, "payment-overdue")]
+    [InlineData(SubscriptionState.Active, Plan.Sync, "open-finance-required")]
+    public async Task GivenSynchronizationRefused_WhenFailedPluggyJobRetried_Then402AndStillFailed(
+        SubscriptionState state,
+        Plan plan,
+        string code)
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start();
+        using var client = GateSupport.Signed(factory, subject);
+        await GateSupport.SeedAsync(factory, client, subject, state, plan);
+        var jobId = await SeedFailedSynchronizationAsync(factory, subject);
+
+        var response = await client.PostAsync($"/api/import-jobs/{jobId}/retry", null);
+
+        await GateSupport.AssertRefusalAsync(response, HttpStatusCode.PaymentRequired, code);
+        await using var scope = factory.Services.CreateAsyncScope();
+        var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        Assert.Equal(ImportJobStatus.Failed, (await context.ImportJobs.SingleAsync(item => item.PublicId == jobId)).Status);
+    }
+
+    [FunctionalFact]
+    public async Task GivenActiveOpenFinance_WhenFailedPluggyJobRetried_Then202()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start();
+        using var client = GateSupport.Signed(factory, subject);
+        await GateSupport.SeedAsync(factory, client, subject, SubscriptionState.Active, Plan.SyncOpenFinance);
+        var jobId = await SeedFailedSynchronizationAsync(factory, subject);
+
+        var response = await client.PostAsync($"/api/import-jobs/{jobId}/retry", null);
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+    }
+
     [FunctionalFact]
     public async Task GivenNearlyFullStorage_WhenAttachmentPushesPast_Then413WithBytes()
     {
@@ -170,6 +208,30 @@ public sealed class BillingGateTests : IAsyncLifetime
         }
 
         await context.SaveChangesAsync();
+    }
+
+    private static async Task<Guid> SeedFailedSynchronizationAsync(WebApplicationFactory<Program> factory, Guid subject)
+    {
+        await using var scope = factory.Services.CreateAsyncScope();
+        var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var user = await context.UserProfiles.SingleAsync(item => item.ExternalSubject == subject.ToString("D"));
+        var now = DateTimeOffset.UtcNow.AddHours(-1);
+        var connection = new Connection(user, TransactionSourceType.Pluggy, $"item-{subject:N}", [1, 2, 3], now);
+        var failed = new ImportJob(user, connection, null, null, now);
+        failed.Start(now.AddMinutes(1));
+        failed.Fail(ConnectionMessages.SourceUnavailable, now.AddMinutes(2));
+        var backgroundJob = BackgroundJob.Create(
+            PluggySynchronizationJob.Type,
+            JsonSerializer.Serialize(new PluggySynchronizationJobPayload(failed.PublicId)),
+            $"{PluggySynchronizationJob.Type}:{failed.PublicId:N}",
+            null,
+            now);
+        backgroundJob.Start(now.AddMinutes(1));
+        backgroundJob.Fail(ConnectionMessages.SourceUnavailable, now.AddMinutes(2));
+        context.AddRange(connection, failed, backgroundJob);
+        await context.SaveChangesAsync();
+
+        return failed.PublicId;
     }
 
     private static async Task<Guid> SeedTransactionAsync(

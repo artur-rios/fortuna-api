@@ -29557,7 +29557,7 @@
                 }
               }
             },
-            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+            "description": "Payment Required. The handler refused the request with a message the controller's status map answers with this status. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {

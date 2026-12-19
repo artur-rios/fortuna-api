@@ -1624,6 +1624,9 @@
       "Statuses"
     ],
     "messages": [
+      "BillingMessages.OpenFinanceRequired",
+      "BillingMessages.PaymentOverdue",
+      "BillingMessages.SubscriptionRequired",
       "ConnectionMessages.RequiresReauthentication",
       "ConnectionMessages.Revoked",
       "ImportJobMessages.NotFound",
@@ -2634,6 +2637,7 @@
       "BillingMessages.NoPaidSubscription",
       "BillingMessages.PaymentOverdue",
       "BillingMessages.PaymentsDisabled",
+      "ConnectionMessages.SynchronizationStoppedByRevocation",
       "UserProfileMessages.ProfileNotFound"
     ],
     "relayed": []

@@ -87,7 +87,7 @@ public sealed class BillingGateFilter(
     public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
     {
         var actor = actors.Actor;
-        if (!billing.PaymentsEnabled || actor is not { IsLocal: false } || actor.RoleId != (int)HeimdallRoles.User)
+        if (!billing.PaymentsEnabled || !SynchronizationGate.IsGated(actor))
         {
             await next();
 
@@ -97,9 +97,13 @@ public sealed class BillingGateFilter(
         var cancellationToken = context.HttpContext.RequestAborted;
         var profile = await profiles.FindByExternalSubjectAsync(actor.SubjectId, cancellationToken);
         var subscription = profile is null ? null : await subscriptions.FindByUserAsync(profile.UserId, cancellationToken);
-        var refusal = subscription is not { AdmitsServer: true }
-            ? Refuse(StatusCodes.Status402PaymentRequired, BillingRefusal.SubscriptionRequired, BillingMessages.SubscriptionRequired)
-            : await CheckAsync(context, profile!.UserId, subscription, cancellationToken);
+        var message = SynchronizationGate.Refusal(
+            subscription,
+            gates.HasFlag(BillingGates.OpenFinance),
+            gates.HasFlag(BillingGates.SynchronizationAllowed));
+        var refusal = message is not null
+            ? Refuse(StatusCodes.Status402PaymentRequired, BillingRefusal.ForMessage(message)!.Code, message)
+            : await CheckAsync(context, profile!.UserId, subscription!, cancellationToken);
 
         if (refusal is not null)
         {
@@ -117,16 +121,6 @@ public sealed class BillingGateFilter(
         Subscription subscription,
         CancellationToken cancellationToken)
     {
-        if (gates.HasFlag(BillingGates.OpenFinance) && !subscription.IncludesOpenFinance)
-        {
-            return Refuse(StatusCodes.Status402PaymentRequired, BillingRefusal.OpenFinanceRequired, BillingMessages.OpenFinanceRequired);
-        }
-
-        if (gates.HasFlag(BillingGates.SynchronizationAllowed) && subscription.PausesSynchronization)
-        {
-            return Refuse(StatusCodes.Status402PaymentRequired, BillingRefusal.PaymentOverdue, BillingMessages.PaymentOverdue);
-        }
-
         if (!gates.HasFlag(BillingGates.ConnectionSlot) && !gates.HasFlag(BillingGates.AttachmentQuota))
         {
             return null;

@@ -23,6 +23,8 @@ public static class FortunaBillingServiceCollectionExtensions
         FortunaOptions options,
         Func<string, string?> read)
     {
+        // Asked by the routes and jobs a filter cannot see; with payments off it lets everything through.
+        services.AddScoped<SynchronizationGate>();
         if (!options.Billing.PaymentsEnabled)
         {
             services.TryAddScoped<ISubscriptionEffects, NoSubscriptionEffects>();
