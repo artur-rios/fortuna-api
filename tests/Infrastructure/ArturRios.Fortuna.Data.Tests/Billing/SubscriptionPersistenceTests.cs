@@ -78,6 +78,48 @@ public sealed class SubscriptionPersistenceTests
     }
 
     [FunctionalFact]
+    public async Task GivenFreshUnsavedSubscription_WhenBillingEventSaved_ThenNoErrorAndNoSubscription()
+    {
+        await using var database = await SqliteTestDatabase.CreateAsync();
+        await using var context = database.CreateContext();
+        var data = await StoreTestData.SeedAsync(context);
+        var store = new EfSubscriptionStore(context);
+        await store.GetOrCreateAsync(data.User.Id, CancellationToken.None);
+
+        // Another writer on the same context saves while the subscription is still unapplied.
+        context.BillingEvents.Add(new BillingEvent("moneta", "evt_1", "subscription.updated", Now, Now));
+        await context.SaveChangesAsync();
+
+        await using var assertion = database.CreateContext();
+        Assert.Single(await assertion.BillingEvents.ToListAsync());
+        Assert.Empty(await assertion.Subscriptions.ToListAsync());
+    }
+
+    [FunctionalFact]
+    public async Task GivenFreshSubscription_WhenAppliedAndSaved_ThenStoredOnce()
+    {
+        await using var database = await SqliteTestDatabase.CreateAsync();
+        long userId;
+        await using (var context = database.CreateContext())
+        {
+            var data = await StoreTestData.SeedAsync(context);
+            userId = data.User.Id;
+            var store = new EfSubscriptionStore(context);
+            var first = await store.GetOrCreateAsync(userId, CancellationToken.None);
+            var second = await store.GetOrCreateAsync(userId, CancellationToken.None);
+            Assert.Same(first, second);
+            first.Grant(Plan.Sync, null, Now);
+            await store.SaveAsync(CancellationToken.None);
+            await store.SaveAsync(CancellationToken.None);
+        }
+
+        await using var assertion = database.CreateContext();
+        var stored = await assertion.Subscriptions.SingleAsync();
+        Assert.Equal(userId, stored.UserId);
+        Assert.Equal(SubscriptionSource.Grant, stored.Source);
+    }
+
+    [FunctionalFact]
     public async Task GivenSameProviderEvent_WhenInsertedTwice_ThenUniqueViolation()
     {
         await using var database = await SqliteTestDatabase.CreateAsync();

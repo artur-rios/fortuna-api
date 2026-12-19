@@ -12,7 +12,10 @@ public interface ISubscriptionStore
 {
     Task<Subscription?> FindByUserAsync(long userId, CancellationToken cancellationToken);
 
-    /// <summary>The user's subscription, or a new tracked one with no source that is saved only once applied.</summary>
+    /// <summary>
+    ///     The user's subscription, or a new one with no source. The new one is not attached to the context: the
+    ///     store's <see cref="SaveAsync" /> inserts it once a source is set, and never otherwise.
+    /// </summary>
     Task<Subscription> GetOrCreateAsync(long userId, CancellationToken cancellationToken);
 
     Task<BillingUsage> UsageAsync(long userId, CancellationToken cancellationToken);

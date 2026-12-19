@@ -8,19 +8,28 @@ namespace ArturRios.Fortuna.Data.Billing;
 
 public sealed class EfSubscriptionStore(AppDbContext context) : ISubscriptionStore
 {
+    /// <summary>New subscriptions handed out and not yet attached, by user.</summary>
+    private readonly Dictionary<long, Subscription> pending = [];
+
     public Task<Subscription?> FindByUserAsync(long userId, CancellationToken cancellationToken) =>
         context.Subscriptions.SingleOrDefaultAsync(item => item.UserId == userId, cancellationToken);
 
     public async Task<Subscription> GetOrCreateAsync(long userId, CancellationToken cancellationToken)
     {
+        if (pending.TryGetValue(userId, out var fresh))
+        {
+            return fresh;
+        }
+
         var subscription = await FindByUserAsync(userId, cancellationToken);
         if (subscription is not null)
         {
             return subscription;
         }
 
+        // Not attached: another save on the shared context must never try to insert a row with no source.
         subscription = Subscription.ForUser(userId);
-        context.Subscriptions.Add(subscription);
+        pending[userId] = subscription;
 
         return subscription;
     }
@@ -53,12 +62,14 @@ public sealed class EfSubscriptionStore(AppDbContext context) : ISubscriptionSto
 
     public Task SaveAsync(CancellationToken cancellationToken)
     {
-        // A subscription nothing was applied to is no subscription: never persist it.
-        foreach (var entry in context.ChangeTracker.Entries<Subscription>()
-                     .Where(entry => entry.State == EntityState.Added && entry.Entity.Source is null)
-                     .ToArray())
+        // A subscription nothing was applied to is no subscription: only an applied one is attached and inserted.
+        foreach (var (userId, subscription) in pending.ToArray())
         {
-            entry.State = EntityState.Detached;
+            if (subscription.Source is not null)
+            {
+                context.Subscriptions.Add(subscription);
+                pending.Remove(userId);
+            }
         }
 
         return context.SaveChangesAsync(cancellationToken);
