@@ -8,6 +8,7 @@ use std::sync::Once;
 
 use sqlite_wasm_vfs::sahpool::{OpfsSAHPoolCfg, install};
 use wasm_bindgen::prelude::*;
+use zeroize::Zeroizing;
 
 use crate::dispatch_symbol;
 
@@ -30,10 +31,13 @@ pub async fn install_opfs() -> Result<(), JsError> {
 }
 
 /// Calls the export named `symbol` with `request_json` and returns `[status, responseJson]`. An
-/// unknown symbol answers 404 (`UNKNOWN_SYMBOL`), as `dispatch_symbol` does.
+/// unknown symbol answers 404 (`UNKNOWN_SYMBOL`), as `dispatch_symbol` does. The request is taken
+/// as an owned string and wiped once the export has read it: it can carry a password
+/// (authenticate, NFR-33), and wasm-bindgen would otherwise free its copy in linear memory as it is.
 #[wasm_bindgen]
-pub fn call(symbol: &str, request_json: &str) -> js_sys::Array {
-    let (status, body) = dispatch_symbol(symbol, request_json);
+pub fn call(symbol: &str, request_json: String) -> js_sys::Array {
+    let request_json = Zeroizing::new(request_json);
+    let (status, body) = dispatch_symbol(symbol, &request_json);
     let result = js_sys::Array::new();
     result.push(&JsValue::from(status));
     result.push(&JsValue::from(body));

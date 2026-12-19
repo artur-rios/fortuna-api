@@ -5,6 +5,9 @@
 //   reply    {id, status: number, body: string}             the core's answer; the body is never parsed here
 //         or {id, error: {kind, message}}                   kind: openElsewhere | storageUnavailable | crashed
 //
+// A message that is not such a request (no data, or a symbol or request that is not a string) is answered
+// `{id, error: {kind: "crashed", message: "bad request"}}`; the core is not called and goes on answering.
+//
 // One tab at a time: the OPFS pool takes exclusive handles, so the worker holds the Web Lock `fortuna-core` for its
 // whole life, and a worker that cannot get it answers every request `openElsewhere`. If the core cannot start (its
 // module fails to load, or the browser refuses OPFS) every request answers `storageUnavailable`. A trap in the core (a
@@ -15,6 +18,9 @@
 export const CORE_LOCK = 'fortuna-core';
 
 const OPEN_ELSEWHERE = 'Fortuna is open in another tab.';
+
+/** The answer to a message that is not `{id, symbol: string, request: string}`. */
+const BAD_REQUEST = Object.freeze({ kind: 'crashed', message: 'bad request' });
 
 /**
  * Asks `locks` (a LockManager: `navigator.locks`) for the core's lock without waiting, and holds it until the worker
@@ -58,6 +64,10 @@ export function createHandler({ lock, init, installOpfs, call }) {
     if (problem !== null) {
       return { id, error: problem };
     }
+    // A request that breaks the protocol never reaches the core, and leaves it running.
+    if (typeof symbol !== 'string' || typeof request !== 'string') {
+      return { id, error: BAD_REQUEST };
+    }
     try {
       const [status, body] = call(symbol, request);
       return { id, status, body };
@@ -66,6 +76,23 @@ export function createHandler({ lock, init, installOpfs, call }) {
       crashed = { kind: 'crashed', message: globalThis.fortunaPanic ?? messageOf(error) };
       return { id, error: crashed };
     }
+  };
+}
+
+/**
+ * The worker's `message` listener: hands `event.data` to `handle` and posts its reply. A message without data is
+ * answered bad request, and a handler that rejects still answers `crashed` for that id, so no request waits forever.
+ */
+export function listen(handle, post) {
+  return async (event) => {
+    const message = event.data ?? {};
+    let reply;
+    try {
+      reply = await handle(message);
+    } catch (error) {
+      reply = { id: message.id, error: { kind: 'crashed', message: messageOf(error) } };
+    }
+    post(reply);
   };
 }
 
@@ -85,7 +112,5 @@ if (typeof WorkerGlobalScope !== 'undefined' && globalThis instanceof WorkerGlob
     installOpfs: () => core.installOpfs(),
     call: (symbol, request) => core.call(symbol, request),
   });
-  globalThis.onmessage = (event) => {
-    handle(event.data).then((reply) => globalThis.postMessage(reply));
-  };
+  globalThis.onmessage = listen(handle, (reply) => globalThis.postMessage(reply));
 }

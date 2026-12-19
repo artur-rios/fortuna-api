@@ -3,10 +3,20 @@
 # that runs it. docs/superpowers/specs/2026-12-18-web-core-decision.md has why it is built this way.
 #
 #   ci/native-web.sh build <out-dir>   writes worker.js, fortuna_core.js and fortuna_core_bg.wasm into <out-dir>
+#   ci/native-web.sh smoke <dir>       runs the browser smoke test (web/smoke) on the build in <dir>
+#   ci/native-web.sh check             the `native-web` check: worker tests, smoke build and smoke test, size
 #
 # `build` compiles the crate with the size-optimized `web` profile (Cargo.toml) and single-connection mode, generates
 # the JS bindings (`wasm-bindgen --target web`), shrinks the module with `wasm-opt -Oz`, and fails when gzip -9 of the
-# module is over the size budget (NFR-29). A relative <out-dir> is taken from the repository's root.
+# module is over the size budget (NFR-29). A relative <out-dir> or <dir> is taken from the repository's root.
+#
+# `smoke` needs Node and Playwright's browsers: it runs in Playwright's image (yggdrasil.yml's `native-web`), whose
+# Playwright version web/smoke/package-lock.json pins. It installs that package into a temporary copy of web/smoke
+# (`npm ci`), which serves <dir> and runs web/smoke/run.mjs's four scenarios in Chromium, Firefox and WebKit.
+#
+# `check` runs the worker's protocol tests (`node --test`), builds the core with the `smoke-panic` feature (a symbol
+# that panics, for the smoke test's crash scenario) into a temporary directory and smokes it, then builds it as it is
+# shipped, without that feature, and checks the size budget on that build.
 #
 # It runs the same in the Rust image of the native checks and in an image without Rust (Playwright's): what is missing
 # is installed, each tool at a pinned version.
@@ -61,8 +71,16 @@ SIZE_BUDGET=2621440
 crate=native/fortuna-core
 
 usage() {
-  echo "usage: ci/native-web.sh build <out-dir>" >&2
+  echo "usage: ci/native-web.sh build <out-dir> | smoke <dir> | check" >&2
   exit 2
+}
+
+# A path from the command line: a relative one is taken from the repository's root.
+from_root() {
+  case "$1" in
+    /*) echo "$1" ;;
+    *) echo "$root/$1" ;;
+  esac
 }
 
 # Temporary directories, removed when this ends (with the sccache server rust_cache may start).
@@ -132,14 +150,18 @@ install_wasm_opt() {
 
 # ---- Build ----
 
-# build <out-dir>: the three files the web app serves under core/.
+# build <out-dir>: the three files the web app serves under core/, as shipped, then the size budget checked.
 build() {
-  local out=$1 target_dir wasm bindings raw size compressed
-  case "$out" in
-    /*) ;;
-    *) out=$root/$out ;;
-  esac
+  build_core "$1" single-connection
+  check_size "$(from_root "$1")"
+}
 
+# The tools, installed once (check builds twice).
+tools_ready=false
+install_tools() {
+  if $tools_ready; then
+    return
+  fi
   install_clang
   install_rust
   # The yggdrasil package cache, when there is one: Cargo's downloads and sccache's compiled crates.
@@ -148,11 +170,20 @@ build() {
   trap 'rm -rf "${cleanup[@]}"; rust_cache_stop' EXIT
   install_wasm_bindgen
   install_wasm_opt
+  tools_ready=true
+}
+
+# build_core <out-dir> <features>: the three files, without the size check.
+build_core() {
+  local out features=$2 target_dir wasm bindings
+  out=$(from_root "$1")
+
+  install_tools
 
   # Build the core for the web. Single-connection mode is on for this target anyway (build.rs); the feature says so.
   CC_wasm32_unknown_unknown=clang AR_wasm32_unknown_unknown=llvm-ar \
     cargo build --manifest-path "$crate/Cargo.toml" --profile web --target wasm32-unknown-unknown --locked \
-    --features single-connection
+    --features "$features"
   target_dir=${CARGO_TARGET_DIR:-$crate/target}
   wasm=$target_dir/wasm32-unknown-unknown/web/fortuna_core.wasm
 
@@ -165,8 +196,11 @@ build() {
   cp "$bindings/fortuna_core.js" "$out/fortuna_core.js"
   cp "$crate/web/worker.js" "$out/worker.js"
   ls -l "$out/worker.js" "$out/fortuna_core.js" "$out/fortuna_core_bg.wasm"
+}
 
-  # Check the size budget
+# check_size <dir>: fails when gzip -9 of <dir>/fortuna_core_bg.wasm is over the budget; prints the size line.
+check_size() {
+  local out=$1 raw compressed size
   raw=$(wc -c <"$out/fortuna_core_bg.wasm")
   compressed=$(gzip -9 -c "$out/fortuna_core_bg.wasm" | wc -c)
   size="fortuna_core_bg.wasm: $raw bytes, gzip -9 $compressed bytes (budget $SIZE_BUDGET)"
@@ -177,6 +211,43 @@ build() {
   fi
 }
 
+# ---- Smoke test ----
+
+# smoke <dir>: the browser smoke test (web/smoke/run.mjs) on the build in <dir>, in Chromium, Firefox and WebKit.
+smoke() {
+  local dir work
+  dir=$(from_root "$1")
+  if ! command -v node >/dev/null || [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
+    echo "ci/native-web.sh: smoke runs in Playwright's image (node and PLAYWRIGHT_BROWSERS_PATH); see yggdrasil.yml's native-web" >&2
+    exit 1
+  fi
+  work=$(mktemp -d)
+  cleanup+=("$work")
+  cp "$crate/web/smoke/index.html" "$crate/web/smoke/run.mjs" "$crate/web/smoke/package.json" \
+    "$crate/web/smoke/package-lock.json" "$work/"
+  (cd "$work" && npm ci --no-audit --no-fund --loglevel=error)
+  node "$work/run.mjs" "$dir"
+}
+
+# ---- The native-web check ----
+
+check() {
+  local smoke_build shipped
+  echo "ci/native-web.sh: the worker's protocol tests"
+  node --test "$crate/web/"
+
+  echo "ci/native-web.sh: smoke build (single-connection, smoke-panic)"
+  smoke_build=$(mktemp -d)
+  cleanup+=("$smoke_build")
+  build_core "$smoke_build" single-connection,smoke-panic
+  smoke "$smoke_build"
+
+  echo "ci/native-web.sh: the build as shipped (single-connection)"
+  shipped=$(mktemp -d)
+  cleanup+=("$shipped")
+  build "$shipped"
+}
+
 [ $# -ge 1 ] || usage
 mode=$1
 shift
@@ -184,6 +255,14 @@ case "$mode" in
   build)
     [ $# -eq 1 ] || usage
     build "$1"
+    ;;
+  smoke)
+    [ $# -eq 1 ] || usage
+    smoke "$1"
+    ;;
+  check)
+    [ $# -eq 0 ] || usage
+    check
     ;;
   *) usage ;;
 esac

@@ -511,6 +511,18 @@ type RequestExport = extern "C" fn(*const c_char, *mut *mut c_char) -> c_int;
 
 include!(concat!(env!("OUT_DIR"), "/web_dispatch.rs"));
 
+/// Panics: the browser smoke test's way to crash the web core on purpose (web/smoke, scenario
+/// "panic"). Only in a build with the `smoke-panic` feature, which `ci/native-web.sh check` turns
+/// on for its smoke build and no release build does. It is reached only through `dispatch_symbol`:
+/// it is not a C export (no `no_mangle`), so the C header never has it.
+#[cfg(feature = "smoke-panic")]
+extern "C" fn fortuna_smoke_panic(
+    _request_json: *const c_char,
+    _response_json: *mut *mut c_char,
+) -> c_int {
+    panic!("smoke panic");
+}
+
 /// Calls the C export named `symbol` with `request_json` and returns its status and response
 /// JSON, freeing the response string. The web core has no C ABI to link against, so its `call`
 /// (src/web.rs) names each route by the symbol a native caller links. Every request export is
@@ -1454,6 +1466,18 @@ mod tests {
                 assert!(error.starts_with("UNKNOWN_SYMBOL: "), "{error}");
                 assert!(error.contains(&format!("'{symbol}'")), "{error}");
             }
+            assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+        }
+
+        /// The smoke test's panic (feature `smoke-panic`) is never in a build without that feature.
+        #[cfg(not(feature = "smoke-panic"))]
+        #[test]
+        fn given_a_build_without_smoke_panic_when_fortuna_smoke_panic_is_dispatched_then_it_is_unknown()
+         {
+            let _guard = test_guard();
+            let (status, body) = dispatch_symbol("fortuna_smoke_panic", "{}");
+            assert_eq!(FORTUNA_STATUS_NOT_FOUND, status, "{body}");
+            assert!(body.contains("UNKNOWN_SYMBOL: "), "{body}");
             assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
         }
 

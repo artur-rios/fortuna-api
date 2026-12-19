@@ -1,0 +1,81 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fortuna web core smoke test</title>
+<!--
+  The page run.mjs drives in each browser. It runs the web core the way the app does: a dedicated module worker
+  (core/worker.js, the build's worker) that it talks to with {id, symbol, request} and that answers {id, status, body}
+  or {id, error: {kind, message}}. run.mjs reaches it through window.smoke; bodies are returned as the strings the
+  core wrote, never parsed here.
+-->
+<script type="module">
+  // How long one request may take before the page gives up on it (the worker never answering is a failure too).
+  const CALL_TIMEOUT_MS = 60000;
+  // How long restart() keeps replacing a worker that answers openElsewhere: the lock of a worker just terminated, or
+  // of a page just reloaded or closed, is released asynchronously.
+  const LOCK_WAIT_MS = 15000;
+
+  let worker = null;
+  let next = 0;
+  const pending = new Map();
+
+  function settle(id, reply) {
+    const entry = pending.get(id);
+    if (entry !== undefined) {
+      pending.delete(id);
+      clearTimeout(entry.timer);
+      entry.resolve(reply);
+    }
+  }
+
+  function failPending(kind, message) {
+    for (const id of [...pending.keys()]) {
+      settle(id, { id, error: { kind, message } });
+    }
+  }
+
+  /** Starts a new worker on the build's worker.js. */
+  function start() {
+    worker = new Worker('./core/worker.js', { type: 'module' });
+    worker.onmessage = ({ data }) => settle(data.id, data);
+    worker.onerror = (event) => failPending('workerError', event.message || String(event));
+  }
+
+  /** Terminates the worker, which releases the core's Web Lock and its OPFS handles. */
+  function stop() {
+    worker?.terminate();
+    worker = null;
+    failPending('terminated', 'the worker was terminated');
+  }
+
+  /** Sends one request: `request` is sent as it is when it is a string, else as its JSON. Resolves the reply. */
+  function call(symbol, request) {
+    const id = next++;
+    return new Promise((resolve) => {
+      const timer = setTimeout(
+        () => settle(id, { id, error: { kind: 'timeout', message: `${symbol}: no reply in ${CALL_TIMEOUT_MS} ms` } }),
+        CALL_TIMEOUT_MS,
+      );
+      pending.set(id, { resolve, timer });
+      worker.postMessage({ id, symbol, request: typeof request === 'string' ? request : JSON.stringify(request) });
+    });
+  }
+
+  /**
+   * Replaces the worker with a new one until one holds the core: a worker whose first call (fortuna_version) answers
+   * openElsewhere is terminated and another started, for up to LOCK_WAIT_MS. Resolves {attempts, reply}.
+   */
+  async function restart() {
+    const started = performance.now();
+    for (let attempts = 1; ; attempts += 1) {
+      stop();
+      start();
+      const reply = await call('fortuna_version', '{}');
+      if (reply.error?.kind !== 'openElsewhere' || performance.now() - started > LOCK_WAIT_MS) {
+        return { attempts, reply };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+
+  window.smoke = { start, stop, call, restart };
+</script>

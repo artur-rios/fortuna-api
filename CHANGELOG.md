@@ -9,6 +9,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- The native core builds for the web: `ci/native-web.sh build` compiles it to WebAssembly (`wasm32-unknown-unknown`,
+  `wasm-bindgen`) with its database in the browser's private file system (OPFS), and writes the three files the web
+  app serves under `core/`: `worker.js`, `fortuna_core.js` and `fortuna_core_bg.wasm` (at most 2.5 MiB gzip).
+  - **Worker:** `worker.js` runs the core in a dedicated worker and answers `{id, symbol, request}` with the core's
+    status and body, the body passed on as the core wrote it.
+  - **One tab at a time:** the worker holds the Web Lock `fortuna-core`; another tab's requests answer
+    `openElsewhere`, and a browser that refuses OPFS answers `storageUnavailable`, instead of hanging.
+  - **Crashes:** a panic answers `crashed` with its message, and a new worker finds every earlier commit.
+  - **`native-web` check:** in Playwright's image, a browser smoke test runs the core in Chromium, Firefox and
+    WebKit (data kept across a reload, a second tab, a panic, an amount of `123456789012345.6789` kept to the last
+    digit), then the build as shipped is held to its size budget. It runs once yggdrasil's catalog lists it.
 - The native core builds for Android (`arm64-v8a` and `x86_64`, API level 24) with `ci/native-android.sh`, run by
   the new `native-android` check, which archives the libraries as `jniLibs` for the Flutter app to package.
 - `GET /api/local-accounts/status` answers, without a session, whether this installation has its desktop local

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { createHandler, holdCoreLock } from './worker.js';
+import { createHandler, holdCoreLock, listen } from './worker.js';
 
 /** A stand-in for `navigator.locks`: grants `fortuna-core` once, to whoever asks first. */
 function fakeLocks() {
@@ -184,4 +184,51 @@ test('given a body with a large amount when the core answers then the body is pa
   const reply = await handle({ id: 5, symbol: 'fortuna_api_transactions_get', request: '{}' });
 
   assert.equal(reply.body, body);
+});
+
+test('given a request whose symbol or request is not a string when it arrives then only that request answers bad request', async () => {
+  const calls = [];
+  const handle = createHandler({
+    lock: () => holdCoreLock(fakeLocks()),
+    ...fakeCore({
+      call: (symbol, request) => {
+        calls.push(symbol);
+        return [200, request];
+      },
+    }),
+  });
+
+  const noSymbol = await handle({ id: 1, request: '{}' });
+  const objectRequest = await handle({ id: 2, symbol: 'fortuna_version', request: {} });
+  const after = await handle({ id: 3, symbol: 'fortuna_version', request: '{}' });
+
+  const badRequest = { kind: 'crashed', message: 'bad request' };
+  assert.deepEqual(noSymbol, { id: 1, error: badRequest });
+  assert.deepEqual(objectRequest, { id: 2, error: badRequest });
+  assert.deepEqual(after, { id: 3, status: 200, body: '{}' }, 'a bad request does not stop the core');
+  assert.deepEqual(calls, ['fortuna_version'], 'the core never sees a bad request');
+});
+
+test('given a message without data when it arrives then a bad request reply is posted', async () => {
+  const handle = createHandler({ lock: () => holdCoreLock(fakeLocks()), ...fakeCore() });
+  const posted = [];
+  const onMessage = listen(handle, (reply) => posted.push(reply));
+
+  await onMessage({ data: null });
+
+  assert.deepEqual(posted, [{ id: undefined, error: { kind: 'crashed', message: 'bad request' } }]);
+});
+
+test('given the handler rejects when a message arrives then a crashed reply is still posted for its id', async () => {
+  const posted = [];
+  const onMessage = listen(
+    async () => {
+      throw new Error('handler failed');
+    },
+    (reply) => posted.push(reply),
+  );
+
+  await onMessage({ data: { id: 9, symbol: 'fortuna_version', request: '{}' } });
+
+  assert.deepEqual(posted, [{ id: 9, error: { kind: 'crashed', message: 'handler failed' } }]);
 });

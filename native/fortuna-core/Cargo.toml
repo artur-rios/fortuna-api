@@ -15,6 +15,9 @@ crate-type = ["cdylib", "rlib"]
 # Single-connection mode on a native build: the store keeps one connection and runs jobs inline, as the web core
 # must. Its test run proves no code path opens a second connection. See build.rs (`single_connection`).
 single-connection = []
+# The browser smoke test's deliberate panic: `fortuna_smoke_panic`, reachable through the web core's `call` (never a C
+# export). Only ci/native-web.sh check's smoke build turns it on; release builds never do.
+smoke-panic = []
 
 [dependencies]
 argon2 = { version = "0.6.0", features = ["rand_core", "zeroize"] }
