@@ -1,5 +1,6 @@
 using System.Text;
 using ArturRios.Fortuna.Data.Configuration;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.WebApi.Services;
 using FluentValidation;
@@ -101,6 +102,26 @@ public sealed class FortunaOptionsValidator : AbstractValidator<FortunaOptions>
             RuleFor(options => options.RatesCurrencies)
                 .Must(currencies => currencies.Count >= 2)
                 .WithMessage(ConfigurationMessages.RatesCurrenciesTooFew);
+        });
+
+        RuleFor(options => options.Billing.RetentionDays)
+            .InclusiveBetween(1, BillingOptions.MaximumRetentionDays)
+            .WithMessage(ConfigurationMessages.RetentionDaysRange(
+                "FORTUNA_SUBSCRIPTION_RETENTION_DAYS",
+                BillingOptions.MaximumRetentionDays));
+
+        RuleFor(options => options.Billing.WarningDays)
+            .Must((options, warning) => warning < options.Billing.RetentionDays)
+            .WithMessage(ConfigurationMessages.MustBeBelow(
+                "FORTUNA_SUBSCRIPTION_WARNING_DAYS",
+                "FORTUNA_SUBSCRIPTION_RETENTION_DAYS"));
+
+        When(options => options.Billing.PaymentsEnabled, () =>
+        {
+            RuleFor(options => options.Billing.HermesBaseUri)
+                .NotNull()
+                .WithMessage(ConfigurationMessages.Required("FORTUNA_HERMES_BASE_URL"));
+            Required(options => options.Billing.HermesApiKey, "FORTUNA_HERMES_API_KEY");
         });
 
         RuleFor(options => options.MetricsPort)

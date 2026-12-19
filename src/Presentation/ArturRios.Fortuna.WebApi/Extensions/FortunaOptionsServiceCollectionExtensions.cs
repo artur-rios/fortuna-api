@@ -1,6 +1,7 @@
 using ArturRios.Fortuna.Command.Handlers;
 using ArturRios.Fortuna.Integration.Ingestion;
 using ArturRios.Fortuna.Shared.Attachments;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Classification;
 using ArturRios.Fortuna.Shared.Currencies;
 using ArturRios.Fortuna.Shared.Exports;
@@ -50,6 +51,7 @@ public static class FortunaOptionsServiceCollectionExtensions
         services.AddSingleton(new AttachmentOptions(
             options.UploadMaximumBytes,
             options.UploadAllowedContentTypes));
+        services.AddSingleton(options.Billing);
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton(new UserProfileProvisioningOptions(
             options.DefaultDisplayCurrency,

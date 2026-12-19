@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using ArturRios.Fortuna.Integration.Security;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Users;
 
@@ -93,6 +94,9 @@ public sealed record FortunaOptions
     public int ReconciliationDateToleranceDays { get; init; }
     public int MetricsPort { get; init; } = DefaultMetricsPort;
 
+    /// <summary>The payment settings; payments are off unless <c>FORTUNA_PAYMENTS_ENABLED</c> is true.</summary>
+    public BillingOptions Billing { get; init; } = BillingOptions.Disabled;
+
     /// <summary>
     /// Reverse-proxy networks whose <c>X-Forwarded-For</c>/<c>X-Forwarded-Proto</c> headers are
     /// trusted, so rate limiting and logs see the real client instead of the proxy.
@@ -115,6 +119,7 @@ public sealed record FortunaOptions
     public static FortunaOptionsParseResult Parse(Func<string, string?> read)
     {
         var settings = new SettingsReader(read);
+        var paymentsEnabled = settings.Boolean("FORTUNA_PAYMENTS_ENABLED", false);
         var options = new FortunaOptions
         {
             DataConnectionString = settings.Text("FORTUNA_DATA_CONNECTIONSTRING"),
@@ -175,6 +180,12 @@ public sealed record FortunaOptions
             MetricsPort = settings.Port("FORTUNA_METRICS_PORT", DefaultMetricsPort),
             ForwardedKnownNetworks = settings.Networks("FORTUNA_FORWARDED_KNOWN_NETWORKS"),
             ForwardedKnownProxies = settings.Addresses("FORTUNA_FORWARDED_KNOWN_PROXIES"),
+            Billing = new BillingOptions(
+                paymentsEnabled,
+                settings.PositiveInteger("FORTUNA_SUBSCRIPTION_RETENTION_DAYS", BillingOptions.DefaultRetentionDays),
+                settings.PositiveInteger("FORTUNA_SUBSCRIPTION_WARNING_DAYS", BillingOptions.DefaultWarningDays),
+                paymentsEnabled ? settings.OptionalAbsoluteUri("FORTUNA_HERMES_BASE_URL") : null,
+                paymentsEnabled ? settings.OptionalText("FORTUNA_HERMES_API_KEY") : null),
             ApiPorts = settings.PortList("ASPNETCORE_HTTP_PORTS", "ASPNETCORE_HTTPS_PORTS")
         };
 
