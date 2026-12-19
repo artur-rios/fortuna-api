@@ -7,7 +7,8 @@
 // It serves this directory at / and <core-dir> at /core/ over HTTP on localhost (a secure context, so OPFS and Web
 // Locks are there), then runs four scenarios in each browser, in one profile per browser:
 //   persist      initialize, create the local account, authenticate, create an account and 20 transactions; reload
-//                the page, initialize and authenticate again: GET /api/transactions returns the 20.
+//                the page, initialize and authenticate again: GET /api/transactions returns the 20, and the OPFS
+//                root holds the pool's directory, .opfs-sahpool.
 //   second tab   while page 1 holds the core, page 2's first request answers openElsewhere and page 1 still answers;
 //                once page 1 is closed, a new worker on page 2 takes the core.
 //   panic        fortuna_smoke_panic answers crashed with the panic's message, and so does the next request; a new
@@ -27,6 +28,8 @@ const DISPLAY_NAME = 'Local User';
 const TRANSACTIONS = 20;
 const PRECISE_AMOUNT = '123456789012345.6789';
 const SCENARIO_TIMEOUT_MS = 180000;
+// The OPFS pool's directory, which src/web.rs pins: it must never move without a data migration.
+const POOL_DIRECTORY = '.opfs-sahpool';
 
 const types = { chromium, firefox, webkit };
 const mime = {
@@ -139,6 +142,23 @@ function expectCount(listed, count, what) {
   }
 }
 
+/**
+ * Fails unless the OPFS root holds the pool's directory. Every browser's local data lives there (src/web.rs), so a
+ * build that moved it would open an empty database for every existing user.
+ */
+async function expectPoolDirectory(page) {
+  const found = await page.evaluate(async (directory) => {
+    const root = await navigator.storage.getDirectory();
+    try {
+      await root.getDirectoryHandle(directory);
+      return true;
+    } catch {
+      return false;
+    }
+  }, POOL_DIRECTORY);
+  if (!found) throw new Error(`the OPFS root has no ${POOL_DIRECTORY} directory`);
+}
+
 // ---- The scenarios ----
 
 const scenarios = [
@@ -194,8 +214,9 @@ const scenarios = [
       await initialize(page);
       token = await authenticate(page);
       expectCount(await transactions(page, token), TRANSACTIONS, 'after reload');
+      await expectPoolDirectory(page);
       state.token = token;
-      return `${TRANSACTIONS} transactions after reload (new worker took the core on attempt ${attempts})`;
+      return `${TRANSACTIONS} transactions after reload in OPFS ${POOL_DIRECTORY} (new worker took the core on attempt ${attempts})`;
     },
   ],
   [

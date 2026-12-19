@@ -6,11 +6,22 @@
 
 use std::sync::Once;
 
-use sqlite_wasm_vfs::sahpool::{OpfsSAHPoolCfg, install};
+use sqlite_wasm_vfs::sahpool::{OpfsSAHPoolCfg, OpfsSAHPoolCfgBuilder, install};
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 
 use crate::dispatch_symbol;
+
+/// Where every browser keeps its local data: the OPFS pool's directory (relative to the origin's
+/// OPFS root) and the VFS name it registers. They are the values `sqlite-wasm-vfs` 0.3.1 defaults
+/// to, written out so that a dependency bump cannot move them. They must never change without a
+/// data migration: a pool opened anywhere else finds no database, so every user's data would
+/// appear to be gone. The smoke test (web/smoke/run.mjs, persist) checks the directory.
+const OPFS_POOL_DIRECTORY: &str = ".opfs-sahpool";
+const OPFS_VFS_NAME: &str = "opfs-sahpool";
+/// The pool's minimum slot count (the database and its journals), as 0.3.1's default. It never
+/// shrinks a larger pool, so it moves no data.
+const OPFS_POOL_INITIAL_CAPACITY: usize = 6;
 
 /// The global the panic hook writes the panic message to. On this target a panic aborts, which
 /// traps the instance: the worker answers that request, and every later one, `crashed`, with this
@@ -24,10 +35,21 @@ const PANIC_GLOBAL: &str = "fortunaPanic";
 #[wasm_bindgen(js_name = installOpfs)]
 pub async fn install_opfs() -> Result<(), JsError> {
     install_panic_hook();
-    install::<sqlite_wasm_rs::WasmOsCallback>(&OpfsSAHPoolCfg::default(), true)
+    install::<sqlite_wasm_rs::WasmOsCallback>(&opfs_pool_config(), true)
         .await
         .map(|_| ())
         .map_err(|error| JsError::new(&error.to_string()))
+}
+
+/// The OPFS pool's configuration, every value explicit. Clearing on install stays off: it would
+/// delete the user's database each time a worker starts.
+fn opfs_pool_config() -> OpfsSAHPoolCfg {
+    OpfsSAHPoolCfgBuilder::new()
+        .vfs_name(OPFS_VFS_NAME)
+        .directory(OPFS_POOL_DIRECTORY)
+        .clear_on_init(false)
+        .initial_capacity(OPFS_POOL_INITIAL_CAPACITY)
+        .build()
 }
 
 /// Calls the export named `symbol` with `request_json` and returns `[status, responseJson]`. An
