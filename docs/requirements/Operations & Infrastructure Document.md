@@ -589,7 +589,7 @@ same Release configuration, and the deploy to development builds the image.
 | `docker` | `docker.sh` | Build the container image |
 | `native-msrv` | `native-msrv.sh` | Test the native core on the declared minimum Rust version (IR-21 … IR-25) |
 | `native-build` | `native-build.sh` | Format-check, lint and test the Rust boundary on Linux → build the release dynamic library → reject generated-header drift → compile the C and C++ header consumers (IR-21 … IR-25) |
-| `native-web` | `native-web.sh` | Build the core for `wasm32-unknown-unknown` and generate its JavaScript glue → check the `.wasm` against its 2.5 MB gzip budget → run the core in a Web Worker with OPFS in Chromium, Firefox and WebKit, in the Playwright image (NFR-29) |
+| `native-web` | `native-web.sh` | Build the core for `wasm32-unknown-unknown` and generate its JavaScript glue → check the `.wasm`, after `wasm-opt -Oz`, against its 2.5 MB gzip budget → run the core in a Web Worker with OPFS in Chromium, Firefox and WebKit, in the Playwright image (NFR-29) |
 | `audit` | `audit.sh` | Check the native core's Cargo dependencies against the RustSec advisory database — on every pull request, so a newly published advisory fails it without any change here |
 
 The branching model, described in [CONTRIBUTING.md](../../CONTRIBUTING.md#branching-model), is enforced

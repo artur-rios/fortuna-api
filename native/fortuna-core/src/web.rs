@@ -1,0 +1,56 @@
+//! The web core's entry points (wasm32-unknown-unknown, through wasm-bindgen). The core is the
+//! same as on every other platform; only the transport differs. A dedicated module worker
+//! (web/worker.js) loads the module, installs the OPFS VFS once, then hands each request over as
+//! its C ABI symbol and request JSON and gets the status and response JSON back, both unchanged.
+//! The browser needs no threads and no cross-origin isolation for this.
+
+use std::sync::Once;
+
+use sqlite_wasm_vfs::sahpool::{OpfsSAHPoolCfg, install};
+use wasm_bindgen::prelude::*;
+
+use crate::dispatch_symbol;
+
+/// The global the panic hook writes the panic message to. On this target a panic aborts, which
+/// traps the instance: the worker answers that request, and every later one, `crashed`, with this
+/// message.
+const PANIC_GLOBAL: &str = "fortunaPanic";
+
+/// Installs SQLite's OPFS SyncAccessHandle pool VFS (sahpool) as the default VFS, so the database
+/// named at `fortuna_initialize` (`fortuna.db`) lives in the origin's private file system. Call it
+/// once per worker, before `fortuna_initialize`. It fails where the browser refuses OPFS (private
+/// browsing, storage turned off) or another worker holds the pool. It also installs the panic hook.
+#[wasm_bindgen(js_name = installOpfs)]
+pub async fn install_opfs() -> Result<(), JsError> {
+    install_panic_hook();
+    install::<sqlite_wasm_rs::WasmOsCallback>(&OpfsSAHPoolCfg::default(), true)
+        .await
+        .map(|_| ())
+        .map_err(|error| JsError::new(&error.to_string()))
+}
+
+/// Calls the export named `symbol` with `request_json` and returns `[status, responseJson]`. An
+/// unknown symbol answers 404 (`UNKNOWN_SYMBOL`), as `dispatch_symbol` does.
+#[wasm_bindgen]
+pub fn call(symbol: &str, request_json: &str) -> js_sys::Array {
+    let (status, body) = dispatch_symbol(symbol, request_json);
+    let result = js_sys::Array::new();
+    result.push(&JsValue::from(status));
+    result.push(&JsValue::from(body));
+    result
+}
+
+/// Stores each panic's message in `globalThis.fortunaPanic` before the abort traps the instance,
+/// so the worker can report why the core stopped.
+fn install_panic_hook() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let _ = js_sys::Reflect::set(
+                &js_sys::global(),
+                &JsValue::from_str(PANIC_GLOBAL),
+                &JsValue::from(info.to_string()),
+            );
+        }));
+    });
+}

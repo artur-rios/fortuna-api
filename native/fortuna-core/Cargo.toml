@@ -36,3 +36,26 @@ unicode-normalization = "0.1.26"
 [build-dependencies]
 cbindgen = "0.29.4"
 serde_json = "1.0.157"
+
+# The web core (wasm32-unknown-unknown, through wasm-bindgen; built by ci/native-web.sh). rusqlite's `bundled` SQLite
+# comes from sqlite-wasm-rs on this target (compiled by clang), and sqlite-wasm-vfs's OPFS SyncAccessHandle pool
+# (`sahpool`) persists the database. The rest give the browser's clock (chrono), randomness (getrandom, uuid) and the
+# JS bindings. wasm-bindgen is pinned exactly: its CLI (wasm-bindgen-cli) must be the same version.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4.80"
+js-sys = "0.3.107"
+sqlite-wasm-rs = { version = "0.7.1", default-features = false }
+sqlite-wasm-vfs = { version = "0.3.1", features = ["sahpool"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "wasm-bindgen"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "wasmbind"] }
+getrandom = { version = "0.4.3", features = ["wasm_js"] }
+uuid = { version = "1.26.0", features = ["serde", "v4", "js"] }
+
+# The web core's size-optimized build (ci/native-web.sh: `--profile web`), before `wasm-opt -Oz`.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"

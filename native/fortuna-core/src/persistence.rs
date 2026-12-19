@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -53,6 +53,7 @@ pub(crate) struct PersonalArchiveState {
 
 impl NativeStore {
     pub(crate) fn initialize(database_path: PathBuf) -> Result<Self, StoreError> {
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         prepare_parent(&database_path).map_err(|_| StoreError)?;
         let store = Self {
             connections: Arc::new(Connections::new(database_path)),
@@ -1444,7 +1445,10 @@ impl From<StoreError> for LocalAccountCreationError {
     }
 }
 
-fn prepare_parent(database_path: &Path) -> std::io::Result<()> {
+/// Creates the database's directory. Not on the web: the database is a name in the OPFS pool,
+/// and the browser has no file system for `std::fs`.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn prepare_parent(database_path: &std::path::Path) -> std::io::Result<()> {
     if let Some(parent) = database_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1794,6 +1798,7 @@ fn job_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn temp_database() -> PathBuf {
         std::env::temp_dir().join(format!("fortuna-persistence-{}.db", Uuid::new_v4()))
