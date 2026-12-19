@@ -31,6 +31,7 @@ public sealed partial class OpenApiLayerAuditTests
         "UseAuthentication", // 401 challenge (ErrorSource.Challenge, through UseAuthorization)
         "UseMiddleware<AuthenticatedActorMiddleware>", // 401 with no body (ErrorSource.Identity)
         "UseMiddleware<UserProfileProvisioningMiddleware>", // 401 with no body (ErrorSource.Identity)
+        "UseMiddleware<SubscriptionGateMiddleware>", // 402 DataOutput<BillingRefusal> (declared by [BillingGate], see below)
         "UseAuthorization", // 401 challenge (ErrorSource.Challenge)
         "MapControllers" // MVC: the filters below, model binding, the handlers
     ];
@@ -44,6 +45,7 @@ public sealed partial class OpenApiLayerAuditTests
         typeof(ProducesResponseTypeAttribute<>), // nothing: metadata, typed
         typeof(RoleRequirementAttribute), // 403 ProcessOutput (ErrorSource.Role)
         typeof(InstallationAdministratorRequirementAttribute), // 403 problem details
+        typeof(BillingGateAttribute), // 402, 409, 413 DataOutput<BillingRefusal>, declared through IApiResponseMetadataProvider
         typeof(UploadLimitAttribute), // 400 DataOutput (ErrorSource.UploadLimit)
         typeof(AllowedQueryAttribute), // 400 with the action's envelope (ErrorSource.AllowedQuery)
         typeof(RequestSizeLimitAttribute), // nothing itself: Kestrel's 413 as the body is read (ErrorSource.RequestBody)

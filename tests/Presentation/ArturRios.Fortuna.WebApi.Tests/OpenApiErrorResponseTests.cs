@@ -355,6 +355,15 @@ public sealed class OpenApiErrorResponseTests
             expected.Add(429);
         }
 
+        // [BillingGate] declares the refusals its gates can give (the subscription gate's own 402 is on every route
+        // of the API and is described once, in the API's description, not per operation).
+        foreach (var gate in attributes.OfType<BillingGateAttribute>())
+        {
+            var model = new Microsoft.AspNetCore.Mvc.ApplicationModels.ActionModel(action, []);
+            gate.Apply(model);
+            expected.UnionWith(model.Filters.OfType<BillingRefusalResponse>().Select(declared => declared.StatusCode));
+        }
+
         expected.UnionWith(attributes.OfType<ProducesResponseTypeAttribute>()
             .Select(declared => declared.StatusCode)
             .Where(status => status >= 400));

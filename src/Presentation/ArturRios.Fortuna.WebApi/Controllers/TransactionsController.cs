@@ -159,6 +159,7 @@ public sealed class TransactionsController(
     [Consumes("multipart/form-data")]
     [UploadLimit(UploadKind.Attachment)]
     [RoleRequirement((int)HeimdallRoles.User)]
+    [BillingGate(BillingGates.AttachmentQuota)]
     [ProducesResponseType(typeof(DataOutput<AttachDocumentCommandOutput?>),
         StatusCodes.Status201Created)]
     public async Task<ActionResult<DataOutput<AttachDocumentCommandOutput?>>> AttachDocument(

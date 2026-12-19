@@ -16,6 +16,10 @@ public static class BillingMessages
     public const string NoPaidSubscription = "The profile has no paid subscription to do this with.";
     public const string PaymentOverdue = "The subscription is suspended for an unpaid bill; pay it first.";
     public const string BillingUnavailable = "The payment provider is not available; try again later.";
+    public const string SubscriptionRequired = "A subscription is required to use this server.";
+    public const string OpenFinanceRequired = "Open Finance connections need the plan with Open Finance.";
+    public const string ConnectionLimit = "The plan's connection limit is reached; revoke a connection first.";
+    public const string AttachmentQuota = "The plan's attachment storage is full; delete an attachment first.";
     public const string CheckoutStarted = "The checkout was started.";
     public const string ChangeAccepted = "The change was sent to the payment provider.";
     public const string CancellationAccepted = "The cancellation was sent to the payment provider.";
