@@ -23,6 +23,23 @@ git diff --exit-code -- native/fortuna-core/include/fortuna_core.h
 
 CI runs the tests and publishes a native library plus the header for both supported platforms.
 
+### Android
+
+The Flutter app packages the core for Android as `libfortuna_core.so` in its `jniLibs`, for `arm64-v8a`
+(devices) and `x86_64` (the emulator). `ci/native-android.sh` builds both with
+[`cargo-ndk`](https://github.com/bbqsrc/cargo-ndk) (pinned) and the Android NDK r27c (downloaded and verified
+against its checksum), for API level 24, linked for 16 KB pages (Android 15+ devices with 16 KB pages refuse a
+library aligned to 4 KB). It then checks that each library exports `fortuna_capabilities` and that every `LOAD`
+segment is aligned to 16 KB (`0x4000`):
+
+```bash
+ci/native-android.sh
+ls native/fortuna-core/target/android/jniLibs/*/libfortuna_core.so
+```
+
+The `native-android` check runs it in the same Rust image as `native-build` and archives
+`native/fortuna-core/target/android/jniLibs/**`. Outside that image you need `rustup`, `curl` and `unzip`.
+
 ## ABI contract
 
 Every function except `fortuna_string_free` returns an HTTP-compatible numeric status and writes a

@@ -64,3 +64,15 @@ checks:
       - ".github/workflows/native-core.yml"
       - "ci/native-*.sh"
       - "ci/lib/rust.sh"
+
+  native-android:                        # the native core for Android (arm64-v8a, x86_64), for the Flutter app's jniLibs
+    image: rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
+    run: ci/native-android.sh            # downloads the pinned NDK r27c, verified by checksum
+    paths:                               # the same filter
+      - "native/**"
+      - "docs/openapi/fortuna.json"
+      - "src/Infrastructure/ArturRios.Fortuna.Data/Seeding/iso_4217.json"
+      - ".github/workflows/native-core.yml"
+      - "ci/native-*.sh"
+      - "ci/lib/rust.sh"
+    archive: "native/fortuna-core/target/android/jniLibs/**"   # what the app's Android build packages
