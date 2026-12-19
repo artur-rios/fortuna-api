@@ -463,6 +463,12 @@ tables are never read by the builder.
 Local tokens are opaque, are stored only as SHA-256 hashes, expire at the configured lifetime, and
 are invalidated at shutdown. Credential-bearing request copies are zeroized and never logged.
 
+On the web this wiping (NFR-33) is best-effort: it covers the core's own copies only. The request
+reaches the core as a JavaScript string, and the app's Dart and JavaScript copies of it can never be
+wiped. wasm-bindgen copies it into linear memory, and when it holds non-ASCII characters it grows
+that buffer by reallocating, which leaves an earlier, unwiped copy in freed wasm memory. The core
+wipes the string it is handed once the export has read it (`call` in `src/web.rs`).
+
 ## Persistence boundary
 
 The native core owns tables prefixed `native_` and applies idempotent SQLite migrations during
