@@ -433,4 +433,15 @@ public sealed class SubscriptionTests
 
         Assert.Null(subscription.LastEventAt);
     }
+    [UnitFact]
+    public void GivenPastPayer_WhenGranted_ThenCustomerKeptForTheCustomerArea()
+    {
+        var subscription = Paid();
+        subscription.End(T0.AddDays(2), 30);
+
+        subscription.Grant(Plan.SyncOpenFinance, null, T0.AddDays(3));
+
+        Assert.Equal("cus_1", subscription.ProviderCustomerId);
+        Assert.Null(subscription.ProviderSubscriptionId);
+    }
 }

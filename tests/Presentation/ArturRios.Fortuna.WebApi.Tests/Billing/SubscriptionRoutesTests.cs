@@ -465,6 +465,29 @@ public sealed class SubscriptionRoutesTests : IAsyncLifetime
     }
 
     [FunctionalFact]
+    public async Task GivenPastPayerNowGranted_WhenPortal_ThenUrlAnswered()
+    {
+        var fake = new FakeBillingProvider();
+        var subject = Guid.NewGuid();
+        await using var factory = Start(fake);
+        using var client = Signed(factory, subject);
+        await SeedPaidAsync(factory, client, subject, SubscriptionState.Ended, Plan.Sync, BillingPeriod.Monthly);
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var profile = await ProfileAsync(factory, subject);
+            var subscription = await context.Subscriptions.SingleAsync(item => item.UserId == profile.Id);
+            subscription.Grant(Plan.SyncOpenFinance, null, DateTimeOffset.UtcNow);
+            await context.SaveChangesAsync();
+        }
+
+        var response = await client.PostAsync("/api/subscription/portal", null);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(("cus_1", (string?)null), Assert.Single(fake.PortalSessions));
+    }
+
+    [FunctionalFact]
     public async Task GivenNeverPaid_WhenPortal_Then409()
     {
         var fake = new FakeBillingProvider();

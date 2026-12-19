@@ -170,7 +170,10 @@ public sealed class Subscription
                ProviderSubscriptionId != snapshot.SubscriptionId?.Trim();
     }
 
-    /// <summary>Grants a plan until a date (or without end). Refused while a paid subscription is live.</summary>
+    /// <summary>
+    /// Grants a plan until a date (or without end). Refused while a paid subscription is live. Moneta's customer
+    /// id is kept, so a past payer still opens the customer area.
+    /// </summary>
     public SubscriptionChange Grant(Plan plan, DateTimeOffset? until, DateTimeOffset now)
     {
         if (!Enum.IsDefined(plan))
@@ -196,7 +199,7 @@ public sealed class Subscription
         ScheduledPeriod = null;
         ScheduledAt = null;
         ProviderSubscriptionId = null;
-        ProviderCustomerId = null;
+        // The customer stays: a person who paid before still reaches Moneta's customer area (FR-BL-09).
         if (wasEnded)
         {
             ClearEnd();
