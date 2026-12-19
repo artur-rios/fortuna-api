@@ -52,6 +52,7 @@ const LOCAL_ACCOUNT_EXISTS: &str = "A local account already exists on this insta
 const NAME_MAXIMUM_LENGTH: usize = 200;
 /// `FORTUNA_UPLOAD_MAX_BYTES`'s default, the limit of an attachment's file.
 const ATTACHMENT_MAXIMUM_BYTES: usize = 10 * 1024 * 1024;
+const ATTACHMENT_CONTENT_TYPES: [&str; 3] = ["application/pdf", "image/jpeg", "image/png"];
 const ATTACHMENT_FILE_REQUIRED: &str = "A document file is required.";
 const SECRET_MINIMUM_LENGTH: usize = 8;
 /// Bounds the input handed to Argon2 from anonymous requests.
@@ -978,6 +979,16 @@ fn nested_operation(
         }
         _ => {}
     }
+    // The HTTP host validates a file before it looks for the transaction it is for.
+    let attachment_body =
+        if operation.method == "POST" && operation.path == "/api/transactions/{id}/attachments" {
+            match attachment_upload(request_body(request)) {
+                Ok(body) => Some(body),
+                Err(errors) => return failures(FORTUNA_STATUS_BAD_REQUEST, errors),
+            }
+        } else {
+            None
+        };
     let parent_resource = resource_for(operation.path);
     let Ok(Some(parent)) = core
         .store
@@ -1017,6 +1028,15 @@ fn nested_operation(
                     .into_iter()
                     .filter(|record| {
                         record[parent_key(parent_resource)].as_str() == Some(&parent_id.to_string())
+                    })
+                    // A list row is the output schema's, which for an attachment has no
+                    // file: only a read of one attachment carries it. The store reads whole
+                    // records, so the content is loaded and dropped here.
+                    .map(|record| {
+                        if child_resource == "attachments" {
+                            return project_payload("AttachmentOutput", &record);
+                        }
+                        record
                     })
                     .collect(),
                 request,
@@ -1062,33 +1082,9 @@ fn nested_operation(
         };
     }
     let child_resource = child_resource(parent_resource, action);
-    let mut body = request_body(request);
+    let mut body = attachment_body.unwrap_or_else(|| request_body(request));
     if !body.is_object() {
         return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_REQUEST);
-    }
-    if child_resource == "attachments" {
-        // The HTTP host's `AttachDocumentCommandValidator`: a file is required and has a size
-        // limit, and the record keeps the size of the file it holds.
-        let size = body
-            .get("content")
-            .and_then(Value::as_str)
-            .filter(|content| !content.is_empty())
-            .map(|content| STANDARD.decode(content).map(|bytes| bytes.len()));
-        match size {
-            None => return failure(FORTUNA_STATUS_BAD_REQUEST, ATTACHMENT_FILE_REQUIRED),
-            Some(Err(_)) => return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_REQUEST),
-            Some(Ok(size)) if size > ATTACHMENT_MAXIMUM_BYTES => {
-                return failure(
-                    FORTUNA_STATUS_BAD_REQUEST,
-                    format!(
-                        "The document exceeds the configured maximum of {ATTACHMENT_MAXIMUM_BYTES} bytes."
-                    ),
-                );
-            }
-            Some(Ok(size)) => {
-                body["sizeInBytes"] = Value::Number(size.into());
-            }
-        }
     }
     body.as_object_mut().expect("object").insert(
         parent_key(parent_resource).to_owned(),
@@ -2196,6 +2192,82 @@ pub(crate) fn success<T: Serialize>(
     message: impl Into<String>,
 ) -> (c_int, String) {
     (status, serialize(&DataOutput::success(data, message)))
+}
+
+/// A refusal that lists every reason, as FluentValidation does over HTTP.
+fn failures(status: c_int, errors: Vec<String>) -> (c_int, String) {
+    (status, serialize(&DataOutput::<Value>::failures(errors)))
+}
+
+/// The HTTP host's `AttachDocumentCommandValidator`, rule by rule and in its order, with its
+/// messages; the record that is kept has the name and type the handler stores and the size of
+/// the file it holds. The allow-list is the server's default.
+fn attachment_upload(body: Value) -> Result<Value, Vec<String>> {
+    let Value::Object(mut fields) = body else {
+        return Err(vec![INVALID_REQUEST.to_owned()]);
+    };
+    let text = |name: &str| {
+        fields
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut errors = Vec::new();
+
+    let encoded = text("content");
+    let content = STANDARD.decode(&encoded).ok();
+    if !encoded.is_empty() && content.is_none() {
+        return Err(vec![INVALID_REQUEST.to_owned()]);
+    }
+    let content = content.unwrap_or_default();
+    if content.is_empty() {
+        errors.push(ATTACHMENT_FILE_REQUIRED.to_owned());
+    } else if content.len() > ATTACHMENT_MAXIMUM_BYTES {
+        errors.push(format!(
+            "The document exceeds the configured maximum of {ATTACHMENT_MAXIMUM_BYTES} bytes."
+        ));
+    }
+
+    // `Path.GetFileName`, as the controller applies it.
+    let name_text = text("fileName");
+    let name = name_text.rsplit('/').next().unwrap_or_default();
+    if name.trim().is_empty() {
+        errors.push("A document file name is required.".to_owned());
+    } else if name.chars().count() > 300 {
+        errors.push("A document file name cannot exceed 300 characters.".to_owned());
+    }
+
+    let content_type = text("contentType").trim().to_lowercase();
+    if !ATTACHMENT_CONTENT_TYPES.contains(&content_type.as_str()) {
+        errors.push(format!(
+            "The document content type is not allowed. Allowed content types: {}.",
+            ATTACHMENT_CONTENT_TYPES.join(", ")
+        ));
+    }
+    if !content.is_empty() {
+        let signature: Option<&[u8]> = match content_type.as_str() {
+            "application/pdf" => Some(b"%PDF-"),
+            "image/jpeg" | "image/jpg" => Some(&[0xFF, 0xD8, 0xFF]),
+            "image/png" => Some(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+            _ => None,
+        };
+        if signature.is_some_and(|signature| !content.starts_with(signature)) {
+            errors
+                .push("The document content does not match its declared content type.".to_owned());
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    fields.insert("fileName".to_owned(), Value::String(name.trim().to_owned()));
+    fields.insert("contentType".to_owned(), Value::String(content_type));
+    fields.insert(
+        "sizeInBytes".to_owned(),
+        Value::Number(content.len().into()),
+    );
+    Ok(Value::Object(fields))
 }
 
 pub(crate) fn failure(status: c_int, error: impl Into<String>) -> (c_int, String) {

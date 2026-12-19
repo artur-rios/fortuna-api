@@ -1549,7 +1549,7 @@ mod tests {
             fortuna_api_transactions_by_id_attachments_post,
             &serde_json::json!({
                 "token":token,"route":{"id":transaction_id},
-                "body":{"fileName":"receipt.txt","contentType":"text/plain","content":"cmVjZWlwdA=="}
+                "body":{"fileName":"receipt.pdf","contentType":"application/pdf","content":"JVBERi0xLjQ="}
             })
             .to_string(),
         );
@@ -1626,8 +1626,8 @@ mod tests {
             fortuna_api_transactions_by_id_attachments_post,
             &serde_json::json!({
                 "token":token,"route":{"id":transaction_id},
-                "body":{"fileName":"receipt.txt","contentType":"text/plain",
-                    "content":STANDARD.encode("native attachment")}
+                "body":{"fileName":"receipt.pdf","contentType":"application/pdf",
+                    "content":STANDARD.encode("%PDF-native attachment")}
             })
             .to_string(),
         );
@@ -1722,7 +1722,7 @@ mod tests {
             .unwrap()
             .read_to_end(&mut attachment_bytes)
             .unwrap();
-        assert_eq!(b"native attachment", attachment_bytes.as_slice());
+        assert_eq!(b"%PDF-native attachment", attachment_bytes.as_slice());
 
         stop();
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
@@ -8599,8 +8599,8 @@ mod tests {
         let attached = call(
             fortuna_api_transactions_by_id_attachments_post,
             &serde_json::json!({"token": token, "route": {"id": receipt_holder},
-                "body": {"fileName": "receipt.txt", "contentType": "text/plain",
-                    "content": "cmVjZWlwdA=="}})
+                "body": {"fileName": "receipt.pdf", "contentType": "application/pdf",
+                    "content": "JVBERi0xLjQ="}})
             .to_string(),
         );
         assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
@@ -8608,7 +8608,7 @@ mod tests {
             "columns": ["attachmentNames"],
             "filters": [{"field": "amount", "operator": "eq", "value": "70"}], "sorts": []});
         assert_eq!(
-            serde_json::json!([{"attachmentNames": "receipt.txt"}]),
+            serde_json::json!([{"attachmentNames": "receipt.pdf"}]),
             tabled(&token, seventy.clone())["data"]["rows"]
         );
         let attachments = serde_json::json!({"recordSet": "attachments",
@@ -10475,7 +10475,7 @@ mod tests {
                 fortuna_api_transactions_by_id_attachments_post,
                 &serde_json::json!({"token": token, "route": {"id": transaction},
                     "body": {"fileName": "a.pdf", "contentType": "application/pdf",
-                        "content": STANDARD.encode(vec![b'x'; size])}})
+                        "content": STANDARD.encode([b"%PDF-".to_vec(), vec![b'x'; size - 5]].concat())}})
                 .to_string(),
             )
         };
@@ -10493,6 +10493,129 @@ mod tests {
             body_of(&too_large)["errors"][0]
         );
         assert_eq!(FORTUNA_STATUS_CREATED, at_limit.status);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_an_invalid_attachment_when_attached_then_400_lists_the_servers_errors_before_the_transaction_is_looked_up()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let attach = |transaction: &str, body: Value| {
+            let response = call(
+                fortuna_api_transactions_by_id_attachments_post,
+                &serde_json::json!({"token": token, "route": {"id": transaction}, "body": body})
+                    .to_string(),
+            );
+            let errors = body_of(&response)["errors"].clone();
+            (response.status, errors)
+        };
+        let missing = Uuid::new_v4().to_string();
+
+        let renamed = attach(
+            &missing,
+            serde_json::json!({"fileName": "a.pdf", "contentType": "application/pdf",
+                "content": STANDARD.encode(b"not a pdf")}),
+        );
+        let everything = attach(
+            &missing,
+            serde_json::json!({"fileName": " ", "contentType": "text/plain",
+                "content": ""}),
+        );
+        let long_name = attach(
+            &missing,
+            serde_json::json!({"fileName": "n".repeat(301), "contentType": "image/png",
+                "content": STANDARD.encode([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])}),
+        );
+
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!([
+                    "The document content does not match its declared content type."
+                ])
+            ),
+            renamed
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!([
+                    "A document file is required.",
+                    "A document file name is required.",
+                    "The document content type is not allowed. Allowed content types: application/pdf, image/jpeg, image/png."
+                ])
+            ),
+            everything
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!(["A document file name cannot exceed 300 characters."])
+            ),
+            long_name
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_valid_attachment_when_attached_then_its_name_and_type_are_stored_as_the_server_stores_them()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = account_in(&token, "Wallet", "BRL", "0");
+        let transaction = expense(&token, &account, &test_category(&token), "5", "2026-03-03");
+
+        let attached = call(
+            fortuna_api_transactions_by_id_attachments_post,
+            &serde_json::json!({"token": token, "route": {"id": transaction},
+                "body": {"fileName": "  C:/docs/Receipt.PDF ", "contentType": " Application/PDF ",
+                    "content": STANDARD.encode(b"%PDF-1")}})
+            .to_string(),
+        );
+
+        assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
+        assert_eq!("Receipt.PDF", body_of(&attached)["data"]["fileName"]);
+        assert_eq!("application/pdf", body_of(&attached)["data"]["contentType"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_attachments_when_listed_then_rows_carry_the_output_fields_and_no_content() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = account_in(&token, "Wallet", "BRL", "0");
+        let transaction = expense(&token, &account, &test_category(&token), "5", "2026-03-03");
+        let attached = call(
+            fortuna_api_transactions_by_id_attachments_post,
+            &serde_json::json!({"token": token, "route": {"id": transaction},
+                "body": {"fileName": "a.pdf", "contentType": "application/pdf",
+                    "content": STANDARD.encode(b"%PDF-1")}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
+
+        let listed = call(
+            fortuna_api_transactions_by_id_attachments_get,
+            &routed(&token, &transaction),
+        );
+
+        assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+        let row = &body_of(&listed)["data"][0];
+        assert!(row.get("content").is_none(), "{row}");
+        assert_eq!("a.pdf", row["fileName"]);
+        assert_eq!("application/pdf", row["contentType"]);
+        assert_eq!(6, row["sizeInBytes"]);
+        assert_eq!(body_of(&attached)["data"]["id"], row["id"]);
         stop();
         let _ = std::fs::remove_file(path);
     }

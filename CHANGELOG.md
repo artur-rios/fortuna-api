@@ -9,9 +9,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- The native core (offline mode) holds an attachment to the server's own limit: a file over 10 MB (`FORTUNA_UPLOAD_MAX_BYTES`'s
-  default) or none is refused with the server's message, and the record keeps `sizeInBytes`, so the client lists and
-  downloads local attachments as it does the server's.
 - `GET /api/local-accounts/status` answers, without a session, whether this installation has its desktop local
   account (`{"exists": true}`), so a client offers sign-in or creation (FR-ID-57, #308). It names no account, and
   like every local-account route it answers `404` where local accounts are off. The native core exports it as
@@ -81,6 +78,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- The native core (offline mode) holds an attachment to the server's own rules, so what it keeps can be
+  replayed to the server: a file of at most 10 MB (`FORTUNA_UPLOAD_MAX_BYTES`'s default) whose content matches
+  its declared type (`application/pdf`, `image/jpeg` or `image/png`) and a name of at most 300 characters are
+  accepted, and a refusal lists every reason with the server's messages, before the transaction is looked up.
+  The record keeps `sizeInBytes`, the file name without its path and the type in lower case, and the list of a
+  transaction's attachments no longer carries each file's `content`.
 - The requirements now make local mode, the native core's in-process mode, the default everywhere the core is
   carried: Windows x64, Linux x64, and Android arm64-v8a and x86_64 (NFR-29, NFR-34, IR-25). The web follows later.
 
