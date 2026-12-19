@@ -10428,4 +10428,72 @@ mod tests {
         stop();
         let _ = std::fs::remove_file(path);
     }
+    #[test]
+    fn given_an_attachment_when_read_then_it_carries_its_name_type_and_content() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = account_in(&token, "Wallet", "BRL", "0");
+        let transaction = expense(&token, &account, &test_category(&token), "5", "2026-03-03");
+        let attached = call(
+            fortuna_api_transactions_by_id_attachments_post,
+            &serde_json::json!({"token": token, "route": {"id": transaction},
+                "body": {"fileName": "a.pdf", "contentType": "application/pdf",
+                    "content": STANDARD.encode(b"%PDF-1.4 body")}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
+        let id = body_of(&attached)["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(13, body_of(&attached)["data"]["sizeInBytes"]);
+
+        let read = call(fortuna_api_attachments_by_id_get, &routed(&token, &id));
+
+        assert_eq!(FORTUNA_STATUS_OK, read.status, "{}", read.body);
+        let data = &body_of(&read)["data"];
+        assert_eq!("a.pdf", data["fileName"]);
+        assert_eq!("application/pdf", data["contentType"]);
+        assert_eq!(STANDARD.encode(b"%PDF-1.4 body"), data["content"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_an_attachment_over_the_size_limit_when_attached_then_it_is_refused_as_the_server_does()
+    {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = account_in(&token, "Wallet", "BRL", "0");
+        let transaction = expense(&token, &account, &test_category(&token), "5", "2026-03-03");
+        let attach = |size: usize| {
+            call(
+                fortuna_api_transactions_by_id_attachments_post,
+                &serde_json::json!({"token": token, "route": {"id": transaction},
+                    "body": {"fileName": "a.pdf", "contentType": "application/pdf",
+                        "content": STANDARD.encode(vec![b'x'; size])}})
+                .to_string(),
+            )
+        };
+
+        let too_large = attach(10 * 1024 * 1024 + 1);
+        let at_limit = attach(10 * 1024 * 1024);
+
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, too_large.status,
+            "{}",
+            too_large.body
+        );
+        assert_eq!(
+            "The document exceeds the configured maximum of 10485760 bytes.",
+            body_of(&too_large)["errors"][0]
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, at_limit.status);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
 }

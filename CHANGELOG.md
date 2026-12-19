@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- The native core (offline mode) holds an attachment to the server's own limit: a file over 10 MB (`FORTUNA_UPLOAD_MAX_BYTES`'s
+  default) or none is refused with the server's message, and the record keeps `sizeInBytes`, so the client lists and
+  downloads local attachments as it does the server's.
 - `GET /api/local-accounts/status` answers, without a session, whether this installation has its desktop local
   account (`{"exists": true}`), so a client offers sign-in or creation (FR-ID-57, #308). It names no account, and
   like every local-account route it answers `404` where local accounts are off. The native core exports it as

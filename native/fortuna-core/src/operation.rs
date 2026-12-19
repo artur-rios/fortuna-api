@@ -50,6 +50,9 @@ const INVALID_RECOVERY_CODE: &str = "The recovery code is invalid or has already
 const LOCAL_ACCOUNT_EXISTS: &str = "A local account already exists on this installation.";
 /// Mirrors `LocalAccountInputLimits` in the HTTP host. Lengths count characters, not bytes.
 const NAME_MAXIMUM_LENGTH: usize = 200;
+/// `FORTUNA_UPLOAD_MAX_BYTES`'s default, the limit of an attachment's file.
+const ATTACHMENT_MAXIMUM_BYTES: usize = 10 * 1024 * 1024;
+const ATTACHMENT_FILE_REQUIRED: &str = "A document file is required.";
 const SECRET_MINIMUM_LENGTH: usize = 8;
 /// Bounds the input handed to Argon2 from anonymous requests.
 const SECRET_MAXIMUM_LENGTH: usize = 1024;
@@ -1062,6 +1065,30 @@ fn nested_operation(
     let mut body = request_body(request);
     if !body.is_object() {
         return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_REQUEST);
+    }
+    if child_resource == "attachments" {
+        // The HTTP host's `AttachDocumentCommandValidator`: a file is required and has a size
+        // limit, and the record keeps the size of the file it holds.
+        let size = body
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|content| !content.is_empty())
+            .map(|content| STANDARD.decode(content).map(|bytes| bytes.len()));
+        match size {
+            None => return failure(FORTUNA_STATUS_BAD_REQUEST, ATTACHMENT_FILE_REQUIRED),
+            Some(Err(_)) => return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_REQUEST),
+            Some(Ok(size)) if size > ATTACHMENT_MAXIMUM_BYTES => {
+                return failure(
+                    FORTUNA_STATUS_BAD_REQUEST,
+                    format!(
+                        "The document exceeds the configured maximum of {ATTACHMENT_MAXIMUM_BYTES} bytes."
+                    ),
+                );
+            }
+            Some(Ok(size)) => {
+                body["sizeInBytes"] = Value::Number(size.into());
+            }
+        }
     }
     body.as_object_mut().expect("object").insert(
         parent_key(parent_resource).to_owned(),
