@@ -4,7 +4,7 @@ using ArturRios.Fortuna.Shared.Pagination;
 namespace ArturRios.Fortuna.Shared.Billing;
 
 /// <summary>
-///     One row of the administrator's user list (FR-BL-22): who the user is and what plan they hold, and nothing
+///     One row of the administrator's user list (FR-BL-23): who the user is and what plan they hold, and nothing
 ///     financial. A user who never held a plan has no <see cref="Source" />.
 /// </summary>
 public sealed record UserListing(
@@ -18,7 +18,7 @@ public sealed record UserListing(
     DateTimeOffset? EndsAt,
     DateTimeOffset? DataDeletesAt);
 
-/// <summary>The users as the administrator sees them, .</summary>
+/// <summary>The users as the administrator sees them.</summary>
 public interface IBillingUsers
 {
     /// <summary>The profile with this public id, or null.</summary>

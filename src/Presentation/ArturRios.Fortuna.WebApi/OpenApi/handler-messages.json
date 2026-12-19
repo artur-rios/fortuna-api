@@ -3192,6 +3192,7 @@
       "Statuses"
     ],
     "messages": [
+      "BillingMessages.PaymentsDisabled",
       "BillingMessages.UsersInvalidPageNumber",
       "BillingMessages.UsersInvalidPageSize",
       "BillingMessages.UsersListed"

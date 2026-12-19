@@ -14,7 +14,7 @@ public sealed class UserSummaryOutput : QueryOutput
 
     public DateTimeOffset CreatedAt { get; set; }
 
-    /// <summary>None when payments are off or the user never held a plan.</summary>
+    /// <summary>None when the user never held a plan.</summary>
     public SubscriptionSummary? Subscription { get; set; }
 }
 

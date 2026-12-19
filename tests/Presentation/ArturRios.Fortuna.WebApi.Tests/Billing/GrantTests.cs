@@ -16,7 +16,7 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace ArturRios.Fortuna.WebApi.Tests.Billing;
 
-/// <summary>The administrator's user list and plan grants (UC-90, FR-BL-19, FR-BL-22, FR-BL-23).</summary>
+/// <summary>The administrator's user list and plan grants (UC-90, FR-BL-19, FR-BL-23).</summary>
 [Collection("Billing")]
 public sealed class GrantTests : IAsyncLifetime
 {
@@ -116,8 +116,9 @@ public sealed class GrantTests : IAsyncLifetime
     }
 
     [FunctionalFact]
-    public async Task GivenPaymentsOff_WhenUsersListed_ThenListedWithoutSubscriptions()
+    public async Task GivenPaymentsOff_WhenUsersListed_Then404()
     {
+        // SRD §5.11 and UC-90's precondition: with payments off the list is no route, so no instance lists people.
         await using var factory = BillingTestHost.Start(database, settings: Off());
         var user = await SeedUserAsync(factory, "a@example.test", "A");
         await SeedSubscriptionAsync(factory, user.Id, subscription =>
@@ -126,11 +127,8 @@ public sealed class GrantTests : IAsyncLifetime
 
         var response = await client.GetAsync("/api/users");
 
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var row = Assert.Single(
-            JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.GetProperty("data").EnumerateArray(),
-            item => item.GetProperty("email").GetString() == "a@example.test");
-        Assert.True(!row.TryGetProperty("subscription", out var none) || none.ValueKind == JsonValueKind.Null);
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.DoesNotContain("a@example.test", await response.Content.ReadAsStringAsync());
     }
 
     [FunctionalFact]

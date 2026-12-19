@@ -42044,6 +42044,21 @@
             },
             "description": "Forbidden. The caller's role is not one the operation admits."
           },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserSummaryOutputPaginatedOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserSummaryOutputPaginatedOutput"
+                }
+              }
+            },
+            "description": "Not Found. The handler refused the request with a message the controller's status map answers with this status."
+          },
           "408": {
             "description": "Request Timeout. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
           },
