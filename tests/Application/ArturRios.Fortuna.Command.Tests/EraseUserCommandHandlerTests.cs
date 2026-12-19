@@ -2,14 +2,17 @@ using ArturRios.Fortuna.Command.Handlers;
 using ArturRios.Fortuna.Command.Input;
 using ArturRios.Fortuna.Command.Input.Validation;
 using ArturRios.Fortuna.Command.Output;
+using ArturRios.Fortuna.Command.Tests.Billing;
+using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Domain.Security;
 using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.Shared.Pagination;
 using ArturRios.Fortuna.Shared.Security;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Mediator.Command.Interfaces;
 using ArturRios.Util.Test.Attributes;
-using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Logging;
 
 namespace ArturRios.Fortuna.Command.Tests;
 
@@ -176,6 +179,51 @@ public sealed class EraseUserCommandHandlerTests
         });
     }
 
+    [UnitFact]
+    public async Task GivenPaymentsOffAndLivePaidSubscription_WhenErased_ThenWarningNamesItForTheOwner()
+    {
+        var users = new StubBillingUsers();
+        users.Profiles[UserId] = new BillingProfile(9, UserId, null);
+        var subscriptions = new StubSubscriptionStore();
+        subscriptions.Paid(9, Plan.Sync, SubscriptionState.Active);
+        var logger = new RecordingLogger<EraseUserCommandHandler>();
+
+        var result = await Handler(
+                new RequestActor(ExternalSubject, (int)HeimdallRoles.User, null, []),
+                new StubProfiles(Profile()),
+                new StubErasureStore(Result()),
+                billingUsers: users,
+                subscriptions: subscriptions,
+                logger: logger)
+            .HandleAsync(ConfirmedSelf());
+
+        Assert.True(result.Success);
+        var warning = Assert.Single(logger.Lines, line => line.Level == LogLevel.Warning);
+        Assert.Contains("sub_9", warning.Text);
+    }
+
+    [UnitFact]
+    public async Task GivenPaymentsOffAndGrantOrEnded_WhenErased_ThenNoWarning()
+    {
+        var users = new StubBillingUsers();
+        users.Profiles[UserId] = new BillingProfile(9, UserId, null);
+        var subscriptions = new StubSubscriptionStore();
+        subscriptions.Paid(9, Plan.Sync, SubscriptionState.Active).End(Now, 30);
+        var logger = new RecordingLogger<EraseUserCommandHandler>();
+
+        var result = await Handler(
+                new RequestActor(ExternalSubject, (int)HeimdallRoles.User, null, []),
+                new StubProfiles(Profile()),
+                new StubErasureStore(Result()),
+                billingUsers: users,
+                subscriptions: subscriptions,
+                logger: logger)
+            .HandleAsync(ConfirmedSelf());
+
+        Assert.True(result.Success);
+        Assert.DoesNotContain(logger.Lines, line => line.Level >= LogLevel.Warning);
+    }
+
     private static EraseUserCommand ConfirmedSelf() => new()
     {
         Confirmation = "ERASE",
@@ -207,20 +255,35 @@ public sealed class EraseUserCommandHandlerTests
         RequestActor actor,
         StubProfiles profiles,
         StubErasureStore store,
-        StubProvisionedProfiles? provisioned = null) => new EraseUserCommandHandler(
+        StubProvisionedProfiles? provisioned = null,
+        StubBillingUsers? billingUsers = null,
+        StubSubscriptionStore? subscriptions = null,
+        ILogger<EraseUserCommandHandler>? logger = null) => new EraseUserCommandHandler(
         new StubActor(actor),
         profiles,
         new CurrentProfileResolver(new StubActor(actor), profiles),
         store,
         provisioned ?? new StubProvisionedProfiles(),
-        // Payments off: none of the billing collaborators is touched (the functional ErasureBillingTests cover them on).
+        // Payments off: Moneta and the effects are never touched (the functional ErasureBillingTests cover them on);
+        // the subscription is only read, to warn of a live paid one left billing.
         BillingOptions.Disabled,
+        billingUsers ?? new StubBillingUsers(),
+        subscriptions ?? new StubSubscriptionStore(),
         null!,
-        null!,
-        null!,
-        null!,
+        new RecordingEffects(),
         new FixedTimeProvider(Now),
-        NullLogger<EraseUserCommandHandler>.Instance).Validated(new EraseUserCommandValidator());
+        logger ?? new RecordingLogger<EraseUserCommandHandler>()).Validated(new EraseUserCommandValidator());
+
+    private sealed class StubBillingUsers : IBillingUsers
+    {
+        public Dictionary<Guid, BillingProfile> Profiles { get; } = [];
+
+        public Task<BillingProfile?> FindByPublicIdAsync(Guid publicId, CancellationToken cancellationToken) =>
+            Task.FromResult(Profiles.GetValueOrDefault(publicId));
+
+        public Task<ReadPage<UserListing>> ListAsync(PageRequest page, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+    }
 
     private sealed class StubActor(RequestActor actor) : IRequestActorAccessor
     {

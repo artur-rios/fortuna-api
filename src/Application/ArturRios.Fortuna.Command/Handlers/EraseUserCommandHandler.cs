@@ -1,6 +1,7 @@
 using ArturRios.Billing;
 using ArturRios.Fortuna.Command.Input;
 using ArturRios.Fortuna.Command.Output;
+using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Domain.Security;
 using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Messages;
@@ -53,6 +54,7 @@ public sealed class EraseUserCommandHandler(
         // FR-BL-20: with payments on, a live paid subscription is cancelled at Moneta now, before anything is erased,
         // so a person who is erased is never billed again; Moneta unavailable stops the erasure. The user's Pluggy
         // items are queued by the erasure itself, inside its transaction (the queue holds no reference to the user).
+        string? leftBilling = null;
         if (billing.PaymentsEnabled)
         {
             var refusal = await CancelPaidSubscriptionAsync(target.Id, cancellationToken);
@@ -60,6 +62,11 @@ public sealed class EraseUserCommandHandler(
             {
                 return DataOutput<EraseUserCommandOutput?>.New.WithError(refusal);
             }
+        }
+        else
+        {
+            // Payments switched off after being on: Moneta may still bill a live paid subscription the erasure drops.
+            leftBilling = (await LivePaidSubscriptionAsync(target.Id, cancellationToken))?.ProviderSubscriptionId;
         }
 
         var result = await erasure.EraseAsync(
@@ -71,6 +78,14 @@ public sealed class EraseUserCommandHandler(
         {
             return DataOutput<EraseUserCommandOutput?>.New.WithError(
                 UserErasureMessages.UserNotFound);
+        }
+
+        if (leftBilling is not null)
+        {
+            logger.LogWarning(
+                "An erased profile held the live paid subscription {SubscriptionId}, and payments are off: cancel it " +
+                "at Moneta by hand, or it goes on billing.",
+                leftBilling);
         }
 
         if (target.ExternalSubject is { } externalSubject)
@@ -92,14 +107,7 @@ public sealed class EraseUserCommandHandler(
     /// <summary>The refusal that stops the erasure, or null when no live paid subscription is left to cancel.</summary>
     private async Task<string?> CancelPaidSubscriptionAsync(Guid publicId, CancellationToken cancellationToken)
     {
-        var profile = await billingUsers.FindByPublicIdAsync(publicId, cancellationToken);
-        if (profile is null)
-        {
-            return null;
-        }
-
-        var subscription = await subscriptions.FindByUserAsync(profile.UserId, cancellationToken);
-        if (subscription is not { IsLivePaid: true, ProviderSubscriptionId: { } subscriptionId })
+        if (await LivePaidSubscriptionAsync(publicId, cancellationToken) is not { ProviderSubscriptionId: { } subscriptionId })
         {
             return null;
         }
@@ -128,6 +136,19 @@ public sealed class EraseUserCommandHandler(
         SubscriptionBilling.LogFailure(logger, "an erasure's cancellation", cancelled);
 
         return BillingMessages.BillingUnavailable;
+    }
+
+    /// <summary>The profile's live paid subscription, or null; only the database is read.</summary>
+    private async Task<Subscription?> LivePaidSubscriptionAsync(
+        Guid publicId,
+        CancellationToken cancellationToken)
+    {
+        var profile = await billingUsers.FindByPublicIdAsync(publicId, cancellationToken);
+        var subscription = profile is null
+            ? null
+            : await subscriptions.FindByUserAsync(profile.UserId, cancellationToken);
+
+        return subscription is { IsLivePaid: true, ProviderSubscriptionId: not null } ? subscription : null;
     }
 
     /// <summary>Tries each queued Pluggy deletion once; what fails stays queued for the daily run.</summary>
