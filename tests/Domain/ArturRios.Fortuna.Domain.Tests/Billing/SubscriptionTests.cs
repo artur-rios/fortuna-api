@@ -314,4 +314,85 @@ public sealed class SubscriptionTests
         Assert.Null(subscription.DataDeletedAt);
         Assert.Equal(T0.AddDays(80), subscription.DataDeletesAt);
     }
+    [UnitFact]
+    public void GivenLivePaidA_WhenLiveSnapshotForB_ThenAIsHeldAndNothingChanges()
+    {
+        var subscription = Paid(Plan.SyncOpenFinance);
+        var updatedAt = subscription.UpdatedAt;
+        var rival = Snapshot(plan: Plan.Sync) with { SubscriptionId = "sub_B", CustomerId = "cus_B" };
+
+        var isRival = subscription.IsRivalOf(rival);
+        var change = subscription.Apply(rival, T0.AddDays(1), T0.AddDays(1), 30);
+
+        Assert.True(isRival);
+        Assert.Equal(SubscriptionChange.None, change);
+        Assert.Equal("sub_1", subscription.ProviderSubscriptionId);
+        Assert.Equal("cus_1", subscription.ProviderCustomerId);
+        Assert.Equal(Plan.SyncOpenFinance, subscription.Plan);
+        Assert.Equal(T0, subscription.LastEventAt);
+        Assert.Equal(updatedAt, subscription.UpdatedAt);
+    }
+
+    [UnitFact]
+    public void GivenRivalBRefused_WhenEndedSnapshotForB_ThenNothingChanges()
+    {
+        var subscription = Paid();
+        subscription.Apply(Snapshot() with { SubscriptionId = "sub_B" }, T0.AddDays(1), T0.AddDays(1), 30);
+
+        var change = subscription.Apply(
+            Snapshot(SubscriptionState.Ended) with { SubscriptionId = "sub_B" }, T0.AddDays(2), T0.AddDays(2), 30);
+
+        Assert.Equal(SubscriptionChange.None, change);
+        Assert.Equal("sub_1", subscription.ProviderSubscriptionId);
+        Assert.Equal(SubscriptionState.Active, subscription.State);
+        Assert.Null(subscription.DataDeletesAt);
+    }
+
+    [UnitFact]
+    public void GivenRivalBRefused_WhenEndedSnapshotForA_ThenAEnds()
+    {
+        var subscription = Paid();
+        subscription.Apply(Snapshot() with { SubscriptionId = "sub_B" }, T0.AddDays(1), T0.AddDays(1), 30);
+
+        var change = subscription.Apply(Snapshot(SubscriptionState.Ended), T0.AddDays(2), T0.AddDays(2), 30);
+
+        Assert.True(change.Ended);
+        Assert.Equal("sub_1", subscription.ProviderSubscriptionId);
+        Assert.Equal(SubscriptionState.Ended, subscription.State);
+        Assert.Equal(T0.AddDays(32), subscription.DataDeletesAt);
+    }
+
+    [UnitFact]
+    public void GivenHeldEndedAtProvider_WhenLiveSnapshotForB_ThenBReplacesA()
+    {
+        var subscription = Paid(Plan.SyncOpenFinance);
+        var rival = Snapshot(plan: Plan.Sync) with { SubscriptionId = "sub_B", CustomerId = "cus_B" };
+
+        var change = subscription.Apply(rival, T0.AddDays(1), T0.AddDays(1), 30, heldEndedAtProvider: true);
+
+        Assert.True(change.Changed);
+        Assert.True(change.LostOpenFinance);
+        Assert.Equal("sub_B", subscription.ProviderSubscriptionId);
+        Assert.Equal("cus_B", subscription.ProviderCustomerId);
+        Assert.Equal(Plan.Sync, subscription.Plan);
+        Assert.True(subscription.IsLivePaid);
+    }
+
+    [UnitFact]
+    public void GivenGrantEndedOrSameSubscription_WhenLiveSnapshot_ThenNoRival()
+    {
+        var grant = Subscription.ForUser(1);
+        grant.Grant(Plan.Sync, null, T0);
+        var ended = Paid();
+        ended.Apply(Snapshot(SubscriptionState.Ended), T0.AddDays(1), T0.AddDays(1), 30);
+        var paid = Paid();
+        var other = Snapshot() with { SubscriptionId = "sub_B" };
+
+        Assert.False(grant.IsRivalOf(other));
+        Assert.False(ended.IsRivalOf(other));
+        Assert.False(Subscription.ForUser(1).IsRivalOf(other));
+        Assert.False(paid.IsRivalOf(Snapshot(SubscriptionState.PastDue)));
+        Assert.False(paid.IsRivalOf(Snapshot(SubscriptionState.Ended) with { SubscriptionId = "sub_B" }));
+        Assert.False(paid.IsRivalOf(Snapshot(null) with { SubscriptionId = "sub_B" }));
+    }
 }

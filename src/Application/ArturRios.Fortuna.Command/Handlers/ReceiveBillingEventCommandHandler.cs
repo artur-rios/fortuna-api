@@ -16,7 +16,19 @@ namespace ArturRios.Fortuna.Command.Handlers;
 ///     Every authentic event is answered 200, applied or not, so the provider stops resending it.
 /// </summary>
 /// <remarks>
-///     Neither the body, the headers nor a signature is ever logged: only the provider, the event's id and type.
+///     <para>
+///         Neither the body, the headers nor a signature is ever logged: only the provider, the event's id and type,
+///         and the provider's subscription ids.
+///     </para>
+///     <para>
+///         A live event for a second paid subscription while one is live (two checkouts paid before the first event
+///         landed) never replaces the one held: <see cref="Subscription.Apply" /> refuses it, and this handler logs it
+///         at Error so the owner refunds or cancels the newcomer at the provider; it never cancels it itself. Only when
+///         the provider says the one held is cancelled (its end event was missed) does the newcomer replace it. The
+///         domain keeps the rule, since it is the subscription's invariant; asking the provider is this handler's,
+///         because the domain calls nothing. The question is asked inside the ledger's transaction, and only for a
+///         rival, which is rare.
+///     </para>
 /// </remarks>
 public sealed class ReceiveBillingEventCommandHandler(
     BillingOptions billing,
@@ -90,16 +102,33 @@ public sealed class ReceiveBillingEventCommandHandler(
         var snapshot = BillingStateMapping.ToSnapshot(providerSubscription);
         long userId = 0;
         var change = SubscriptionChange.None;
+        string? heldRival = null;
+        var heldAnswers = new Dictionary<string, BillingResult<SubscriptionCancellationStates>>(StringComparer.Ordinal);
         var outcome = await ledger.RecordAsync(
             provider,
             providerEvent,
-            subscription =>
+            async subscription =>
             {
                 // The ledger may run this twice, on a fresh read each time: the last run is what was saved.
                 userId = subscription.UserId;
-                change = subscription.Apply(snapshot, providerEvent.OccurredAt, now, billing.RetentionDays);
+                heldRival = null;
+                var heldEnded = false;
+                if (snapshot.Plan is not null && subscription.IsRivalOf(snapshot))
+                {
+                    heldRival = subscription.ProviderSubscriptionId!;
+                    if (!heldAnswers.TryGetValue(heldRival, out var answer))
+                    {
+                        answer = await billingProvider.GetSubscriptionStateAsync(heldRival, cancellationToken);
+                        heldAnswers[heldRival] = answer;
+                    }
 
-                return Task.FromResult(change);
+                    heldEnded = answer is { Outcome: BillingOutcomes.Ok, Value: SubscriptionCancellationStates.Canceled };
+                }
+
+                change = subscription.Apply(
+                    snapshot, providerEvent.OccurredAt, now, billing.RetentionDays, heldEnded);
+
+                return change;
             },
             cancellationToken);
 
@@ -124,6 +153,24 @@ public sealed class ReceiveBillingEventCommandHandler(
                     provider, providerEvent.EventId, providerEvent.EventType);
 
                 return false;
+            case LedgerOutcome.NotApplied when heldRival is not null:
+                logger.LogError(
+                    "A {Provider} event {EventId} ({EventType}) is about subscription {NewSubscriptionId}, while the " +
+                    "profile's paid subscription {HeldSubscriptionId} is live: the one held is kept and the new one is " +
+                    "not applied. Refund or cancel {NewSubscriptionId} at the provider ({HeldState}).",
+                    provider, providerEvent.EventId, providerEvent.EventType, providerSubscription.Id, heldRival,
+                    providerSubscription.Id, HeldState(heldAnswers[heldRival]));
+
+                return false;
+            case LedgerOutcome.NotApplied when snapshot.Plan is null &&
+                                               snapshot.State is { } state && state != SubscriptionState.Ended:
+                // A paying customer's live subscription on a price FORTUNA_MONETA_PRICE_IDS does not map (M10).
+                logger.LogError(
+                    "A {Provider} event {EventId} ({EventType}) for a Fortuna profile is live in state {State}, but its " +
+                    "price maps to no plan: not applied. Check FORTUNA_MONETA_PRICE_IDS.",
+                    provider, providerEvent.EventId, providerEvent.EventType, providerSubscription.RawStatus);
+
+                return false;
             case LedgerOutcome.NotApplied:
                 logger.LogInformation(
                     "A {Provider} event {EventId} ({EventType}) in state {State} was recorded, not applied.",
@@ -132,10 +179,25 @@ public sealed class ReceiveBillingEventCommandHandler(
                 return false;
         }
 
+        if (heldRival is not null)
+        {
+            logger.LogWarning(
+                "A {Provider} event {EventId} ({EventType}) replaced subscription {HeldSubscriptionId} with " +
+                "{NewSubscriptionId}: the provider says the one held was cancelled, and its end event was missed.",
+                provider, providerEvent.EventId, providerEvent.EventType, heldRival, providerSubscription.Id);
+        }
+
         await RunEffectsAsync(userId, change, provider, providerEvent, cancellationToken);
 
         return true;
     }
+
+    private static string HeldState(BillingResult<SubscriptionCancellationStates> answer) => answer.Outcome switch
+    {
+        BillingOutcomes.Ok => "the provider says the one held is not cancelled",
+        BillingOutcomes.Rejected => $"the provider refused to say whether the one held is cancelled: {answer.ErrorCode}",
+        _ => "the provider could not be asked whether the one held is cancelled"
+    };
 
     /// <summary>
     ///     The change is committed, and a redelivery would only be a duplicate that runs nothing: an effect that fails

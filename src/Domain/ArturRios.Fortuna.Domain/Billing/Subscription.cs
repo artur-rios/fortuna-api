@@ -61,13 +61,24 @@ public sealed class Subscription
 
     /// <summary>
     /// Applies Moneta's view of the subscription. A snapshot with no state, or one older than the last
-    /// applied event, changes nothing; one with an equal time applies (the ledger deduplicates).
+    /// applied event, changes nothing; one with an equal time applies (the ledger deduplicates). A live
+    /// snapshot of another subscription while a paid one is live (<see cref="IsRivalOf" />) changes nothing
+    /// either, unless <paramref name="heldEndedAtProvider" /> says Moneta already ended the one held.
     /// </summary>
+    /// <param name="snapshot">Moneta's view of one subscription.</param>
+    /// <param name="occurredAt">When Moneta's event occurred.</param>
+    /// <param name="now">The time of the change.</param>
+    /// <param name="retentionDays">How long the server data is kept after an end.</param>
+    /// <param name="heldEndedAtProvider">
+    /// Moneta answered that the paid subscription held is cancelled (its end event was missed), so a rival
+    /// may replace it.
+    /// </param>
     public SubscriptionChange Apply(
         SubscriptionSnapshot snapshot,
         DateTimeOffset occurredAt,
         DateTimeOffset now,
-        int retentionDays)
+        int retentionDays,
+        bool heldEndedAtProvider = false)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         if (snapshot.State is not { } state || !Enum.IsDefined(state))
@@ -77,6 +88,13 @@ public sealed class Subscription
 
         if (LastEventAt is { } last && occurredAt < last)
         {
+            return SubscriptionChange.None;
+        }
+
+        if (!heldEndedAtProvider && IsRivalOf(snapshot))
+        {
+            // A second paid subscription (two checkouts paid before the first event landed): the one held
+            // stays, and the caller reports the newcomer so it can be refunded or cancelled at Moneta.
             return SubscriptionChange.None;
         }
 
@@ -137,6 +155,19 @@ public sealed class Subscription
         }
 
         return new SubscriptionChange(changed, hadOpenFinance && !IncludesOpenFinance, ended, resumed);
+    }
+
+    /// <summary>
+    /// Whether the snapshot is another paid subscription, in a live state, while the paid one held is live:
+    /// Fortuna holds one subscription per profile, so it is never replaced by a second one Moneta bills too.
+    /// </summary>
+    public bool IsRivalOf(SubscriptionSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        return IsLivePaid &&
+               snapshot.State is { } state && Enum.IsDefined(state) && state != SubscriptionState.Ended &&
+               ProviderSubscriptionId != snapshot.SubscriptionId?.Trim();
     }
 
     /// <summary>Grants a plan until a date (or without end). Refused while a paid subscription is live.</summary>
