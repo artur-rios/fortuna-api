@@ -2857,7 +2857,7 @@ The answer may be cached by a client or a proxy for five minutes. It names no Mo
 | AF-02 | The profile holds a grant | The checkout is allowed; the paid subscription replaces the grant when Moneta reports it (UC-89) |
 | AF-03 | The profile's subscription has ended and its data is not yet deleted | The checkout is allowed; once paid, the server admits the user again and the deletion is cancelled (UC-89 AF-05) |
 | AF-04 | An unknown plan or period | `400 Bad Request` |
-| AF-05 | The profile holds no email address yet (it has not signed in through Fortuna since billing was released) | `409 Conflict`, code `email-unknown`: the client signs the user in again |
+| AF-05 | The profile holds no email address yet and Heimdall cannot be reached to read it | `503 Service Unavailable`, code `billing-unavailable` |
 | AF-06 | The caller is the local account, or an instance administrator | `403 Forbidden`: only a Heimdall user of Fortuna's scope subscribes |
 | AF-07 | Moneta cannot be reached or refuses the request | `503 Service Unavailable`, code `billing-unavailable` |
 | AF-08 | Payments are disabled | `404 Not Found` |

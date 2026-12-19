@@ -475,7 +475,7 @@ payments. The plans are defined in §4.13.1 and the subscription states in §4.1
 | FR-BL-18 | The system shall, once a day, end the grants past their end, read back from Moneta every paid subscription that is cancelled, past due or suspended and still not ended a day after its period end, ending it when Moneta answers that it has ended, and delete the data of the subscriptions whose deletion date has passed; a missed day is caught up by the next run and a run repeated the same day changes nothing |
 | FR-BL-19 | The system shall let only the installation administrator grant a user a plan without payment, until a date or with no end, and remove a grant; a grant is refused while the user's paid subscription is live |
 | FR-BL-20 | The system shall cancel a user's live paid subscription at Moneta at once when the user's account is erased (UC-78) |
-| FR-BL-21 | The system shall keep, on the user's profile, the email address of the person's Heimdall identity, learnt when they sign in through Fortuna, and use it only for the checkout's customer address and the emails of FR-BL-17 |
+| FR-BL-21 | The system shall keep, on the user's profile, the email address of the person's Heimdall identity, read from Heimdall's record of the person with their own token on their first request once payments are enabled, and use it only for the checkout's customer address and the emails of FR-BL-17 |
 | FR-BL-22 | The system shall answer `503 Service Unavailable` with the code `billing-unavailable` when Moneta cannot be reached for a checkout, a plan change, a cancellation or a customer-area link, and change nothing |
 | FR-BL-23 | The system shall list the instance's user profiles to the installation administrator, paged, with each one's public identifier, display name, email address, creation date and subscription (source, plan, state, end and deletion date), and nothing of their financial data |
 
@@ -563,7 +563,7 @@ erDiagram
 | PublicId | `uuid` | Required, unique | External identifier. |
 | ExternalSubject | `text` | Unique, nullable | The Heimdall subject claim this profile was provisioned from. Null for a local-account-only profile. |
 | DisplayName | `varchar(200)` | Required | Shown in the client; sourced from the token on provisioning. |
-| Email | `varchar(320)` | Nullable | The Heimdall identity's address, learnt at sign-in through Fortuna; used only for billing (FR-BL-21). Null for a local-account profile. |
+| Email | `varchar(320)` | Nullable | The Heimdall identity's address, read from Heimdall with the person's token; used only for billing (FR-BL-21). Null for a local-account profile. |
 | DisplayCurrencyId | `bigint` | FK → Currency, required | The currency multi-currency aggregates default to. |
 | IsDeleted | `boolean` | Required, default false | Soft-deletion flag. |
 | CreatedAt / UpdatedAt | `timestamptz` | Required | Lifecycle timestamps. |
