@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using ArturRios.Billing;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Domain.Security;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.WebApi.Security;
 using ArturRios.Fortuna.WebApi.Tests.Billing.Moneta;
 using ArturRios.Jwt;
@@ -15,9 +16,10 @@ using Microsoft.Extensions.Hosting;
 namespace ArturRios.Fortuna.WebApi.Tests.Billing;
 
 /// <summary>
-///     Starts the API with payments on and Moneta replaced by a <see cref="FakeBillingProvider" />, for every
-///     billing functional test. The settings are environment variables, which are process-wide: classes that use this
-///     join the <c>Billing</c> collection and call <see cref="Restore" /> when they are disposed.
+///     Starts the API with payments on and Moneta replaced by a <see cref="FakeBillingProvider" />, Hermes by a
+///     <see cref="FakeBillingEmailSender" /> and Pluggy's item deletion by a <see cref="FakePluggyItemGateway" />, for
+///     every billing functional test. The settings are environment variables, which are process-wide: classes that
+///     use this join the <c>Billing</c> collection and call <see cref="Restore" /> when they are disposed.
 /// </summary>
 public static class BillingTestHost
 {
@@ -66,6 +68,12 @@ public static class BillingTestHost
                     services.RemoveAll<IBillingProvider>();
                     services.AddSingleton<IBillingProvider>(new FakeBillingProvider());
                 }
+
+                // Nothing reaches Hermes or Pluggy from a test.
+                services.RemoveAll<IBillingEmailSender>();
+                services.AddSingleton<IBillingEmailSender>(new FakeBillingEmailSender());
+                services.RemoveAll<IPluggyItemGateway>();
+                services.AddSingleton<IPluggyItemGateway>(new FakePluggyItemGateway());
 
                 configure?.Invoke(services);
             });

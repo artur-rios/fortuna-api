@@ -20,5 +20,18 @@ public interface ISubscriptionStore
 
     Task<BillingUsage> UsageAsync(long userId, CancellationToken cancellationToken);
 
+    /// <summary>
+    ///     What the daily run may act on, not tracked: the grants with an end that have not ended, the paid
+    ///     subscriptions cancelling, past due or suspended, and the ended ones whose data is not yet deleted. The
+    ///     caller compares the dates (they are text on SQLite) on a fresh read of each.
+    /// </summary>
+    Task<IReadOnlyList<Subscription>> ListRunCandidatesAsync(CancellationToken cancellationToken);
+
     Task SaveAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    ///     Forgets every change not saved, in this store's unit of work, after a save failed: the next save must not
+    ///     try it again.
+    /// </summary>
+    void DiscardChanges();
 }

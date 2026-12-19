@@ -2,6 +2,9 @@ using ArturRios.Billing;
 using ArturRios.Billing.Moneta.Registration;
 using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Integration.Billing;
+using ArturRios.Fortuna.Integration.Email;
+using ArturRios.Fortuna.Integration.Ingestion;
+using ArturRios.Fortuna.Integration.Rates;
 using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.WebApi.Configuration;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -20,11 +23,9 @@ public static class FortunaBillingServiceCollectionExtensions
         FortunaOptions options,
         Func<string, string?> read)
     {
-        // Task 9 replaces this with the effects of a change (Pluggy, emails, the deletion date).
-        services.TryAddScoped<ISubscriptionEffects, NoSubscriptionEffects>();
-
         if (!options.Billing.PaymentsEnabled)
         {
+            services.TryAddScoped<ISubscriptionEffects, NoSubscriptionEffects>();
             services.AddSingleton<IBillingProvider, NullBillingProvider>();
             services.AddSingleton<IPlanPrices, NoPlanPrices>();
 
@@ -34,12 +35,35 @@ public static class FortunaBillingServiceCollectionExtensions
         RequireCheckoutAddresses(read);
         services.AddSingleton<IPlanPrices, CachedPlanPrices>();
         services.TryAddSingleton(TimeProvider.System);
+        AddEndOfSubscription(services, options);
         services.AddMonetaBilling(
             read,
             "FORTUNA",
             new MonetaRegistrationOptions { PlanCodes = [.. PlanCatalog.Codes] });
 
         return services;
+    }
+
+    /// <summary>
+    ///     What follows a subscription's change and the daily run (FR-BL-15 … FR-BL-18): the effects, the run, Pluggy's
+    ///     item deletion and Hermes, whose address and key are read only with payments on and are required then.
+    /// </summary>
+    private static void AddEndOfSubscription(IServiceCollection services, FortunaOptions options)
+    {
+        services.AddScoped<SubscriptionEffects>();
+        services.AddScoped<ISubscriptionEffects>(provider => provider.GetRequiredService<SubscriptionEffects>());
+        services.AddScoped<BillingRun>();
+        services.AddHttpClient<IPluggyItemGateway, PluggyItemGateway>(client =>
+        {
+            client.BaseAddress = options.PluggyBaseUri ?? new Uri("http://localhost/");
+            client.Timeout = HttpRetryPolicy.RequestTimeout;
+        });
+        services.AddHttpClient<IHermesClient, HermesClient>(client =>
+        {
+            client.BaseAddress = options.Billing.HermesBaseUri;
+            client.Timeout = TimeSpan.FromSeconds(10);
+        });
+        services.AddScoped<IBillingEmailSender, HermesBillingEmailSender>();
     }
 
     /// <summary>

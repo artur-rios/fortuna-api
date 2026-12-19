@@ -610,7 +610,8 @@
       "BillingMessages.EventUnreadable",
       "BillingMessages.InvalidSignature",
       "BillingMessages.PaymentsDisabled",
-      "BillingMessages.UnknownProvider"
+      "BillingMessages.UnknownProvider",
+      "ConnectionMessages.SynchronizationStoppedByRevocation"
     ],
     "relayed": []
   },

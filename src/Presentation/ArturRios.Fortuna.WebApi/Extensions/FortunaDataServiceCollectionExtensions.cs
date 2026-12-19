@@ -243,6 +243,8 @@ public static class FortunaDataServiceCollectionExtensions
         services.AddScoped<ISubscriptionStore, EfSubscriptionStore>();
         services.AddScoped<IBillingProfiles, EfBillingProfiles>();
         services.AddScoped<IBillingEventLedger, EfBillingEventLedger>();
+        services.AddScoped<IBillingConnectionStore, EfBillingConnectionStore>();
+        services.AddScoped<IUserDataPurge, EfUserDataPurge>();
         services.AddScoped<EfProcessingConsentStore>();
         services.AddScoped<IProcessingConsentStore>(provider =>
             provider.GetRequiredService<EfProcessingConsentStore>());

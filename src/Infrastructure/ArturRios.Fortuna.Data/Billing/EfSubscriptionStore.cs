@@ -60,6 +60,27 @@ public sealed class EfSubscriptionStore(AppDbContext context) : ISubscriptionSto
         return new BillingUsage(bytes, connections, holdsData);
     }
 
+    public async Task<IReadOnlyList<Subscription>> ListRunCandidatesAsync(CancellationToken cancellationToken) =>
+        // Only enums, flags and nulls are compared here: nullable times are text on SQLite.
+        await context.Subscriptions
+            .AsNoTracking()
+            .Where(item => item.Source != null &&
+                           ((item.State == SubscriptionState.Ended && item.DataDeletedAt == null) ||
+                            (item.State != SubscriptionState.Ended &&
+                             ((item.Source == SubscriptionSource.Grant && item.CurrentPeriodEndsAt != null) ||
+                              (item.Source == SubscriptionSource.Paid &&
+                               (item.CancelsAtPeriodEnd ||
+                                item.State == SubscriptionState.PastDue ||
+                                item.State == SubscriptionState.Suspended))))))
+            .OrderBy(item => item.UserId)
+            .ToListAsync(cancellationToken);
+
+    public void DiscardChanges()
+    {
+        pending.Clear();
+        context.ChangeTracker.Clear();
+    }
+
     public Task SaveAsync(CancellationToken cancellationToken)
     {
         // A subscription nothing was applied to is no subscription: only an applied one is attached and inserted.

@@ -27,6 +27,7 @@ public static class FortunaJobsServiceCollectionExtensions
         services.AddHostedService<DatabaseInitializationHostedService>();
         services.AddHostedService<BackgroundJobHostedService>();
         services.AddHostedService<ExchangeRateSyncHostedService>();
+        services.AddHostedService<BillingRunHostedService>();
         services.AddScoped<IBackgroundJobHandler, ExchangeRateSyncJobHandler>();
 
         return services;
