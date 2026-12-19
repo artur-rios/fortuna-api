@@ -7,6 +7,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Plans and billing through Moneta on a hosted instance, behind `FORTUNA_PAYMENTS_ENABLED` (off by default: nothing
+  is gated and every billing route but `GET /api/server` answers `404`; UC-83 … UC-91).
+  - **Plans:** `Sync` and `SyncOpenFinance` (1 GiB of attachments; 0 and 5 connections). `GET /api/server`
+    answers whether payments are on and, if so, the plans and their prices from Moneta's catalogue.
+  - **Subscription:** `GET /api/subscription`, `POST /api/subscription/checkout`, `/change`, `/cancellation` and
+    `/portal` read, start, change and cancel it, and open Moneta's customer area.
+  - **Moneta's events:** `POST /api/billing/{provider}/webhook` applies the signed events to the subscription
+    and its ledger.
+  - **Gates:** a user without a subscription, with an unpaid one, or past a plan's limit is refused with the codes
+    `subscription-required`, `open-finance-required`, `payment-overdue`, `connection-limit`, `attachment-quota`
+    and `billing-unavailable`; the checkout, change and cancellation answer `subscription-exists`,
+    `no-paid-subscription` and `paid-subscription-live`.
+  - **Grants:** an administrator lists the users with their subscriptions and grants a plan to a user or removes it
+    (`PUT` and `DELETE /api/users/{id}/grant`).
+  - **Daily run:** ends subscriptions, warns by email before the deletion, deletes the data of a subscription
+    ended for the retention period, and removes the user's Pluggy items.
+  - **Profile email:** read from Heimdall.
+  - **Settings:** `FORTUNA_PAYMENTS_ENABLED`, `FORTUNA_MONETA_BASE_URL`, `FORTUNA_MONETA_API_KEY`,
+    `FORTUNA_MONETA_WEBHOOK_SECRET`, `FORTUNA_MONETA_PRICE_IDS`, `FORTUNA_MONETA_SUCCESS_URL`,
+    `FORTUNA_MONETA_CANCEL_URL`, `FORTUNA_MONETA_RETURN_URL`, `FORTUNA_SUBSCRIPTION_RETENTION_DAYS` (30, 1 to 365),
+    `FORTUNA_SUBSCRIPTION_WARNING_DAYS` (7, below the retention), `FORTUNA_HERMES_BASE_URL` and
+    `FORTUNA_HERMES_API_KEY`.
+  - **Migration:** `AddBilling`, in both databases (SQLite and PostgreSQL).
+  - **Native core:** the new routes are not generated; it has no plans.
+
+### Changed
+
+- Erasing an account with payments on first cancels a live paid subscription at Moneta, and queues the deletion of
+  the user's Pluggy items.
+
 ## [4.5.1] - 2026-12-19
 
 ### Fixed
