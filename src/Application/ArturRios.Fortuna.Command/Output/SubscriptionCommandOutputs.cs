@@ -31,3 +31,16 @@ public sealed class OpenCustomerAreaCommandOutput : CommandOutput
     /// <summary>A session link to Moneta's customer area; a credential, so never logged.</summary>
     public Uri Url { get; init; } = null!;
 }
+
+public sealed class GrantPlanCommandOutput : CommandOutput
+{
+    public ArturRios.Fortuna.Domain.Billing.Plan Plan { get; init; }
+
+    public DateTimeOffset? Until { get; init; }
+}
+
+public sealed class RemoveGrantCommandOutput : CommandOutput
+{
+    /// <summary>When the user's server data is deleted if no plan is held again.</summary>
+    public DateTimeOffset? DataDeletesAt { get; init; }
+}

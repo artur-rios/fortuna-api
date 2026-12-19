@@ -33,3 +33,14 @@ public sealed class ChangePlanCommandValidator : AbstractValidator<ChangePlanCom
         });
     }
 }
+
+public sealed class GrantPlanCommandValidator : AbstractValidator<GrantPlanCommand>
+{
+    public GrantPlanCommandValidator(BillingOptions billing)
+    {
+        When(_ => billing.PaymentsEnabled, () =>
+        {
+            RuleFor(command => command.Plan).Must(plan => Enum.IsDefined(plan)).WithMessage(BillingMessages.PlanUnknown);
+        });
+    }
+}

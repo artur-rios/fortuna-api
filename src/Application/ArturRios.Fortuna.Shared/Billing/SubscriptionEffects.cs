@@ -37,6 +37,22 @@ public sealed class SubscriptionEffects(
         }
     }
 
+    public async Task DeleteQueuedItemsAsync(
+        IReadOnlyCollection<string> externalReferences,
+        CancellationToken cancellationToken)
+    {
+        if (externalReferences.Count == 0)
+        {
+            return;
+        }
+
+        var pending = await connections.PendingDeletionsAsync(cancellationToken);
+        await DeleteItemsAsync(
+            [.. pending.Where(item => externalReferences.Contains(item.ExternalReference))],
+            clock.GetUtcNow(),
+            cancellationToken);
+    }
+
     /// <summary>Revokes the user's live connections and queues their Pluggy items' deletion; tries none of them.</summary>
     public Task<IReadOnlyList<PluggyItemDeletion>> RemoveConnectionsAsync(
         long userId,

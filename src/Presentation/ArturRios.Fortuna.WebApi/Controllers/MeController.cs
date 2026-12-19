@@ -20,6 +20,7 @@ public sealed class MeController : FortunaController
         {
             [UserErasureMessages.ConfirmationInvalid] = StatusCodes.Status400BadRequest,
             [UserErasureMessages.UserNotFound] = StatusCodes.Status404NotFound,
+            [BillingMessages.BillingUnavailable] = StatusCodes.Status503ServiceUnavailable,
             [PersonalDataExportMessages.NotFound] = StatusCodes.Status404NotFound,
             [PersonalDataExportMessages.Expired] = StatusCodes.Status404NotFound,
             [PersonalDataExportMessages.FileNotFound] = StatusCodes.Status404NotFound,

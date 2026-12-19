@@ -9,4 +9,10 @@ namespace ArturRios.Fortuna.Shared.Billing;
 public interface ISubscriptionEffects
 {
     Task AfterChangeAsync(long userId, SubscriptionChange change, CancellationToken cancellationToken);
+
+    /// <summary>
+    ///     Asks Pluggy once for each of these items' queued deletions, after an erasure committed. What fails stays
+    ///     queued for the daily run.
+    /// </summary>
+    Task DeleteQueuedItemsAsync(IReadOnlyCollection<string> externalReferences, CancellationToken cancellationToken);
 }

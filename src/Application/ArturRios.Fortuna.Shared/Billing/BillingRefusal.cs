@@ -21,6 +21,7 @@ public sealed class BillingRefusal
     private static readonly IReadOnlyDictionary<string, string> CodesByMessage = new Dictionary<string, string>
     {
         [BillingMessages.SubscriptionExists] = SubscriptionExists,
+        [BillingMessages.PaidSubscriptionLive] = PaidSubscriptionLive,
         [BillingMessages.NoPaidSubscription] = NoPaidSubscription,
         [BillingMessages.PaymentOverdue] = PaymentOverdue,
         [BillingMessages.BillingUnavailable] = BillingUnavailable

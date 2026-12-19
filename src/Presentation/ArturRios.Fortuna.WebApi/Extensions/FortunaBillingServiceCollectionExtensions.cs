@@ -90,6 +90,10 @@ public static class FortunaBillingServiceCollectionExtensions
     {
         public Task AfterChangeAsync(long userId, SubscriptionChange change, CancellationToken cancellationToken) =>
             Task.CompletedTask;
+
+        public Task DeleteQueuedItemsAsync(
+            IReadOnlyCollection<string> externalReferences,
+            CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private sealed class NoPlanPrices : IPlanPrices

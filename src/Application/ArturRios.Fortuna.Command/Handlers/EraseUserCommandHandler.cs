@@ -1,11 +1,14 @@
+using ArturRios.Billing;
 using ArturRios.Fortuna.Command.Input;
 using ArturRios.Fortuna.Command.Output;
 using ArturRios.Fortuna.Domain.Security;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Security;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Mediator.Command.Interfaces;
 using ArturRios.Output;
+using Microsoft.Extensions.Logging;
 
 namespace ArturRios.Fortuna.Command.Handlers;
 
@@ -15,7 +18,13 @@ public sealed class EraseUserCommandHandler(
     ICurrentProfileResolver profileResolver,
     IUserErasureStore erasure,
     IProvisionedProfileCache provisionedProfiles,
-    TimeProvider timeProvider)
+    BillingOptions billing,
+    IBillingUsers billingUsers,
+    ISubscriptionStore subscriptions,
+    IBillingProvider provider,
+    ISubscriptionEffects effects,
+    TimeProvider timeProvider,
+    ILogger<EraseUserCommandHandler> logger)
     : ICommandHandlerAsync<EraseUserCommand, EraseUserCommandOutput>
 {
     public async Task<DataOutput<EraseUserCommandOutput?>> HandleAsync(
@@ -41,6 +50,22 @@ public sealed class EraseUserCommandHandler(
                 UserErasureMessages.UserNotFound);
         }
 
+        // FR-BL-20: with payments on, a live paid subscription is cancelled at Moneta now, before anything is erased,
+        // so a person who is erased is never billed again; Moneta unavailable stops the erasure. The user's Pluggy
+        // items are queued before the erasure removes their connections (the queue holds no reference to the user).
+        IReadOnlyList<string> queuedItems = [];
+        if (billing.PaymentsEnabled)
+        {
+            var refusal = await CancelPaidSubscriptionAsync(target.Id, cancellationToken);
+            if (refusal is not null)
+            {
+                return DataOutput<EraseUserCommandOutput?>.New.WithError(refusal);
+            }
+
+            queuedItems = await billingUsers.QueueItemDeletionsAsync(
+                target.Id, timeProvider.GetUtcNow(), cancellationToken);
+        }
+
         var result = await erasure.EraseAsync(
             target.Id,
             timeProvider.GetUtcNow(),
@@ -56,6 +81,8 @@ public sealed class EraseUserCommandHandler(
             provisionedProfiles.Forget(externalSubject);
         }
 
+        await DeleteQueuedItemsAsync(queuedItems);
+
         return DataOutput<EraseUserCommandOutput?>.New
             .WithData(new EraseUserCommandOutput
             {
@@ -63,5 +90,48 @@ public sealed class EraseUserCommandHandler(
                 RevokedConnections = result.RevokedConnections
             })
             .WithMessage(UserErasureMessages.ErasedSuccessfully);
+    }
+
+    /// <summary>The refusal that stops the erasure, or null when no live paid subscription is left to cancel.</summary>
+    private async Task<string?> CancelPaidSubscriptionAsync(Guid publicId, CancellationToken cancellationToken)
+    {
+        var profile = await billingUsers.FindByPublicIdAsync(publicId, cancellationToken);
+        if (profile is null)
+        {
+            return null;
+        }
+
+        var subscription = await subscriptions.FindByUserAsync(profile.UserId, cancellationToken);
+        if (subscription is not { IsLivePaid: true, ProviderSubscriptionId: { } subscriptionId })
+        {
+            return null;
+        }
+
+        var cancelled = await provider.CancelSubscriptionAsync(
+            subscriptionId,
+            SubscriptionCancellationTimings.Immediately,
+            $"erase:{subscriptionId}",
+            cancellationToken);
+        if (cancelled.Outcome == BillingOutcomes.Ok)
+        {
+            return null;
+        }
+
+        SubscriptionBilling.LogFailure(logger, "an erasure's cancellation", cancelled);
+
+        return BillingMessages.BillingUnavailable;
+    }
+
+    /// <summary>Tries each queued Pluggy deletion once; what fails stays queued for the daily run.</summary>
+    private async Task DeleteQueuedItemsAsync(IReadOnlyList<string> queuedItems)
+    {
+        try
+        {
+            await effects.DeleteQueuedItemsAsync(queuedItems, CancellationToken.None);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogError(exception, "Deleting an erased user's Pluggy items failed; the daily run tries again.");
+        }
     }
 }

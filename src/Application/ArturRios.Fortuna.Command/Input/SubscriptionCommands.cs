@@ -32,3 +32,22 @@ public sealed class CancelSubscriptionCommand : BaseCommand;
 
 /// <summary>Opens a session in Moneta's customer area (UC-88).</summary>
 public sealed class OpenCustomerAreaCommand : BaseCommand;
+
+/// <summary>Grants a plan to a user, with no end or until a date (UC-90, FR-BL-19).</summary>
+public sealed class GrantPlanCommand : BaseCommand
+{
+    [JsonIgnore]
+    public Guid UserId { get; set; }
+
+    public Plan Plan { get; set; }
+
+    /// <summary>When the grant ends; none for a grant with no end. Must be in the future.</summary>
+    public DateTimeOffset? Until { get; set; }
+}
+
+/// <summary>Removes a user's grant, which ends it (UC-90 AF).</summary>
+public sealed class RemoveGrantCommand : BaseCommand
+{
+    [JsonIgnore]
+    public Guid UserId { get; set; }
+}

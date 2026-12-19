@@ -59,6 +59,10 @@ public static class FortunaCommandsServiceCollectionExtensions
             ChangePlanCommandOutput, ChangePlanCommandHandler, ChangePlanCommandValidator>();
         services.AddAuditedCommandHandler<CancelSubscriptionCommand,
             CancelSubscriptionCommandOutput, CancelSubscriptionCommandHandler>();
+        services.AddAuditedCommandHandler<GrantPlanCommand,
+            GrantPlanCommandOutput, GrantPlanCommandHandler, GrantPlanCommandValidator>();
+        services.AddAuditedCommandHandler<RemoveGrantCommand,
+            RemoveGrantCommandOutput, RemoveGrantCommandHandler>();
         services.AddAuditedCommandHandler<OpenCustomerAreaCommand,
             OpenCustomerAreaCommandOutput, OpenCustomerAreaCommandHandler>();
         services.AddScoped<ICommandHandlerAsync<GetRegistrationModeThroughApiCommand,

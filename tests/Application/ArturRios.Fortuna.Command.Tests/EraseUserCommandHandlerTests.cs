@@ -3,11 +3,13 @@ using ArturRios.Fortuna.Command.Input;
 using ArturRios.Fortuna.Command.Input.Validation;
 using ArturRios.Fortuna.Command.Output;
 using ArturRios.Fortuna.Domain.Security;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Security;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Mediator.Command.Interfaces;
 using ArturRios.Util.Test.Attributes;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace ArturRios.Fortuna.Command.Tests;
 
@@ -211,7 +213,14 @@ public sealed class EraseUserCommandHandlerTests
         new CurrentProfileResolver(new StubActor(actor), profiles),
         store,
         provisioned ?? new StubProvisionedProfiles(),
-        new FixedTimeProvider(Now)).Validated(new EraseUserCommandValidator());
+        // Payments off: none of the billing collaborators is touched (the functional ErasureBillingTests cover them on).
+        BillingOptions.Disabled,
+        null!,
+        null!,
+        null!,
+        null!,
+        new FixedTimeProvider(Now),
+        NullLogger<EraseUserCommandHandler>.Instance).Validated(new EraseUserCommandValidator());
 
     private sealed class StubActor(RequestActor actor) : IRequestActorAccessor
     {

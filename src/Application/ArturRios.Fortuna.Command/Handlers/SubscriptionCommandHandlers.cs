@@ -295,3 +295,115 @@ public sealed class OpenCustomerAreaCommandHandler(
             .WithMessage(BillingMessages.PortalOpened);
     }
 }
+
+/// <summary>What the grant handlers share: the effects that follow a change, which never undo it.</summary>
+internal static class GrantEffects
+{
+    public static async Task RunAsync(
+        ISubscriptionEffects effects,
+        ILogger logger,
+        long userId,
+        SubscriptionChange change,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await effects.AfterChangeAsync(userId, change, cancellationToken);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // The change is saved; the daily run finds what the effects left (FR-BL-15).
+            logger.LogError(exception, "The effects of a grant change failed after it was saved.");
+        }
+    }
+}
+
+/// <summary>Handles <see cref="GrantPlanCommand" /> (UC-90, FR-BL-19).</summary>
+public sealed class GrantPlanCommandHandler(
+    BillingOptions billing,
+    IBillingUsers users,
+    ISubscriptionStore subscriptions,
+    ISubscriptionEffects effects,
+    TimeProvider time,
+    ILogger<GrantPlanCommandHandler> logger)
+    : ICommandHandlerAsync<GrantPlanCommand, GrantPlanCommandOutput>
+{
+    public async Task<DataOutput<GrantPlanCommandOutput?>> HandleAsync(
+        GrantPlanCommand command,
+        CancellationToken cancellationToken = default)
+    {
+        var output = DataOutput<GrantPlanCommandOutput?>.New;
+        if (!billing.PaymentsEnabled)
+        {
+            return output.WithError(BillingMessages.PaymentsDisabled);
+        }
+
+        var now = time.GetUtcNow();
+        if (command.Until is { } until && until <= now)
+        {
+            return output.WithError(BillingMessages.GrantUntilNotInFuture);
+        }
+
+        var user = await users.FindByPublicIdAsync(command.UserId, cancellationToken);
+        if (user is null)
+        {
+            return output.WithError(BillingMessages.GrantUserNotFound);
+        }
+
+        var subscription = await subscriptions.GetOrCreateAsync(user.UserId, cancellationToken);
+        if (subscription.IsLivePaid)
+        {
+            return output.WithError(BillingMessages.PaidSubscriptionLive);
+        }
+
+        var change = subscription.Grant(command.Plan, command.Until, now);
+        await subscriptions.SaveAsync(cancellationToken);
+        await GrantEffects.RunAsync(effects, logger, user.UserId, change, cancellationToken);
+
+        return output
+            .WithData(new GrantPlanCommandOutput { Plan = command.Plan, Until = command.Until })
+            .WithMessage(BillingMessages.GrantMade);
+    }
+}
+
+/// <summary>Handles <see cref="RemoveGrantCommand" /> (UC-90): the grant ends and its data's retention starts.</summary>
+public sealed class RemoveGrantCommandHandler(
+    BillingOptions billing,
+    IBillingUsers users,
+    ISubscriptionStore subscriptions,
+    ISubscriptionEffects effects,
+    TimeProvider time,
+    ILogger<RemoveGrantCommandHandler> logger)
+    : ICommandHandlerAsync<RemoveGrantCommand, RemoveGrantCommandOutput>
+{
+    public async Task<DataOutput<RemoveGrantCommandOutput?>> HandleAsync(
+        RemoveGrantCommand command,
+        CancellationToken cancellationToken = default)
+    {
+        var output = DataOutput<RemoveGrantCommandOutput?>.New;
+        if (!billing.PaymentsEnabled)
+        {
+            return output.WithError(BillingMessages.PaymentsDisabled);
+        }
+
+        var user = await users.FindByPublicIdAsync(command.UserId, cancellationToken);
+        if (user is null)
+        {
+            return output.WithError(BillingMessages.NoGrant);
+        }
+
+        var subscription = await subscriptions.FindByUserAsync(user.UserId, cancellationToken);
+        if (subscription is not { IsLive: true, Source: SubscriptionSource.Grant })
+        {
+            return output.WithError(BillingMessages.NoGrant);
+        }
+
+        var change = subscription.End(time.GetUtcNow(), billing.RetentionDays);
+        await subscriptions.SaveAsync(cancellationToken);
+        await GrantEffects.RunAsync(effects, logger, user.UserId, change, cancellationToken);
+
+        return output
+            .WithData(new RemoveGrantCommandOutput { DataDeletesAt = subscription.DataDeletesAt })
+            .WithMessage(BillingMessages.GrantRemoved);
+    }
+}

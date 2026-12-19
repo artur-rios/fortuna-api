@@ -135,6 +135,8 @@ public static class FortunaQueriesServiceCollectionExtensions
         services.AddValidatedQueryHandler<GetConnectionByIdQuery,
             ConnectionOutput, GetConnectionByIdQueryHandler,
             GetConnectionByIdQueryValidator>();
+        services.AddValidatedPaginatedQueryHandler<ListUsersQuery,
+            UserSummaryOutput, ListUsersQueryHandler, ListUsersQueryValidator>();
         services.AddValidatedPaginatedQueryHandler<ListConnectionsQuery,
             ConnectionOutput, ListConnectionsQueryHandler,
             ListConnectionsQueryValidator>();

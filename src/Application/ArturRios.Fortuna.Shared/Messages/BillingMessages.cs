@@ -25,4 +25,14 @@ public static class BillingMessages
     public const string CancellationAccepted = "The cancellation was sent to the payment provider.";
     public const string PortalOpened = "The customer area session was opened.";
     public const string SubscriptionRetrieved = "The subscription was retrieved.";
+
+    public const string PaidSubscriptionLive = "A paid subscription is live; it must end before a plan is granted.";
+    public const string GrantUntilNotInFuture = "A grant's end must be in the future.";
+    public const string NoGrant = "The user has no grant to remove.";
+    public const string GrantUserNotFound = "The user was not found.";
+    public const string GrantMade = "The plan was granted.";
+    public const string GrantRemoved = "The grant was removed.";
+    public const string UsersListed = "The users were retrieved.";
+    public const string UsersInvalidPageNumber = "Page number must be at least 1.";
+    public const string UsersInvalidPageSize = "Page size must be at least 1.";
 }
