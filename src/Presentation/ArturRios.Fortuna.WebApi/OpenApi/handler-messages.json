@@ -2160,6 +2160,8 @@
       "Statuses"
     ],
     "messages": [
+      "BillingMessages.BillingUnavailable",
+      "ConnectionMessages.SynchronizationStoppedByRevocation",
       "UserErasureMessages.ConfirmationInvalid",
       "UserErasureMessages.ErasedSuccessfully",
       "UserErasureMessages.UserNotFound"
@@ -3150,9 +3152,60 @@
       "Statuses"
     ],
     "messages": [
+      "BillingMessages.BillingUnavailable",
+      "ConnectionMessages.SynchronizationStoppedByRevocation",
       "UserErasureMessages.ConfirmationInvalid",
       "UserErasureMessages.ErasedSuccessfully",
       "UserErasureMessages.UserNotFound"
+    ],
+    "relayed": []
+  },
+  "Users.Grant": {
+    "handlers": [
+      "GrantPlanCommandHandler",
+      "GrantPlanCommandValidator"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.GrantMade",
+      "BillingMessages.GrantUntilNotInFuture",
+      "BillingMessages.GrantUserNotFound",
+      "BillingMessages.PaidSubscriptionLive",
+      "BillingMessages.PaymentsDisabled",
+      "BillingMessages.PlanUnknown",
+      "ConnectionMessages.SynchronizationStoppedByRevocation"
+    ],
+    "relayed": []
+  },
+  "Users.List": {
+    "handlers": [
+      "ListUsersQueryHandler",
+      "ListUsersQueryValidator"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.UsersInvalidPageNumber",
+      "BillingMessages.UsersInvalidPageSize",
+      "BillingMessages.UsersListed"
+    ],
+    "relayed": []
+  },
+  "Users.RemoveGrant": {
+    "handlers": [
+      "RemoveGrantCommandHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.GrantRemoved",
+      "BillingMessages.NoGrant",
+      "BillingMessages.PaymentsDisabled",
+      "ConnectionMessages.SynchronizationStoppedByRevocation"
     ],
     "relayed": []
   }
