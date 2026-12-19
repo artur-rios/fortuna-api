@@ -1,6 +1,7 @@
 using ArturRios.Fortuna.Data.Accounts;
 using ArturRios.Fortuna.Data.Attachments;
 using ArturRios.Fortuna.Data.Auditing;
+using ArturRios.Fortuna.Data.Billing;
 using ArturRios.Fortuna.Data.Cards;
 using ArturRios.Fortuna.Data.Classification;
 using ArturRios.Fortuna.Data.Configuration;
@@ -18,6 +19,7 @@ using ArturRios.Fortuna.Data.Users;
 using ArturRios.Fortuna.Shared.Accounts;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Auditing;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Cards;
 using ArturRios.Fortuna.Shared.Classification;
 using ArturRios.Fortuna.Shared.Currencies;
@@ -238,6 +240,7 @@ public static class FortunaDataServiceCollectionExtensions
         services.AddScoped<IUserProfileProvisioner>(provider =>
             provider.GetRequiredService<EfUserProfileStore>());
         services.AddScoped<IUserErasureStore, EfUserErasureStore>();
+        services.AddScoped<ISubscriptionStore, EfSubscriptionStore>();
         services.AddScoped<EfProcessingConsentStore>();
         services.AddScoped<IProcessingConsentStore>(provider =>
             provider.GetRequiredService<EfProcessingConsentStore>());

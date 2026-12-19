@@ -708,6 +708,11 @@ public static class PersonalDataArchiveCoverage
     {
         typeof(RecoveryCode),
         typeof(AuditSubject),
-        typeof(Domain.Jobs.BackgroundJob)
+        typeof(Domain.Jobs.BackgroundJob),
+        typeof(Domain.Billing.Subscription),
+        typeof(Domain.Billing.BillingEvent)
     };
+
+    /// <summary>Why the billing entities are not archive parts.</summary>
+    public const string BillingExclusionReason = "billing state, not the user's records";
 }

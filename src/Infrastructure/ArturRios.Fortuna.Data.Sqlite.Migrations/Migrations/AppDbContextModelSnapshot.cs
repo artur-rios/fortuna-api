@@ -15,7 +15,7 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder.HasAnnotation("ProductVersion", "10.0.11");
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.16");
 
             modelBuilder.Entity("ArturRios.Fortuna.Domain.Accounts.FinancialAccount", b =>
                 {
@@ -255,6 +255,190 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                         .HasDatabaseName("ix_audit_subject_user_id");
 
                     b.ToTable("audit_subject", (string)null);
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Billing.BillingEvent", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("id");
+
+                    b.Property<bool>("Applied")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("applied");
+
+                    b.Property<string>("EventType")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("event_type");
+
+                    b.Property<long>("OccurredAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("occurred_at");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(50)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("provider");
+
+                    b.Property<string>("ProviderEventId")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("provider_event_id");
+
+                    b.Property<long>("ReceivedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("received_at");
+
+                    b.Property<long?>("UserId")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_billing_event");
+
+                    b.HasIndex("UserId")
+                        .HasDatabaseName("ix_billing_event_user_id");
+
+                    b.HasIndex("Provider", "ProviderEventId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_billing_event_provider_provider_event_id");
+
+                    b.ToTable("billing_event", (string)null);
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Billing.PluggyItemDeletion", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("id");
+
+                    b.Property<int>("Attempts")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("attempts");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("completed_at");
+
+                    b.Property<string>("ExternalReference")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("external_reference");
+
+                    b.Property<long>("RequestedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("requested_at");
+
+                    b.HasKey("Id")
+                        .HasName("pk_pluggy_item_deletion");
+
+                    b.HasIndex("CompletedAt")
+                        .HasDatabaseName("ix_pluggy_item_deletion_completed_at");
+
+                    b.ToTable("pluggy_item_deletion", (string)null);
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Billing.Subscription", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("id");
+
+                    b.Property<bool>("CancelsAtPeriodEnd")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("cancels_at_period_end");
+
+                    b.Property<DateTimeOffset?>("CurrentPeriodEndsAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("current_period_ends_at");
+
+                    b.Property<DateTimeOffset?>("DataDeletedAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("data_deleted_at");
+
+                    b.Property<DateTimeOffset?>("DataDeletesAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("data_deletes_at");
+
+                    b.Property<DateTimeOffset?>("EndEmailSentAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("end_email_sent_at");
+
+                    b.Property<DateTimeOffset?>("EndedAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("ended_at");
+
+                    b.Property<DateTimeOffset?>("LastEventAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("last_event_at");
+
+                    b.Property<short?>("Period")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("period");
+
+                    b.Property<short>("Plan")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("plan");
+
+                    b.Property<string>("ProviderCustomerId")
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("provider_customer_id");
+
+                    b.Property<string>("ProviderSubscriptionId")
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("provider_subscription_id");
+
+                    b.Property<DateTimeOffset?>("ScheduledAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("scheduled_at");
+
+                    b.Property<short?>("ScheduledPeriod")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("scheduled_period");
+
+                    b.Property<short?>("ScheduledPlan")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("scheduled_plan");
+
+                    b.Property<short>("Source")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("source");
+
+                    b.Property<short>("State")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("state");
+
+                    b.Property<long>("UpdatedAt")
+                        .IsConcurrencyToken()
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("updated_at");
+
+                    b.Property<long>("UserId")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("user_id");
+
+                    b.Property<DateTimeOffset?>("WarningEmailSentAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("warning_email_sent_at");
+
+                    b.HasKey("Id")
+                        .HasName("pk_subscription");
+
+                    b.HasIndex("UserId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_subscription_user_id");
+
+                    b.ToTable("subscription", (string)null);
                 });
 
             modelBuilder.Entity("ArturRios.Fortuna.Domain.Cards.CreditCard", b =>
@@ -2184,6 +2368,11 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                         .HasColumnType("TEXT")
                         .HasColumnName("display_name");
 
+                    b.Property<string>("Email")
+                        .HasMaxLength(320)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("email");
+
                     b.Property<string>("ExternalSubject")
                         .HasColumnType("text")
                         .HasColumnName("external_subject");
@@ -2362,6 +2551,25 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                         .HasConstraintName("fk_audit_subject_user_profiles_user_id");
 
                     b.Navigation("User");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Billing.BillingEvent", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.SetNull)
+                        .HasConstraintName("fk_billing_event_user_profiles_user_id");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Billing.Subscription", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", null)
+                        .WithOne()
+                        .HasForeignKey("ArturRios.Fortuna.Domain.Billing.Subscription", "UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_subscription_user_profiles_user_id");
                 });
 
             modelBuilder.Entity("ArturRios.Fortuna.Domain.Cards.CreditCard", b =>

@@ -1,6 +1,7 @@
 using ArturRios.Fortuna.Domain.Accounts;
 using ArturRios.Fortuna.Domain.Attachments;
 using ArturRios.Fortuna.Domain.Auditing;
+using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Domain.Cards;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Currencies;
@@ -60,6 +61,9 @@ public sealed class AppDbContext(
     public DbSet<ImportedRecord> ImportedRecords => Set<ImportedRecord>();
     public DbSet<Connection> Connections => Set<Connection>();
     public DbSet<ConnectionResource> ConnectionResources => Set<ConnectionResource>();
+    public DbSet<Subscription> Subscriptions => Set<Subscription>();
+    public DbSet<BillingEvent> BillingEvents => Set<BillingEvent>();
+    public DbSet<PluggyItemDeletion> PluggyItemDeletions => Set<PluggyItemDeletion>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
     /// <summary>

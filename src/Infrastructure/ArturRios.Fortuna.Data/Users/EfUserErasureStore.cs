@@ -300,6 +300,10 @@ public sealed class EfUserErasureStore(
         await context.Connections.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
         await context.ProcessingConsents.Where(item => item.UserId == userId)
             .ExecuteDeleteAsync(cancellationToken);
+        // Billing state is not the user's record: the subscription goes, the provider's events stay unlinked.
+        await context.BillingEvents.Where(item => item.UserId == userId)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.UserId, (long?)null), cancellationToken);
+        await context.Subscriptions.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
         await context.RecoveryCodes
             .Where(item => item.LocalAccount.UserId == userId)
             .ExecuteDeleteAsync(cancellationToken);
