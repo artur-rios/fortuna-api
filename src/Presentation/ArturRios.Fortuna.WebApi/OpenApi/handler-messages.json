@@ -2617,6 +2617,98 @@
     ],
     "relayed": []
   },
+  "Subscription.Cancel": {
+    "handlers": [
+      "CancelSubscriptionCommandHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.BillingUnavailable",
+      "BillingMessages.CancellationAccepted",
+      "BillingMessages.HeimdallUserRequired",
+      "BillingMessages.NoPaidSubscription",
+      "BillingMessages.PaymentOverdue",
+      "BillingMessages.PaymentsDisabled",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Subscription.Change": {
+    "handlers": [
+      "ChangePlanCommandHandler",
+      "ChangePlanCommandValidator"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.BillingUnavailable",
+      "BillingMessages.ChangeAccepted",
+      "BillingMessages.HeimdallUserRequired",
+      "BillingMessages.NoPaidSubscription",
+      "BillingMessages.PaymentOverdue",
+      "BillingMessages.PaymentsDisabled",
+      "BillingMessages.PeriodUnknown",
+      "BillingMessages.PlanUnchanged",
+      "BillingMessages.PlanUnknown",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Subscription.Checkout": {
+    "handlers": [
+      "StartCheckoutCommandHandler",
+      "StartCheckoutCommandValidator"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.BillingUnavailable",
+      "BillingMessages.CheckoutStarted",
+      "BillingMessages.HeimdallUserRequired",
+      "BillingMessages.PaymentsDisabled",
+      "BillingMessages.PeriodUnknown",
+      "BillingMessages.PlanUnknown",
+      "BillingMessages.SubscriptionExists",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Subscription.Get": {
+    "handlers": [
+      "GetSubscriptionQueryHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.HeimdallUserRequired",
+      "BillingMessages.PaymentsDisabled",
+      "BillingMessages.SubscriptionRetrieved",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Subscription.Portal": {
+    "handlers": [
+      "OpenCustomerAreaCommandHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.BillingUnavailable",
+      "BillingMessages.HeimdallUserRequired",
+      "BillingMessages.NoPaidSubscription",
+      "BillingMessages.PaymentsDisabled",
+      "BillingMessages.PortalOpened",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
   "Tags.Create": {
     "handlers": [
       "CreateTagCommandHandler",

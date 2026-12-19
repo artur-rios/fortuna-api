@@ -450,6 +450,74 @@
           "Yearly"
         ]
       },
+      "BillingRefusal": {
+        "additionalProperties": false,
+        "properties": {
+          "allowedBytes": {
+            "format": "int64",
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "code": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "storedBytes": {
+            "format": "int64",
+            "type": [
+              "null",
+              "integer"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "BillingRefusalDataOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BillingRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "messages": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "success": {
+            "readOnly": true,
+            "type": "boolean"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "BudgetCategoryCommandOutput": {
         "additionalProperties": false,
         "properties": {
@@ -1044,6 +1112,58 @@
           "Yearly"
         ]
       },
+      "CancelSubscriptionCommandOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "endsAt": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "CancelSubscriptionCommandOutputDataOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CancelSubscriptionCommandOutput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "messages": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "success": {
+            "readOnly": true,
+            "type": "boolean"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "CashFlowFigureKind": {
         "enum": [
           1,
@@ -1436,6 +1556,79 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/CategoryTreeOutput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "messages": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "success": {
+            "readOnly": true,
+            "type": "boolean"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ChangePlanCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "$ref": "#/components/schemas/BillingPeriod"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/Plan"
+          }
+        },
+        "type": "object"
+      },
+      "ChangePlanCommandOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "applies": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "at": {
+            "format": "date-time",
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ChangePlanCommandOutputDataOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChangePlanCommandOutput"
               },
               {
                 "type": "null"
@@ -7580,6 +7773,61 @@
         },
         "type": "object"
       },
+      "OpenCustomerAreaCommandOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "format": "uri",
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "OpenCustomerAreaCommandOutputDataOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpenCustomerAreaCommandOutput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "messages": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "success": {
+            "readOnly": true,
+            "type": "boolean"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "OperationalHealthOutput": {
         "additionalProperties": false,
         "properties": {
@@ -10710,6 +10958,39 @@
         },
         "type": "object"
       },
+      "ScheduledSubscriptionChange": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "period": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BillingPeriod"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "plan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Plan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ServerQueryOutput": {
         "additionalProperties": false,
         "properties": {
@@ -10929,6 +11210,242 @@
           }
         },
         "type": "object"
+      },
+      "StartCheckoutCommand": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "$ref": "#/components/schemas/BillingPeriod"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/Plan"
+          }
+        },
+        "type": "object"
+      },
+      "StartCheckoutCommandOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "checkoutUrl": {
+            "format": "uri",
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "StartCheckoutCommandOutputDataOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StartCheckoutCommandOutput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "messages": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "success": {
+            "readOnly": true,
+            "type": "boolean"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "SubscriptionQueryOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "admitsServer": {
+            "type": "boolean"
+          },
+          "attachmentBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "attachmentBytesAllowed": {
+            "format": "int64",
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "cancelsAtPeriodEnd": {
+            "type": "boolean"
+          },
+          "connections": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "connectionsAllowed": {
+            "format": "int32",
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "currentPeriodEndsAt": {
+            "format": "date-time",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "dataDeletesAt": {
+            "format": "date-time",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "holdsData": {
+            "type": "boolean"
+          },
+          "period": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BillingPeriod"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "plan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Plan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scheduledChange": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduledSubscriptionChange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubscriptionSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubscriptionState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SubscriptionQueryOutputDataOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubscriptionQueryOutput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "messages": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "success": {
+            "readOnly": true,
+            "type": "boolean"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "SubscriptionSource": {
+        "enum": [
+          "Paid",
+          "Grant"
+        ],
+        "type": "string",
+        "x-enum-varnames": [
+          "Paid",
+          "Grant"
+        ]
+      },
+      "SubscriptionState": {
+        "enum": [
+          "Active",
+          "PastDue",
+          "Suspended",
+          "Ended"
+        ],
+        "type": "string",
+        "x-enum-varnames": [
+          "Active",
+          "PastDue",
+          "Suspended",
+          "Ended"
+        ]
       },
       "SynchronizeConnectionCommand": {
         "additionalProperties": false,
@@ -35176,6 +35693,830 @@
         ]
       }
     },
+    "/api/subscription": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionQueryOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionQueryOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "Bad Request. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+          },
+          "401": {
+            "description": "Unauthorized. No valid bearer token: none was sent, or it is malformed, expired or not signed by a trusted key. No body. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Sent with the challenge: `Bearer`, and the token's fault (`error=\"invalid_token\"`) when one was sent.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionQueryOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "Forbidden. The handler refused the request with a message the controller's status map answers with this status. The caller's role is not one the operation admits."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionQueryOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "Not Found. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "408": {
+            "description": "Request Timeout. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
+          },
+          "414": {
+            "description": "URI Too Long. Kestrel refused the request before the API saw it: its request line is longer than the limit (8 KB by default). No body."
+          },
+          "431": {
+            "description": "Request Header Fields Too Large. Kestrel refused the request before the API saw it: its headers are larger than the limit (32 KB, or 100 headers, by default). No body."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "Internal Server Error. An unexpected failure: `errors` holds a generic message and nothing of the exception. As `application/json` only. A failure that escapes the exception handler itself (in the code that runs ahead of it, or while it writes) is answered by Kestrel with this status and no body."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
+          },
+          "504": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Gateway Timeout. Traefik, in front of the API where it is deployed behind it, could not connect to the API in time (30 s by default): `text/plain`, \"Gateway Timeout\"."
+          },
+          "505": {
+            "description": "HTTP Version Not Supported. Kestrel refused the request before the API saw it: it names an HTTP version Kestrel does not speak. No body."
+          }
+        },
+        "tags": [
+          "Subscription"
+        ]
+      }
+    },
+    "/api/subscription/cancellation": {
+      "post": {
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Bad Request. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+          },
+          "401": {
+            "description": "Unauthorized. No valid bearer token: none was sent, or it is malformed, expired or not signed by a trusted key. No body. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Sent with the challenge: `Bearer`, and the token's fault (`error=\"invalid_token\"`) when one was sent.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Forbidden. The handler refused the request with a message the controller's status map answers with this status. The caller's role is not one the operation admits."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Not Found. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "408": {
+            "description": "Request Timeout. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Conflict. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "414": {
+            "description": "URI Too Long. Kestrel refused the request before the API saw it: its request line is longer than the limit (8 KB by default). No body."
+          },
+          "431": {
+            "description": "Request Header Fields Too Large. Kestrel refused the request before the API saw it: its headers are larger than the limit (32 KB, or 100 headers, by default). No body."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Internal Server Error. An unexpected failure: `errors` holds a generic message and nothing of the exception. As `application/json` only. A failure that escapes the exception handler itself (in the code that runs ahead of it, or while it writes) is answered by Kestrel with this status and no body."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Service Unavailable. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "504": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Gateway Timeout. Traefik, in front of the API where it is deployed behind it, could not connect to the API in time (30 s by default): `text/plain`, \"Gateway Timeout\"."
+          },
+          "505": {
+            "description": "HTTP Version Not Supported. Kestrel refused the request before the API saw it: it names an HTTP version Kestrel does not speak. No body."
+          }
+        },
+        "tags": [
+          "Subscription"
+        ]
+      }
+    },
+    "/api/subscription/change": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangePlanCommand"
+              }
+            },
+            "text/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangePlanCommand"
+              }
+            },
+            "application/*+json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangePlanCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Bad Request. The request could not be bound: a body, form or query value is missing or malformed; `errors` names it. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. Kestrel refused the request body as the action read it: it is malformed or badly chunked. As `application/json` only. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+          },
+          "401": {
+            "description": "Unauthorized. No valid bearer token: none was sent, or it is malformed, expired or not signed by a trusted key. No body. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Sent with the challenge: `Bearer`, and the token's fault (`error=\"invalid_token\"`) when one was sent.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Forbidden. The handler refused the request with a message the controller's status map answers with this status. The caller's role is not one the operation admits."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Not Found. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Request Timeout. Kestrel refused the request body as the action read it: it arrived slower than the minimum data rate (240 bytes a second after a 5-second grace period, by default). As `application/json` only. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Conflict. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Payload Too Large. Kestrel refused the request body as the action read it: it is over the maximum request body size (30,000,000 bytes by default). As `application/json` only."
+          },
+          "414": {
+            "description": "URI Too Long. Kestrel refused the request before the API saw it: its request line is longer than the limit (8 KB by default). No body."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unsupported Media Type. The request body's Content-Type is not one the operation reads: problem details, as `application/problem+json`."
+          },
+          "431": {
+            "description": "Request Header Fields Too Large. Kestrel refused the request before the API saw it: its headers are larger than the limit (32 KB, or 100 headers, by default). No body."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Internal Server Error. An unexpected failure: `errors` holds a generic message and nothing of the exception. As `application/json` only. A failure that escapes the exception handler itself (in the code that runs ahead of it, or while it writes) is answered by Kestrel with this status and no body."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Service Unavailable. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "504": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Gateway Timeout. Traefik, in front of the API where it is deployed behind it, could not connect to the API in time (30 s by default): `text/plain`, \"Gateway Timeout\"."
+          },
+          "505": {
+            "description": "HTTP Version Not Supported. Kestrel refused the request before the API saw it: it names an HTTP version Kestrel does not speak. No body."
+          }
+        },
+        "tags": [
+          "Subscription"
+        ]
+      }
+    },
+    "/api/subscription/checkout": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartCheckoutCommand"
+              }
+            },
+            "text/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartCheckoutCommand"
+              }
+            },
+            "application/*+json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartCheckoutCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Bad Request. The request could not be bound: a body, form or query value is missing or malformed; `errors` names it. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. Kestrel refused the request body as the action read it: it is malformed or badly chunked. As `application/json` only. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+          },
+          "401": {
+            "description": "Unauthorized. No valid bearer token: none was sent, or it is malformed, expired or not signed by a trusted key. No body. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Sent with the challenge: `Bearer`, and the token's fault (`error=\"invalid_token\"`) when one was sent.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Forbidden. The handler refused the request with a message the controller's status map answers with this status. The caller's role is not one the operation admits."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Not Found. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Request Timeout. Kestrel refused the request body as the action read it: it arrived slower than the minimum data rate (240 bytes a second after a 5-second grace period, by default). As `application/json` only. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Conflict. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Payload Too Large. Kestrel refused the request body as the action read it: it is over the maximum request body size (30,000,000 bytes by default). As `application/json` only."
+          },
+          "414": {
+            "description": "URI Too Long. Kestrel refused the request before the API saw it: its request line is longer than the limit (8 KB by default). No body."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unsupported Media Type. The request body's Content-Type is not one the operation reads: problem details, as `application/problem+json`."
+          },
+          "431": {
+            "description": "Request Header Fields Too Large. Kestrel refused the request before the API saw it: its headers are larger than the limit (32 KB, or 100 headers, by default). No body."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Internal Server Error. An unexpected failure: `errors` holds a generic message and nothing of the exception. As `application/json` only. A failure that escapes the exception handler itself (in the code that runs ahead of it, or while it writes) is answered by Kestrel with this status and no body."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Service Unavailable. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "504": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Gateway Timeout. Traefik, in front of the API where it is deployed behind it, could not connect to the API in time (30 s by default): `text/plain`, \"Gateway Timeout\"."
+          },
+          "505": {
+            "description": "HTTP Version Not Supported. Kestrel refused the request before the API saw it: it names an HTTP version Kestrel does not speak. No body."
+          }
+        },
+        "tags": [
+          "Subscription"
+        ]
+      }
+    },
+    "/api/subscription/portal": {
+      "post": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Bad Request. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+          },
+          "401": {
+            "description": "Unauthorized. No valid bearer token: none was sent, or it is malformed, expired or not signed by a trusted key. No body. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Sent with the challenge: `Bearer`, and the token's fault (`error=\"invalid_token\"`) when one was sent.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Forbidden. The handler refused the request with a message the controller's status map answers with this status. The caller's role is not one the operation admits."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Not Found. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "408": {
+            "description": "Request Timeout. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Conflict. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "414": {
+            "description": "URI Too Long. Kestrel refused the request before the API saw it: its request line is longer than the limit (8 KB by default). No body."
+          },
+          "431": {
+            "description": "Request Header Fields Too Large. Kestrel refused the request before the API saw it: its headers are larger than the limit (32 KB, or 100 headers, by default). No body."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Internal Server Error. An unexpected failure: `errors` holds a generic message and nothing of the exception. As `application/json` only. A failure that escapes the exception handler itself (in the code that runs ahead of it, or while it writes) is answered by Kestrel with this status and no body."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Service Unavailable. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "504": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Gateway Timeout. Traefik, in front of the API where it is deployed behind it, could not connect to the API in time (30 s by default): `text/plain`, \"Gateway Timeout\"."
+          },
+          "505": {
+            "description": "HTTP Version Not Supported. Kestrel refused the request before the API saw it: it names an HTTP version Kestrel does not speak. No body."
+          }
+        },
+        "tags": [
+          "Subscription"
+        ]
+      }
+    },
     "/api/tags": {
       "get": {
         "parameters": [
@@ -39002,6 +40343,9 @@
     },
     {
       "name": "Statements"
+    },
+    {
+      "name": "Subscription"
     },
     {
       "name": "Tags"

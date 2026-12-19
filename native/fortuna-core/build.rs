@@ -152,7 +152,10 @@ fn exclusion_reason(_method: &str, path: &str) -> Option<&'static str> {
     if path == "/api/me/consents" || path.starts_with("/api/me/consents/") {
         return Some("external-processing consent applies only to hosted integrations");
     }
-    if path == "/api/server" || path.starts_with("/api/billing") {
+    if path == "/api/server"
+        || path.starts_with("/api/billing")
+        || path.starts_with("/api/subscription")
+    {
         return Some("hosted billing");
     }
     if path.starts_with("/api/users") {

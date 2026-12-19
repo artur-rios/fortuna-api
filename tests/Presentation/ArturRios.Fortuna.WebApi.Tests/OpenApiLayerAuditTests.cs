@@ -41,6 +41,7 @@ public sealed partial class OpenApiLayerAuditTests
         typeof(ApiControllerAttribute), // 400 from model state, problem details for a client error (415, 403)
         typeof(ConsumesAttribute), // 415 with no body (ErrorSource.Consumes)
         typeof(ProducesResponseTypeAttribute), // nothing: metadata
+        typeof(ProducesResponseTypeAttribute<>), // nothing: metadata, typed
         typeof(RoleRequirementAttribute), // 403 ProcessOutput (ErrorSource.Role)
         typeof(InstallationAdministratorRequirementAttribute), // 403 problem details
         typeof(UploadLimitAttribute), // 400 DataOutput (ErrorSource.UploadLimit)
@@ -68,6 +69,7 @@ public sealed partial class OpenApiLayerAuditTests
                 .Concat(action.Value.DeclaringType!.GetCustomAttributes(inherit: true)))
             .Where(attribute => attribute is IFilterMetadata or IFilterFactory)
             .Select(attribute => attribute.GetType())
+            .Select(type => type.IsGenericType ? type.GetGenericTypeDefinition() : type)
             .Distinct()
             .ToArray();
 

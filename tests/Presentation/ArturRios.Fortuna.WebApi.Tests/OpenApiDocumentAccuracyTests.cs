@@ -51,6 +51,8 @@ public sealed partial class OpenApiDocumentAccuracyTests
         ["POST /api/local-accounts"] = [201],
         ["POST /api/me/data-export"] = [202],
         ["POST /api/recurring-transactions"] = [201],
+        ["POST /api/subscription/cancellation"] = [202],
+        ["POST /api/subscription/change"] = [202],
         ["POST /api/tags"] = [201],
         ["POST /api/transactions"] = [201],
         ["POST /api/transactions/{id}/attachments"] = [201],
