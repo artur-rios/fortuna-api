@@ -268,6 +268,16 @@ public sealed class EraseUserCommandHandlerTests
         }
 
         public void Forget(Guid externalSubject) => Forgotten.Add(externalSubject);
+
+        public bool IsEmailSettled(Guid externalSubject) => false;
+
+        public void MarkEmailKnown(Guid externalSubject)
+        {
+        }
+
+        public void MarkEmailFailed(Guid externalSubject)
+        {
+        }
     }
 
     private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider

@@ -25,7 +25,7 @@ public static class BillingTestHost
     public const string Audience = "fortuna-tests";
 
     private static readonly object Gate = new();
-    private static readonly HashSet<string> Touched = [];
+    private static readonly Dictionary<string, string?> Prior = [];
 
     /// <summary>
     ///     Starts the API on <paramref name="database" />. <paramref name="configure" /> runs after the defaults, so a
@@ -47,14 +47,7 @@ public static class BillingTestHost
             }
         }
 
-        lock (Gate)
-        {
-            foreach (var setting in all)
-            {
-                Environment.SetEnvironmentVariable(setting.Key, setting.Value);
-                Touched.Add(setting.Key);
-            }
-        }
+        Apply(all);
 
         return new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
@@ -72,17 +65,33 @@ public static class BillingTestHost
         });
     }
 
-    /// <summary>Unsets every environment variable <see cref="Start" /> set.</summary>
+    /// <summary>
+    ///     Sets the variables, remembering what each held before its first change since the last
+    ///     <see cref="Restore" /> (null when it was unset).
+    /// </summary>
+    internal static void Apply(IDictionary<string, string?> settings)
+    {
+        lock (Gate)
+        {
+            foreach (var setting in settings)
+            {
+                Prior.TryAdd(setting.Key, Environment.GetEnvironmentVariable(setting.Key));
+                Environment.SetEnvironmentVariable(setting.Key, setting.Value);
+            }
+        }
+    }
+
+    /// <summary>Puts back the value every variable <see cref="Start" /> set held before (unset if it was unset).</summary>
     public static void Restore()
     {
         lock (Gate)
         {
-            foreach (var name in Touched)
+            foreach (var (name, value) in Prior)
             {
-                Environment.SetEnvironmentVariable(name, null);
+                Environment.SetEnvironmentVariable(name, value);
             }
 
-            Touched.Clear();
+            Prior.Clear();
         }
     }
 

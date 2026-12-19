@@ -86,6 +86,28 @@ public sealed class EfUserProfileStore(
         }
     }
 
+    public async Task RecordEmailAsync(Guid subject, string email, CancellationToken cancellationToken)
+    {
+        var id = subject.ToString("D");
+        var profile = await context.UserProfiles.SingleOrDefaultAsync(x => x.ExternalSubject == id, cancellationToken);
+        if (profile is null)
+        {
+            return;
+        }
+
+        profile.RecordEmail(email);
+        await context.SaveChangesAsync(cancellationToken);
+    }
+
+    public async Task<bool> HasEmailAsync(Guid subject, CancellationToken cancellationToken)
+    {
+        var id = subject.ToString("D");
+
+        return await context.UserProfiles
+            .AsNoTracking()
+            .AnyAsync(x => x.ExternalSubject == id && x.Email != null && x.Email != "", cancellationToken);
+    }
+
     private UserProfileSnapshot Snapshot(UserProfile profile) => new(
         profile.PublicId,
         profile.ExternalSubject is null ? null : Guid.Parse(profile.ExternalSubject),
