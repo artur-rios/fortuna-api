@@ -1,7 +1,7 @@
 using System.Globalization;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.WebApi.Controllers;
 using ArturRios.Fortuna.WebApi.Filters;
-using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.WebApi.Security;
 using ArturRios.Output;
 using ArturRios.Util.WebApi.Security.Attributes;

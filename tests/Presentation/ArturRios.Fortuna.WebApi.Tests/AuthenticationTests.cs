@@ -426,7 +426,7 @@ public sealed class AuthenticationTests
                 now,
                 now));
         }
-    
+
 
         public Task RecordEmailAsync(Guid subject, string email, CancellationToken cancellationToken) => Task.CompletedTask;
 

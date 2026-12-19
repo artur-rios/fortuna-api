@@ -16,6 +16,7 @@ public sealed class SubscriptionTests
     {
         var subscription = Subscription.ForUser(1);
         subscription.Apply(Snapshot(plan: plan), T0, T0, 30);
+
         return subscription;
     }
 

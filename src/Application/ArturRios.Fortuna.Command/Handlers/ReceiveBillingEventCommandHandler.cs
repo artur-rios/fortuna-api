@@ -51,14 +51,17 @@ public sealed class ReceiveBillingEventCommandHandler(
         {
             case WebhookReading.Event reading:
                 providerEvent = reading.BillingEvent;
+
                 break;
             case WebhookReading.Unreadable:
                 // AF-02: authentic, but not an event; nothing is recorded.
                 logger.LogWarning("A {Provider} webhook was authentic but its event couldn't be read.", provider);
+
                 return output.WithError(BillingMessages.EventUnreadable);
             default:
                 // AF-01: forged, tampered, stale or unsigned; nothing is recorded.
                 logger.LogWarning("A {Provider} webhook was refused: its signature is invalid.", provider);
+
                 return output.WithError(BillingMessages.InvalidSignature);
         }
 
@@ -80,6 +83,7 @@ public sealed class ReceiveBillingEventCommandHandler(
             logger.LogInformation(
                 "A {Provider} event {EventId} ({EventType}) names no subscription: nothing to apply.",
                 provider, providerEvent.EventId, providerEvent.EventType);
+
             return false;
         }
 
@@ -94,6 +98,7 @@ public sealed class ReceiveBillingEventCommandHandler(
                 // The ledger may run this twice, on a fresh read each time: the last run is what was saved.
                 userId = subscription.UserId;
                 change = subscription.Apply(snapshot, providerEvent.OccurredAt, now, billing.RetentionDays);
+
                 return Task.FromResult(change);
             },
             cancellationToken);
@@ -104,22 +109,26 @@ public sealed class ReceiveBillingEventCommandHandler(
                 logger.LogInformation(
                     "A {Provider} event {EventId} ({EventType}) was already recorded: nothing was done.",
                     provider, providerEvent.EventId, providerEvent.EventType);
+
                 return false;
             case LedgerOutcome.UnknownProfile when snapshot.Plan is null:
                 // Moneta's seller is shared by several apps, and sends each every app's events (Review Focus 3).
                 logger.LogDebug(
                     "A {Provider} event {EventId} ({EventType}) is about another app's price: not recorded.",
                     provider, providerEvent.EventId, providerEvent.EventType);
+
                 return false;
             case LedgerOutcome.UnknownProfile:
                 logger.LogWarning(
                     "A {Provider} event {EventId} ({EventType}) names a Fortuna plan but no Fortuna profile: not recorded.",
                     provider, providerEvent.EventId, providerEvent.EventType);
+
                 return false;
             case LedgerOutcome.NotApplied:
                 logger.LogInformation(
                     "A {Provider} event {EventId} ({EventType}) in state {State} was recorded, not applied.",
                     provider, providerEvent.EventId, providerEvent.EventType, providerSubscription.RawStatus);
+
                 return false;
         }
 

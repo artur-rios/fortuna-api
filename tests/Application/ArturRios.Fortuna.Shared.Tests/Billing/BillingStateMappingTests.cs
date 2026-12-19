@@ -13,18 +13,18 @@ public sealed class BillingStateMappingTests
         SubscriptionStates state,
         string? planCode = "sync",
         BillingCycles? cycle = BillingCycles.Monthly) => new()
-    {
-        Id = "sub_1",
-        CustomerId = "cus_1",
-        State = state,
-        RawStatus = state.ToString(),
-        PlanCode = planCode,
-        Cycle = planCode is null ? null : cycle,
-        Quantity = 1,
-        PeriodEndsAt = PeriodEnd,
-        CancelsAtPeriodEnd = true,
-        Reference = Guid.NewGuid().ToString()
-    };
+        {
+            Id = "sub_1",
+            CustomerId = "cus_1",
+            State = state,
+            RawStatus = state.ToString(),
+            PlanCode = planCode,
+            Cycle = planCode is null ? null : cycle,
+            Quantity = 1,
+            PeriodEndsAt = PeriodEnd,
+            CancelsAtPeriodEnd = true,
+            Reference = Guid.NewGuid().ToString()
+        };
 
     [UnitTheory]
     [InlineData(SubscriptionStates.Active, SubscriptionState.Active)]

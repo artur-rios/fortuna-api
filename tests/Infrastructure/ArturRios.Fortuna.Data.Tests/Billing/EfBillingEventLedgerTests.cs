@@ -73,6 +73,7 @@ public sealed class EfBillingEventLedgerTests
         Task<SubscriptionChange> Counting(Subscription subscription)
         {
             calls++;
+
             return Applying(evt)(subscription);
         }
 

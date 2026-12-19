@@ -10,6 +10,7 @@ public static class PlanCatalog
     public static long AttachmentBytes(Plan plan)
     {
         Ensure(plan);
+
         return OneGibibyte;
     }
 
@@ -36,12 +37,15 @@ public static class PlanCatalog
         {
             case "sync":
                 plan = Plan.Sync;
+
                 return true;
             case "sync-open-finance":
                 plan = Plan.SyncOpenFinance;
+
                 return true;
             default:
                 plan = default;
+
                 return false;
         }
     }

@@ -128,7 +128,7 @@ public sealed class UserProfileProvisioningMiddlewareTests
             return Task.FromResult(new UserProfileSnapshot(
                 Guid.NewGuid(), externalSubject, displayName, "BRL", false, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow));
         }
-    
+
 
         public Task RecordEmailAsync(Guid subject, string email, CancellationToken cancellationToken) => Task.CompletedTask;
 

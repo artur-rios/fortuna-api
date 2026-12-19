@@ -20,6 +20,7 @@ public static class BillingStateMapping
         ArgumentNullException.ThrowIfNull(subscription);
 
         Plan? plan = PlanCatalog.TryParseCode(subscription.PlanCode, out var known) ? known : null;
+
         return new SubscriptionSnapshot(
             subscription.Id,
             subscription.CustomerId,

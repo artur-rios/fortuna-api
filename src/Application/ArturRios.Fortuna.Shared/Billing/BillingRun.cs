@@ -41,6 +41,7 @@ public sealed class BillingRun(
             async (userId, ct) =>
             {
                 var subscription = await subscriptions.FindByUserAsync(userId, ct);
+
                 return subscription is not null && IsGrantPastEnd(subscription, now)
                     ? await EndAsync(subscription, now, ct)
                     : Outcome.Skipped;
@@ -61,6 +62,7 @@ public sealed class BillingRun(
 
                 // Moneta not answering leaves it for the next run (UC-91 AF-01); one it has not ended stays as it is.
                 var state = await provider.GetSubscriptionStateAsync(subscription.ProviderSubscriptionId!, ct);
+
                 return state.Outcome switch
                 {
                     BillingOutcomes.Ok when state.Value == SubscriptionCancellationStates.Canceled =>
@@ -79,6 +81,7 @@ public sealed class BillingRun(
             async (userId, ct) =>
             {
                 await effects.RemoveConnectionsAsync(userId, now, ct);
+
                 return Outcome.Done;
             },
             cancellationToken);
@@ -172,12 +175,15 @@ public sealed class BillingRun(
                 {
                     case Outcome.Done:
                         done++;
+
                         break;
                     case Outcome.Deferred:
                         failed++;
+
                         break;
                     default:
                         skipped++;
+
                         break;
                 }
             }
