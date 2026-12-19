@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Erasing an account works on PostgreSQL: it found the user's recurring-transaction jobs with a text search on the
+  job payload, a `jsonb` column there, and failed with `operator does not exist: jsonb ~~ jsonb`, so every erasure
+  failed. The jobs are read by type and matched in memory, and a PostgreSQL test now covers the erasure.
+
 ## [4.5.0] - 2026-12-19
 
 ### Added
