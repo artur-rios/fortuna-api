@@ -161,6 +161,30 @@ public sealed class ApiArchiveFixtureTests
         Assert.NotEmpty(ArchiveComparer.Compare(dropped, left));
     }
 
+    [UnitFact]
+    public void GivenAJobWithoutAConnectionKey_WhenCompared_ThenTheMissingFieldIsReported()
+    {
+        var left = ImportJobArchive("\"status\":\"Completed\",\"connectionId\":\"k\"");
+        var missing = ImportJobArchive("\"status\":\"Completed\"");
+
+        Assert.NotEmpty(ArchiveComparer.Compare(left, missing));
+    }
+
+    [UnitFact]
+    public void GivenImportedRecordIdsOfAnotherJsonType_WhenCompared_ThenTheyAreReported()
+    {
+        var integers = ImportedArchive(1, 2, 1, 2);
+        var strings = BuildZip(
+            ("imported-records", "{\"schemaVersion\":1,\"records\":[" +
+                "{\"id\":\"1\",\"importJobId\":\"j\",\"externalId\":\"a\",\"rawPayload\":{\"n\":1}}," +
+                "{\"id\":\"2\",\"importJobId\":\"j\",\"externalId\":\"b\",\"rawPayload\":{\"n\":2}}]}"),
+            ("transactions", "{\"schemaVersion\":1,\"records\":[" +
+                "{\"publicId\":\"t1\",\"importedRecordId\":\"1\"}," +
+                "{\"publicId\":\"t2\",\"importedRecordId\":\"2\"}]}"));
+
+        Assert.NotEmpty(ArchiveComparer.Compare(integers, strings));
+    }
+
     private static byte[] ImportJobArchive(string jobFields) =>
         BuildZip(
             ("import-jobs", "{\"schemaVersion\":1,\"records\":[{\"publicId\":\"j\"," + jobFields + "}]}"));

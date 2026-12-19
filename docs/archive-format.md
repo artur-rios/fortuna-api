@@ -74,7 +74,7 @@ Never restored, but written (the core writes every part, empty when it holds non
   and references, not today's rules about live parents. A record of a child part (attachment,
   movement, valuation, installment) is as deleted as the archive says.
 - **Attachments.** Two attachments of one transaction may share a `fileName`; each has its own
-  `publicId` and so its own archive path. `sizeInBytes` is the file's length.
+  `publicId` and so its own archive path. `sizeInBytes` is the file's length (an attachment listed in `missingAttachments` has no file).
 - **Imported records** are the only records with no `publicId`: `id` is an integer key, unique
   within one archive and **not preserved**: a restore remaps it (the API restorer assigns new
   keys; the core stores it as `number` and numbers later records above the largest one restored),
@@ -93,13 +93,15 @@ Never restored, but written (the core writes every part, empty when it holds non
   core stores the archive's value in `archive_extra_json` and writes it back verbatim; it
   computes the field only for records it created itself. The API restorer reads such a field
   only where a note says so.
+- ***owner, not restored*** is a field that names the owner or the account (`userId`, and the
+  profile's `publicId`, `email`, `externalSubject`, `createdAt`, `updatedAt`, `isDeleted`,
+  `deletionCascadeId`). A restore ignores the archive's value, and the core writes its own,
+  never the archive's: it never stores the API user's id, email or Heimdall subject.
 - ***schema only*** is a field the schema declares and the builder never writes (the inverse
   side of a many-to-many relation: `financial-accounts.goalIds`, `investments.goalIds`,
   `categories.budgetIds`, `tags.financialTransactionIds`). Readers ignore it, writers omit it.
 - ***derived, not archived*** is a field of the core's output that the archive does not carry;
   the core recomputes it after a restore.
-- A field's `userId` is the owner: a restore attaches every record to the restoring user and
-  ignores the archive's value.
 - Every field of a restored part is in exactly one row of its table; the `createdAt`,
   `updatedAt`, `isDeleted`, `deletionCascadeId`, `userId` and `normalizedName` rows of a part
   apply the rules of the `Common fields` section below.
@@ -112,7 +114,7 @@ Never restored, but written (the core writes every part, empty when it holds non
 | `createdAt`, `updatedAt` | same | written as given |
 | `isDeleted` | `isDeleted` | written as given |
 | `deletionCascadeId` | *kept aside* | preserved exactly by both sides: the API restorer writes it as given; the core keeps it in `archive_extra_json` and writes it back. A record the core soft-deleted itself gets a non-null id (its own id, a cascade of one), so `isDeleted: true` never carries `null` |
-| `userId` | *kept aside* | the owner, implicit |
+| `userId` | *owner, not restored* | the owner: restore ignores the archive's value and attaches every record to the restoring user; the core writes its own user id, never the archive's |
 | `normalizedName`, `normalizedInstrument` | *kept aside* | the name upper-cased for uniqueness checks (API: `ToUpperInvariant`; core: trimmed, upper-cased); the core stores the archive's value, computing it only for records it created |
 
 ## Mapping per part
@@ -123,15 +125,15 @@ Core resource: profile (the signed-in user; not a record resource).
 
 | Archive field | Type | Core field | Notes |
 |---|---|---|---|
-| `createdAt` | date-time | *kept aside* | profile is restored for display name and currency only |
-| `deletionCascadeId` | uuid, nullable | *kept aside* | profile is restored for display name and currency only |
+| `createdAt` | date-time | *owner, not restored* | profile is restored for display name and currency only; the core writes its own value, never the archive's |
+| `deletionCascadeId` | uuid, nullable | *owner, not restored* | profile is restored for display name and currency only; the core writes its own value, never the archive's |
 | `displayCurrencyCode` | string | `displayCurrencyCode` | restored; stored by the core as the profile display currency (output field `displayCurrency`) |
 | `displayName` | string | `displayName` | restored |
-| `email` | string, nullable | *kept aside* | the sign-in identity belongs to Heimdall, not to the data |
-| `externalSubject` | string, nullable | *kept aside* | the sign-in identity belongs to Heimdall, not to the data |
-| `isDeleted` | boolean | *kept aside* | profile is restored for display name and currency only |
-| `publicId` | uuid | *kept aside* | the account keeps its own identity; restore never replaces the profile id |
-| `updatedAt` | date-time | *kept aside* | profile is restored for display name and currency only |
+| `email` | string, nullable | *owner, not restored* | the sign-in identity belongs to Heimdall, not to the data; the core writes its own user's email (or `null`), never the archive's |
+| `externalSubject` | string, nullable | *owner, not restored* | as `email`: the core writes its own subject, never the archive's |
+| `isDeleted` | boolean | *owner, not restored* | profile is restored for display name and currency only; the core writes its own value, never the archive's |
+| `publicId` | uuid | *owner, not restored* | the account keeps its own identity; the core writes its own profile id, never the archive's |
+| `updatedAt` | date-time | *owner, not restored* | profile is restored for display name and currency only; the core writes its own value, never the archive's |
 
 Core fields not in the archive (*derived, not archived*):
 
@@ -154,7 +156,7 @@ Core resource: `accounts`.
 | `openingBalance` | decimal string | `openingBalance` |  |
 | `publicId` | uuid | `id` | identity kept: restore stores the archive id as the record id |
 | `updatedAt` | date-time | `updatedAt` | written as given; restore does not stamp it (soft-deleted records keep their `updatedAt`) |
-| `userId` | uuid | *kept aside* | implicit owner: restore ignores it and attaches every record to the restoring user; the core writes its own user id |
+| `userId` | uuid | *owner, not restored* | the owner: restore ignores the archive's value and attaches every record to the restoring user; the core writes its own user id, never the archive's |
 | `goalIds` | array | *schema only* | declared in the schema, never written; readers ignore, writers omit (the relation is `goals.accountsIds`) |
 
 ### `credit-cards`
@@ -176,7 +178,7 @@ Core resource: `credit-cards`.
 | `normalizedName` | string | *kept aside* | the name upper-cased for uniqueness checks (API: `ToUpperInvariant`; core: trimmed, upper-cased); the API restorer recomputes it from `name`; the core stores the archive's value and writes it back, computing it only for records it created |
 | `publicId` | uuid | `id` | identity kept: restore stores the archive id as the record id |
 | `updatedAt` | date-time | `updatedAt` | written as given; restore does not stamp it (soft-deleted records keep their `updatedAt`) |
-| `userId` | uuid | *kept aside* | implicit owner: restore ignores it and attaches every record to the restoring user; the core writes its own user id |
+| `userId` | uuid | *owner, not restored* | the owner: restore ignores the archive's value and attaches every record to the restoring user; the core writes its own user id, never the archive's |
 
 Core fields not in the archive (*derived, not archived*):
 
@@ -227,7 +229,7 @@ Core resource: `investments`.
 | `normalizedInstrument` | string | *kept aside* | as `normalizedName`, for `instrument` |
 | `publicId` | uuid | `id` | identity kept: restore stores the archive id as the record id |
 | `updatedAt` | date-time | `updatedAt` | written as given; restore does not stamp it (soft-deleted records keep their `updatedAt`) |
-| `userId` | uuid | *kept aside* | implicit owner: restore ignores it and attaches every record to the restoring user; the core writes its own user id |
+| `userId` | uuid | *owner, not restored* | the owner: restore ignores the archive's value and attaches every record to the restoring user; the core writes its own user id, never the archive's |
 | `goalIds` | array | *schema only* | declared in the schema, never written; readers ignore, writers omit (the relation is `goals.investmentsIds`) |
 
 Core fields not in the archive (*derived, not archived*):
@@ -282,7 +284,7 @@ Core resource: `transactions`.
 | `amount` | decimal string | `amount` |  |
 | `appliedRate` | decimal string, nullable | `appliedRate` |  |
 | `categoryId` | uuid | `categoryId` | may name a soft-deleted category: the archive is the truth |
-| `counterpartyId` | uuid, nullable | `counterpartyId` | the core also stores the counterparty name it was created with (`counterparty`); restore sets `counterpartyId` only |
+| `counterpartyId` | uuid, nullable | `counterpartyId` | restore writes `counterpartyId` only; the counterparty name is derived from it (not archived) |
 | `createdAt` | date-time | `createdAt` | written as given; restore does not stamp it |
 | `creditCardId` | uuid, nullable | `creditCardId` |  |
 | `currencyCode` | string | `currencyCode` | the currency of the account or card; reference data |
@@ -307,7 +309,7 @@ Core resource: `transactions`.
 | `sourceType` | enum name | `sourceType` | enum, see Encodings |
 | `statementId` | uuid, nullable | `statementId` |  |
 | `updatedAt` | date-time | `updatedAt` | written as given; restore does not stamp it (soft-deleted records keep their `updatedAt`) |
-| `userId` | uuid | *kept aside* | implicit owner: restore ignores it and attaches every record to the restoring user; the core writes its own user id |
+| `userId` | uuid | *owner, not restored* | the owner: restore ignores the archive's value and attaches every record to the restoring user; the core writes its own user id, never the archive's |
 | `tagsIds` | array | `tagIds` | the archive names the skip navigation `tags`; the core field is `tagIds` |
 
 Core fields not in the archive (*derived, not archived*):
@@ -367,7 +369,7 @@ Core resource: `recurring-transactions`.
 |---|---|---|---|
 | `amount` | decimal string | `amount` |  |
 | `categoryId` | uuid | `categoryId` |  |
-| `counterpartyId` | uuid, nullable | `counterpartyId` | the core also stores the counterparty name it was created with (`counterparty`) |
+| `counterpartyId` | uuid, nullable | `counterpartyId` | the counterparty name is derived from it (not archived) |
 | `createdAt` | date-time | `createdAt` | written as given; restore does not stamp it |
 | `creditCardId` | uuid, nullable | `creditCardId` |  |
 | `currencyCode` | string | `currencyCode` |  |
@@ -382,11 +384,11 @@ Core resource: `recurring-transactions`.
 | `publicId` | uuid | `id` | identity kept: restore stores the archive id as the record id |
 | `startsOn` | date | `startsOn` |  |
 | `updatedAt` | date-time | `updatedAt` | written as given; restore does not stamp it (soft-deleted records keep their `updatedAt`) |
-| `userId` | uuid | *kept aside* | implicit owner: restore ignores it and attaches every record to the restoring user; the core writes its own user id |
+| `userId` | uuid | *owner, not restored* | the owner: restore ignores the archive's value and attaches every record to the restoring user; the core writes its own user id, never the archive's |
 
 Core fields not in the archive (*derived, not archived*):
 
-- `counterpartyName`, `nextOccurrences` (computed from the rule)
+- `counterpartyName` (derived from `counterpartyId`), `nextOccurrences` (computed from the rule)
 
 ### `categories`
 
@@ -402,7 +404,7 @@ Core resource: `categories`.
 | `parentId` | uuid, nullable | `parentId` | a parent may be soft-deleted |
 | `publicId` | uuid | `id` | identity kept: restore stores the archive id as the record id |
 | `updatedAt` | date-time | `updatedAt` | written as given; restore does not stamp it (soft-deleted records keep their `updatedAt`) |
-| `userId` | uuid | *kept aside* | implicit owner: restore ignores it and attaches every record to the restoring user; the core writes its own user id |
+| `userId` | uuid | *owner, not restored* | the owner: restore ignores the archive's value and attaches every record to the restoring user; the core writes its own user id, never the archive's |
 | `budgetIds` | array | *schema only* | declared in the schema, never written; readers ignore, writers omit (the relation is `budgets.categoriesIds`) |
 
 Core fields not in the archive (*derived, not archived*):
@@ -422,7 +424,7 @@ Core resource: `tags`.
 | `normalizedName` | string | *kept aside* | the name upper-cased for uniqueness checks (API: `ToUpperInvariant`; core: trimmed, upper-cased); the API restorer recomputes it from `name`; the core stores the archive's value and writes it back, computing it only for records it created |
 | `publicId` | uuid | `id` | identity kept: restore stores the archive id as the record id |
 | `updatedAt` | date-time | `updatedAt` | written as given; restore does not stamp it (soft-deleted records keep their `updatedAt`) |
-| `userId` | uuid | *kept aside* | implicit owner: restore ignores it and attaches every record to the restoring user; the core writes its own user id |
+| `userId` | uuid | *owner, not restored* | the owner: restore ignores the archive's value and attaches every record to the restoring user; the core writes its own user id, never the archive's |
 | `financialTransactionIds` | array | *schema only* | declared in the schema, never written; readers ignore, writers omit (the relation is `transactions.tagsIds`) |
 
 ### `counterparties`
@@ -438,7 +440,7 @@ Core resource: `counterparties`.
 | `normalizedName` | string | *kept aside* | the name upper-cased for uniqueness checks (API: `ToUpperInvariant`; core: trimmed, upper-cased); the API restorer recomputes it from `name`; the core stores the archive's value and writes it back, computing it only for records it created |
 | `publicId` | uuid | `id` | identity kept: restore stores the archive id as the record id |
 | `updatedAt` | date-time | `updatedAt` | written as given; restore does not stamp it (soft-deleted records keep their `updatedAt`) |
-| `userId` | uuid | *kept aside* | implicit owner: restore ignores it and attaches every record to the restoring user; the core writes its own user id |
+| `userId` | uuid | *owner, not restored* | the owner: restore ignores the archive's value and attaches every record to the restoring user; the core writes its own user id, never the archive's |
 
 ### `budgets`
 
@@ -456,7 +458,7 @@ Core resource: `budgets`.
 | `periodType` | enum name | `periodType` | enum, see Encodings |
 | `publicId` | uuid | `id` | identity kept: restore stores the archive id as the record id |
 | `updatedAt` | date-time | `updatedAt` | written as given; restore does not stamp it (soft-deleted records keep their `updatedAt`) |
-| `userId` | uuid | *kept aside* | implicit owner: restore ignores it and attaches every record to the restoring user; the core writes its own user id |
+| `userId` | uuid | *owner, not restored* | the owner: restore ignores the archive's value and attaches every record to the restoring user; the core writes its own user id, never the archive's |
 | `categoriesIds` | array | `categoryIds` | the archive names the skip navigation `categories`; the core field is `categoryIds` |
 
 Core fields not in the archive (*derived, not archived*):
@@ -478,7 +480,7 @@ Core resource: `goals`.
 | `targetAmount` | decimal string | `targetAmount` |  |
 | `targetDate` | date | `targetDate` | not required to lie in the future on restore (the archive is the truth) |
 | `updatedAt` | date-time | `updatedAt` | written as given; restore does not stamp it (soft-deleted records keep their `updatedAt`) |
-| `userId` | uuid | *kept aside* | implicit owner: restore ignores it and attaches every record to the restoring user; the core writes its own user id |
+| `userId` | uuid | *owner, not restored* | the owner: restore ignores the archive's value and attaches every record to the restoring user; the core writes its own user id, never the archive's |
 | `accountsIds` | array | `accountIds` | the skip navigation `accounts` |
 | `investmentsIds` | array | `investmentIds` | the skip navigation `investments` |
 
@@ -498,7 +500,7 @@ Core resource: attachments (child of transactions).
 | `fileName` | string | `fileName` | the file name as uploaded; two attachments may share it |
 | `isDeleted` | boolean | `isDeleted` | written as given, so a soft-deleted record stays soft-deleted |
 | `publicId` | uuid | `id` | identity kept: restore stores the archive id as the record id |
-| `sizeInBytes` | integer | `sizeInBytes` | must equal the file's length; a mismatch refuses the restore |
+| `sizeInBytes` | integer | `sizeInBytes` | must equal the file's length, a mismatch refuses the restore; except for an attachment listed in `missingAttachments` (its `archivePath` is `null`), which has no file to check |
 | `storageKey` | string | *kept aside* | the API's object-store key: the API restorer stores the file under a key of its own; the core stores the value and writes it back, or `attachments/{publicId:N}` for attachments it created; no reader uses it |
 | `transactionId` | uuid | `transactionId` |  |
 | `updatedAt` | date-time | `updatedAt` | written as given; restore does not stamp it (soft-deleted records keep their `updatedAt`) |
@@ -522,7 +524,7 @@ Core resource: import jobs (the core keeps them as operation jobs, not as a reco
 | `sourceType` | enum name | `kind` and *kept aside* | `Excel` is `/api/imports/excel`, `Pdf` is `/api/imports/pdf`; `Manual` and `Pluggy` jobs are restored as records whose `sourceType` is kept aside (stored verbatim, written back); a restored job is never re-run |
 | `status` | enum name | `status` | enum, see Encodings; restored as given, a `Pending` or `Running` job included; it is never re-run |
 | `updatedAt` | date-time | `updatedAt` | written as given |
-| `userId` | uuid | *kept aside* | implicit owner: restore ignores it and attaches every record to the restoring user; the core writes its own user id |
+| `userId` | uuid | *owner, not restored* | the owner: restore ignores the archive's value and attaches every record to the restoring user; the core writes its own user id, never the archive's |
 
 Core fields not in the archive (*derived, not archived*):
 
@@ -553,7 +555,7 @@ Core fields not in the archive (*derived, not archived*):
    unreadable `manifest.json`; another `archiveType`; a `schemaVersion` other than 1 (manifest or
    part); a restored part or attachment file the manifest lists that is missing; a record its
    entity's rules refuse (shape, required fields, enum names, decimal strings, `sizeInBytes`
-   that disagrees with the file); a reference to a record the archive does not contain; an
+   that disagrees with the file, unless the attachment is listed in `missingAttachments`, which has no file to check); a reference to a record the archive does not contain; an
    unknown currency code.
 2. **References** point to records of the archive only: `categoryId` to `categories`,
    `financialAccountId` to `financial-accounts`, and so on. A reference to a never-restored part
@@ -569,8 +571,8 @@ Core fields not in the archive (*derived, not archived*):
    transaction and the investment movement of an account-to-investment transfer, which both
    sides keep). The core marks the legs (`isTransfer: true`, `transferId`); the API needs no
    mark. The legs are archived as ordinary transactions in `transactions`.
-5. **Counterparty names.** A transaction or rule stores `counterpartyId` only; the core's own
-   `counterparty` name is set from the counterparty's `name`.
+5. **Counterparty names.** A transaction or rule is archived with `counterpartyId` only; the name
+   is derived from the counterparty record, never archived and never restored.
 6. **Totals and counts** (`purchaseTotal`, `amountDue` of a statement, the counts of an import
    job) are *kept aside*: the core stores and writes back the archive's values, and computes them
    only for records it created. The API restorer writes the archive's values too.
@@ -613,7 +615,7 @@ The questions the first draft left open are settled:
 3. Pluggy and Manual import jobs, like `Pending` and `Running` ones, are restored in the core as
    records with `sourceType` kept aside and are never re-run.
 4. Counterparty names and `tags` objects are derived; the restore writes `counterpartyId` and
-   `tagIds`.
+   `tagIds` only.
 5. Investment movements recorded from an account have no `financialAccountId` in the archive;
    restored movements have none.
 6. Attachment files sit at `attachments/{publicId:N}/{safeFileName}` (the core aligns its dashed

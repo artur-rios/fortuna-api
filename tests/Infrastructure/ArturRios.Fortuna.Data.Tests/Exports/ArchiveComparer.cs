@@ -99,7 +99,7 @@ internal static partial class ArchiveComparer
 
         foreach (var record in records.OfType<JsonObject>())
         {
-            if (record["publicId"] is JsonValue id && record["connectionId"] is null)
+            if (record["publicId"] is JsonValue id && record.ContainsKey("connectionId") && record["connectionId"] is null)
             {
                 result.Add(id.ToString());
             }
@@ -170,7 +170,7 @@ internal static partial class ArchiveComparer
         var number = 0;
         foreach (var record in ordered)
         {
-            if (record["id"] is not null)
+            if (IsInteger(record["id"]))
             {
                 map[record["id"]!.ToJsonString()] = (++number).ToString(CultureInfo.InvariantCulture);
             }
@@ -178,6 +178,9 @@ internal static partial class ArchiveComparer
 
         return map;
     }
+
+    private static bool IsInteger(JsonNode? node) =>
+        node is JsonValue value && (value.TryGetValue<long>(out _) || value.TryGetValue<int>(out _));
 
     private static string PartName(string path)
     {
@@ -259,14 +262,19 @@ internal static partial class ArchiveComparer
             reduced.Remove("connectionId");
         }
 
-        if ((part == "imported-records" && reduced["id"] is not null) ||
-            (part == "transactions" && reduced["importedRecordId"] is not null))
+        var idField = part switch
         {
-            var name = part == "imported-records" ? "id" : "importedRecordId";
-            var key = reduced[name]!.ToJsonString();
-            reduced[name] = importedIds.TryGetValue(key, out var number)
-                ? JsonValue.Create(long.Parse(number, CultureInfo.InvariantCulture))
-                : JsonValue.Create("unknown-imported-record-" + key);
+            "imported-records" => "id",
+            "transactions" => "importedRecordId",
+            _ => null
+        };
+
+        // Only integer keys are renumbered; any other JSON type, or a key no record owns, stays
+        // as written and so differs from the renumbered side.
+        if (idField is not null && IsInteger(reduced[idField]) &&
+            importedIds.TryGetValue(reduced[idField]!.ToJsonString(), out var number))
+        {
+            reduced[idField] = JsonValue.Create(long.Parse(number, CultureInfo.InvariantCulture));
         }
 
         return reduced;
