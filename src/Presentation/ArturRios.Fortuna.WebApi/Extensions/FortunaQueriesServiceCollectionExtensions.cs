@@ -55,6 +55,7 @@ public static class FortunaQueriesServiceCollectionExtensions
             GoalProgressDetailOutput, GetGoalProgressQueryHandler,
             GetGoalProgressQueryValidator>();
         services.AddScoped<IQueryHandlerAsync<GetServerQuery, ServerQueryOutput>, GetServerQueryHandler>();
+        services.AddScoped<IQueryHandlerAsync<GetSubscriptionQuery, SubscriptionQueryOutput>, GetSubscriptionQueryHandler>();
         services.AddScoped<IQueryHandlerAsync<ListSupportedCurrenciesQuery,
             ListSupportedCurrenciesQueryOutput>, ListSupportedCurrenciesQueryHandler>();
         services.AddValidatedQueryHandler<GetCurrencyByCodeQuery,

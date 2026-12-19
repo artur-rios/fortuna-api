@@ -53,6 +53,14 @@ public static class FortunaCommandsServiceCollectionExtensions
         // Not audited: an anonymous provider's event, recorded in billing_event itself.
         services.AddScoped<ICommandHandlerAsync<ReceiveBillingEventCommand,
             ReceiveBillingEventCommandOutput>, ReceiveBillingEventCommandHandler>();
+        services.AddAuditedCommandHandler<StartCheckoutCommand,
+            StartCheckoutCommandOutput, StartCheckoutCommandHandler, StartCheckoutCommandValidator>();
+        services.AddAuditedCommandHandler<ChangePlanCommand,
+            ChangePlanCommandOutput, ChangePlanCommandHandler, ChangePlanCommandValidator>();
+        services.AddAuditedCommandHandler<CancelSubscriptionCommand,
+            CancelSubscriptionCommandOutput, CancelSubscriptionCommandHandler>();
+        services.AddAuditedCommandHandler<OpenCustomerAreaCommand,
+            OpenCustomerAreaCommandOutput, OpenCustomerAreaCommandHandler>();
         services.AddScoped<ICommandHandlerAsync<GetRegistrationModeThroughApiCommand,
             GetRegistrationModeThroughApiCommandOutput>, GetRegistrationModeThroughApiCommandHandler>();
         services.AddAuditedCommandHandler<ResetPasswordThroughApiCommand,
