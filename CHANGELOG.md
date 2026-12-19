@@ -16,28 +16,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Subscription:** `GET /api/subscription`, `POST /api/subscription/checkout`, `/change`, `/cancellation` and
     `/portal` read, start, change and cancel it, and open Moneta's customer area.
   - **Moneta's events:** `POST /api/billing/{provider}/webhook` applies the signed events to the subscription
-    and its ledger.
+    and its ledger. A second paid subscription that goes live while one is live (two checkouts paid at once) never
+    replaces it: it is recorded, not applied, and logged at Error for the owner to refund or cancel at Moneta,
+    unless Moneta says the one held was already cancelled. A live event on a price that maps to no plan is logged at
+    Error too.
   - **Gates:** a user without a subscription, with an unpaid one, or past a plan's limit is refused with the codes
     `subscription-required`, `open-finance-required`, `payment-overdue`, `connection-limit`, `attachment-quota`
     and `billing-unavailable`; the checkout, change and cancellation answer `subscription-exists`,
-    `no-paid-subscription` and `paid-subscription-live`.
-  - **Grants:** an administrator lists the users with their subscriptions and grants a plan to a user or removes it
-    (`PUT` and `DELETE /api/users/{id}/grant`).
+    `no-paid-subscription` and `paid-subscription-live`. Retrying a failed Pluggy synchronization
+    (`POST /api/import-jobs/{id}/retry`) is refused as `/sync` is, and a synchronization queued before a suspension
+    or a move to a plan without Open Finance fails with that reason.
+  - **Cancellation:** a cancellation Moneta refuses because it already cancelled the subscription (an end event
+    Fortuna missed) ends it here and answers `202` with that date.
+  - **Grants:** an administrator lists the users with their subscriptions (`GET /api/users`) and grants a plan to a
+    user or removes it (`PUT` and `DELETE /api/users/{id}/grant`). A grant keeps the Moneta customer, so a past
+    payer still opens the customer area.
   - **Daily run:** ends subscriptions, warns by email before the deletion, deletes the data of a subscription
-    ended for the retention period, and removes the user's Pluggy items.
+    ended for the retention period, and removes the user's Pluggy items. It asks Moneta about every live paid
+    subscription a day past its period end, and a subscription it ends on Moneta's word is not resumed by an older
+    event that arrives late.
   - **Profile email:** read from Heimdall.
   - **Settings:** `FORTUNA_PAYMENTS_ENABLED`, `FORTUNA_MONETA_BASE_URL`, `FORTUNA_MONETA_API_KEY`,
     `FORTUNA_MONETA_WEBHOOK_SECRET`, `FORTUNA_MONETA_PRICE_IDS`, `FORTUNA_MONETA_SUCCESS_URL`,
     `FORTUNA_MONETA_CANCEL_URL`, `FORTUNA_MONETA_RETURN_URL`, `FORTUNA_SUBSCRIPTION_RETENTION_DAYS` (30, 1 to 365),
     `FORTUNA_SUBSCRIPTION_WARNING_DAYS` (7, below the retention), `FORTUNA_HERMES_BASE_URL` and
-    `FORTUNA_HERMES_API_KEY`.
-  - **Migration:** `AddBilling`, in both databases (SQLite and PostgreSQL).
+    `FORTUNA_HERMES_API_KEY`; with payments off only `FORTUNA_PAYMENTS_ENABLED` is read.
+  - **Migration:** `AddBilling`, in both databases (SQLite and PostgreSQL), with the subscription indexed by Moneta's
+    subscription id.
   - **Native core:** the new routes are not generated; it has no plans.
 
 ### Changed
 
 - Erasing an account with payments on first cancels a live paid subscription at Moneta, and queues the deletion of
-  the user's Pluggy items.
+  the user's Pluggy items. It is refused with `503 billing-unavailable` only while Moneta cannot say the
+  subscription is cancelled: one Moneta already cancelled is erased. With payments off, erasing a profile whose paid
+  subscription is still live logs a warning naming it, for the owner to cancel at Moneta by hand.
 
 ## [4.5.1] - 2026-12-19
 
