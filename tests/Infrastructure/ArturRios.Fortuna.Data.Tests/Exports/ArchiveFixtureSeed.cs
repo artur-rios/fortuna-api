@@ -205,6 +205,12 @@ internal static class ArchiveFixtureSeed
         var secondInstallment = new FinancialTransaction(
             user, card, groceries, TransactionDirection.Expense, 150m, new DateOnly(2026, 10, 6), at(-4),
             "Phone 2/2");
+        var laptopOne = new FinancialTransaction(
+            user, secondCard, groceries, TransactionDirection.Expense, 500m, new DateOnly(2026, 9, 2), at(-8),
+            "Laptop 1/2");
+        var laptopTwo = new FinancialTransaction(
+            user, secondCard, groceries, TransactionDirection.Expense, 500m, new DateOnly(2026, 10, 2), at(-8),
+            "Laptop 2/2");
         var pluggyTransaction = new FinancialTransaction(
             user, checking, groceries, TransactionDirection.Expense, 12.90m, today.AddDays(-31), at(-31),
             "Bakery");
@@ -214,12 +220,17 @@ internal static class ArchiveFixtureSeed
             "Rent (recurring)");
         context.AddRange(
             market, pay, deleted, withDeletedCategory, abroad, rentPayment, transferOut, transferIn,
-            investOut, cardPurchase, firstInstallment, secondInstallment, pluggyTransaction, recurringMade);
+            investOut, cardPurchase, firstInstallment, secondInstallment, laptopOne, laptopTwo, pluggyTransaction, recurringMade);
         await context.SaveChangesAsync();
 
         var plan = new InstallmentPlan(card, 300m, 2, new DateOnly(2026, 9, 6), at(-4));
         context.Add(plan);
         await context.SaveChangesAsync();
+        var laptopPlan = new InstallmentPlan(secondCard, 1000m, 2, new DateOnly(2026, 9, 2), at(-8));
+        context.Add(laptopPlan);
+        await context.SaveChangesAsync();
+        laptopPlan.AddInstallment(laptopOne, 1, at(-8));
+        laptopPlan.AddInstallment(laptopTwo, 2, at(-8));
         plan.AddInstallment(firstInstallment, 1, at(-4));
         plan.AddInstallment(secondInstallment, 2, at(-4));
         cardPurchase.AssignToStatement(statement, false, at(-5));
@@ -267,16 +278,11 @@ internal static class ArchiveFixtureSeed
         deleted.SoftDeleteFromCascade(Id(90, 1), at(-24));
         hobby.SoftDeleteFromCascade(Id(90, 2), at(-21));
 
-        // Audit trail and a local-only record the archive keeps but a restore never reads
-        var subject = new AuditSubject(user);
-        context.Add(subject);
-        Pin(context, subject, 20, 1);
-        context.AddRange(
-            new AuditEntry(subject.SubjectReference, "CreateTransaction", "Transaction", market.PublicId,
-                AuditOutcome.Succeeded, null, at(-44)),
-            new AuditEntry(subject.SubjectReference, "DeleteTransaction", "Transaction", deleted.PublicId,
-                AuditOutcome.Succeeded, null, at(-24)));
-        await context.SaveChangesAsync();
+        // One cascade over a transfer and both of its legs, as deleting the transfer does.
+        var wireCascade = Id(90, 3);
+        wirePlan.SoftDeleteFromCascade(wireCascade, at(-7));
+        wireOut.SoftDeleteFromCascade(wireCascade, at(-7));
+        wireIn.SoftDeleteFromCascade(wireCascade, at(-7));
 
         // Pin every public identifier last, in a fixed order, so nothing depends on insertion.
         PinAll(context, new object[] { housing, groceries, salary, hobby, rent }, 2);
@@ -291,16 +297,25 @@ internal static class ArchiveFixtureSeed
         PinAll(context, new object[]
         {
             market, pay, deleted, withDeletedCategory, abroad, rentPayment, transferOut, transferIn, investOut,
-            cardPurchase, firstInstallment, secondInstallment, pluggyTransaction, recurringMade, wireOut, wireIn
+            cardPurchase, firstInstallment, secondInstallment, laptopOne, laptopTwo, pluggyTransaction, recurringMade, wireOut, wireIn
         }, 11);
         PinAll(context, context.Transfers.Local.OrderBy(item => item.OutboundTransaction.OccurredOn).ToArray(), 12);
-        PinAll(context, new object[] { plan }, 13);
+        PinAll(context, new object[] { plan, laptopPlan }, 13);
         PinAll(context, new object[] { recurring, yearly }, 14);
         PinAll(context, context.Budgets.Local.OrderBy(item => item.Amount).ToArray(), 15);
         PinAll(context, context.Goals.Local.OrderBy(item => item.TargetAmount).ToArray(), 16);
         PinAll(context, new object[] { connection }, 17);
         PinAll(context, new object[] { excelJob, pluggyJob }, 18);
         PinAll(context, new object[] { receiptOne, receiptTwo, invoice }, 19);
+        // Audit trail (written once the ids are pinned, so its references are fixed too)
+        var subject = new AuditSubject(user);
+        context.Add(subject);
+        Pin(context, subject, 20, 1);
+        context.AddRange(
+            new AuditEntry(subject.SubjectReference, "CreateTransaction", "Transaction", market.PublicId,
+                AuditOutcome.Succeeded, null, at(-44)),
+            new AuditEntry(subject.SubjectReference, "DeleteTransaction", "Transaction", deleted.PublicId,
+                AuditOutcome.Succeeded, null, at(-24)));
         await context.SaveChangesAsync();
 
         return new ArchiveFixtureIds(
