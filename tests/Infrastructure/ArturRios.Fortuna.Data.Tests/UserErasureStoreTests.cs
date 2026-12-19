@@ -87,6 +87,33 @@ public sealed class UserErasureStoreTests
     }
 
     [FunctionalFact]
+    public async Task GivenPostgreSql_WhenErased_ThenOwnedRecordsAndRecurringJobsAreGone()
+    {
+        // The background-job payload is jsonb there: the erasure once matched it with LIKE, which PostgreSQL refuses.
+        await using var database = await Billing.BillingTestDatabase.CreateAsync(Billing.BillingTestDatabase.PostgreSql);
+        var objects = new RecordingObjectStore();
+        SeedResult seeded;
+        await using (var context = database.CreateContext())
+        {
+            seeded = await SeedAsync(context, objects, attachmentCount: 1);
+
+            var result = await Store(context, objects).EraseAsync(
+                seeded.UserId,
+                DateTimeOffset.Parse("2026-09-09T22:00:00Z"),
+                CancellationToken.None);
+
+            Assert.NotNull(result);
+            Assert.Equal(3, result.Erased["jobs"]);
+        }
+
+        await using var assertion = database.CreateContext();
+        Assert.False(await assertion.UserProfiles.AnyAsync(item => item.PublicId == seeded.UserId));
+        Assert.False(await HasAnyOwnedRowAsync(assertion, seeded.InternalUserId));
+        Assert.Empty(await assertion.BackgroundJobs.ToListAsync());
+        Assert.Empty(objects.Keys);
+    }
+
+    [FunctionalFact]
     public async Task GivenObjectDeletionFailure_WhenErased_ThenErasureCommitsAndUndeletedObjectIsReported()
     {
         var path = TemporaryDatabasePath();

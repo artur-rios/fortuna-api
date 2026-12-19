@@ -42,57 +42,12 @@ public sealed class EfUserErasureStore(
         }
         var subjectReference = auditSubject.SubjectReference;
 
-        var accountIds = await context.FinancialAccounts
-            .Where(item => item.UserId == user.Id)
-            .Select(item => item.Id)
-            .ToArrayAsync(cancellationToken);
-        var cardIds = await context.CreditCards
-            .Where(item => item.UserId == user.Id)
-            .Select(item => item.Id)
-            .ToArrayAsync(cancellationToken);
-        var investmentIds = await context.Investments
-            .Where(item => item.UserId == user.Id)
-            .Select(item => item.Id)
-            .ToArrayAsync(cancellationToken);
-        var transactionIds = await context.FinancialTransactions
-            .Where(item => item.UserId == user.Id)
-            .Select(item => item.Id)
-            .ToArrayAsync(cancellationToken);
-        var importJobs = await context.ImportJobs
-            .Where(item => item.UserId == user.Id)
-            .Select(item => new { item.Id, item.PublicId })
-            .ToArrayAsync(cancellationToken);
-        var exports = await context.DataExports
-            .Where(item => item.UserId == user.Id)
-            .Select(item => new { item.BackgroundJobId, item.StorageKey })
-            .ToArrayAsync(cancellationToken);
-        var importJobIds = importJobs.Select(item => item.Id).ToArray();
-        var importJobPublicIds = importJobs.Select(item => item.PublicId).ToArray();
-        var exportJobIds = exports.Select(item => item.BackgroundJobId).OfType<Guid>().ToArray();
-        var importJobKeys = importJobPublicIds
-            .SelectMany(id => new[]
-            {
-                $"excel-import:{id:N}",
-                $"pdf-invoice-import:{id:N}",
-                $"pluggy-synchronization:{id:N}"
-            })
-            .ToArray();
-        var userPayloadMarker = user.PublicId.ToString("D");
-        var backgroundJobIds = await context.BackgroundJobs
-            .Where(item => exportJobIds.Contains(item.Id) ||
-                           importJobKeys.Contains(item.IdempotencyKey) ||
-                           (item.Type == "recurring-transaction-materialization" &&
-                            item.Payload.Contains(userPayloadMarker)))
-            .Select(item => item.Id)
-            .ToArrayAsync(cancellationToken);
-        var attachmentKeys = await context.Attachments
-            .Where(item => transactionIds.Contains(item.TransactionId))
-            .Select(item => item.StorageKey)
-            .ToArrayAsync(cancellationToken);
-        var objectKeys = attachmentKeys
-            .Concat(exports.Select(item => item.StorageKey).OfType<string>())
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
+        var records = await UserRecordsDeletion.CollectAsync(context, user, cancellationToken);
+        var (accountIds, cardIds, investmentIds, transactionIds) =
+            (records.AccountIds, records.CardIds, records.InvestmentIds, records.TransactionIds);
+        var importJobIds = records.ImportJobIds;
+        var backgroundJobIds = records.BackgroundJobIds;
+        var objectKeys = records.ObjectKeys;
 
         var movementIds = context.InvestmentMovements
             .Where(item => investmentIds.Contains(item.InvestmentId))
@@ -122,9 +77,9 @@ public sealed class EfUserErasureStore(
                 item => item.UserId == user.Id, cancellationToken);
         var counts = new Dictionary<string, int>(StringComparer.Ordinal)
         {
-            ["attachments"] = attachmentKeys.Length,
-            ["exports"] = exports.Length,
-            ["imports"] = importJobs.Length + importedRecordCount,
+            ["attachments"] = records.AttachmentKeys.Length,
+            ["exports"] = records.ExportCount,
+            ["imports"] = importJobIds.Length + importedRecordCount,
             ["jobs"] = backgroundJobIds.Length,
             ["credentials"] = await context.LocalAccounts.CountAsync(
                 item => item.UserId == user.Id, cancellationToken),
@@ -151,15 +106,8 @@ public sealed class EfUserErasureStore(
         }
 
         await context.SaveChangesAsync(cancellationToken);
-        await DeleteDependentsAsync(
-            user.Id,
-            accountIds,
-            cardIds,
-            investmentIds,
-            transactionIds,
-            importJobIds,
-            backgroundJobIds,
-            cancellationToken);
+        await UserRecordsDeletion.DeleteRecordsAsync(context, records, cancellationToken);
+        await DeleteAccountStateAsync(user.Id, cancellationToken);
 
         if (liveConnections.Count > 0)
         {
@@ -213,93 +161,12 @@ public sealed class EfUserErasureStore(
             deletion.Orphaned.Count == 0 ? null : deletion.Orphaned);
     }
 
-    private async Task DeleteDependentsAsync(
-        long userId,
-        long[] accountIds,
-        long[] cardIds,
-        long[] investmentIds,
-        long[] transactionIds,
-        long[] importJobIds,
-        Guid[] backgroundJobIds,
-        CancellationToken cancellationToken)
+    /// <summary>
+    ///     What only an erasure removes, after the user's records (<see cref="UserRecordsDeletion" />): the billing
+    ///     state and the sign-in credentials.
+    /// </summary>
+    private async Task DeleteAccountStateAsync(long userId, CancellationToken cancellationToken)
     {
-        // Link tables are first so Restrict relationships remain an active safety net.
-        await context.Set<Dictionary<string, object>>("FinancialTransactionTag")
-            .Where(item => transactionIds.Contains(EF.Property<long>(item, "FinancialTransactionId")))
-            .ExecuteDeleteAsync(cancellationToken);
-        await context.Set<Dictionary<string, object>>("GoalAccount")
-            .Where(item => accountIds.Contains(EF.Property<long>(item, "AccountId")))
-            .ExecuteDeleteAsync(cancellationToken);
-        await context.Set<Dictionary<string, object>>("GoalInvestment")
-            .Where(item => investmentIds.Contains(EF.Property<long>(item, "InvestmentId")))
-            .ExecuteDeleteAsync(cancellationToken);
-        var categoryIds = context.Categories.Where(item => item.UserId == userId).Select(item => item.Id);
-        await context.Set<Dictionary<string, object>>("BudgetCategory")
-            .Where(item => categoryIds.Contains(EF.Property<long>(item, "CategoryId")))
-            .ExecuteDeleteAsync(cancellationToken);
-
-        await context.Attachments
-            .Where(item => transactionIds.Contains(item.TransactionId))
-            .ExecuteDeleteAsync(cancellationToken);
-        var movementIds = context.InvestmentMovements
-            .Where(item => investmentIds.Contains(item.InvestmentId))
-            .Select(item => item.Id);
-        await context.Transfers.Where(item =>
-                transactionIds.Contains(item.OutboundTransactionId) ||
-                (item.InboundTransactionId.HasValue && transactionIds.Contains(item.InboundTransactionId.Value)) ||
-                (item.InboundInvestmentMovementId.HasValue && movementIds.Contains(item.InboundInvestmentMovementId.Value)))
-            .ExecuteDeleteAsync(cancellationToken);
-        await context.CreditCardStatements
-            .Where(item => cardIds.Contains(item.CreditCardId))
-            .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.SettlementTransactionId, (long?)null), cancellationToken);
-        await context.FinancialTransactions
-            .Where(item => item.UserId == userId)
-            .ExecuteDeleteAsync(cancellationToken);
-        await context.InvestmentValuations
-            .Where(item => investmentIds.Contains(item.InvestmentId))
-            .ExecuteDeleteAsync(cancellationToken);
-        await context.InvestmentMovements
-            .Where(item => investmentIds.Contains(item.InvestmentId))
-            .ExecuteDeleteAsync(cancellationToken);
-        await context.CreditCardStatements
-            .Where(item => cardIds.Contains(item.CreditCardId))
-            .ExecuteDeleteAsync(cancellationToken);
-        await context.InstallmentPlans
-            .Where(item => cardIds.Contains(item.CreditCardId))
-            .ExecuteDeleteAsync(cancellationToken);
-        await context.RecurringTransactions
-            .Where(item => item.UserId == userId)
-            .ExecuteDeleteAsync(cancellationToken);
-
-        await context.ConnectionResources
-            .Where(item => item.Connection.UserId == userId)
-            .ExecuteDeleteAsync(cancellationToken);
-        await context.ImportedRecords
-            .Where(item => importJobIds.Contains(item.ImportJobId))
-            .ExecuteDeleteAsync(cancellationToken);
-        await context.ImportJobs
-            .Where(item => item.UserId == userId)
-            .ExecuteDeleteAsync(cancellationToken);
-        await context.DataExports
-            .Where(item => item.UserId == userId)
-            .ExecuteDeleteAsync(cancellationToken);
-        await context.BackgroundJobs
-            .Where(item => backgroundJobIds.Contains(item.Id))
-            .ExecuteDeleteAsync(cancellationToken);
-
-        await context.Budgets.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
-        await context.Goals.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
-        await context.Investments.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
-        await context.CreditCards.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
-        await context.FinancialAccounts.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
-        await context.Categories.Where(item => item.UserId == userId)
-            .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.ParentId, (long?)null), cancellationToken);
-        await context.Categories.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
-        await context.Tags.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
-        await context.Counterparties.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
-        await context.Connections.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
-        await context.ProcessingConsents.Where(item => item.UserId == userId)
-            .ExecuteDeleteAsync(cancellationToken);
         // Billing state is not the user's record: the subscription goes, the provider's events stay unlinked.
         await context.BillingEvents.Where(item => item.UserId == userId)
             .ExecuteUpdateAsync(setters => setters.SetProperty(item => item.UserId, (long?)null), cancellationToken);
