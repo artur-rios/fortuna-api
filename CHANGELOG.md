@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.5.0] - 2026-12-19
+
 ### Added
 
 - The native core builds for the web: `ci/native-web.sh build` compiles it to WebAssembly (`wasm32-unknown-unknown`,
@@ -681,7 +683,8 @@ holders sign in again.
 - A public liveness check that reports the API contract version, an administrator-only detailed health check, and
   Prometheus metrics on a private port.
 
-[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.4.1...HEAD
+[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.5.0...HEAD
+[4.5.0]: https://github.com/artur-rios/fortuna-api/compare/v4.4.1...v4.5.0
 [4.4.1]: https://github.com/artur-rios/fortuna-api/compare/v4.4.0...v4.4.1
 [4.4.0]: https://github.com/artur-rios/fortuna-api/compare/v4.3.0...v4.4.0
 [4.3.0]: https://github.com/artur-rios/fortuna-api/compare/v4.2.0...v4.3.0
