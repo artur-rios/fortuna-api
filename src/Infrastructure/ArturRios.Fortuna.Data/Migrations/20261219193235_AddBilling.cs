@@ -123,6 +123,12 @@ namespace ArturRios.Fortuna.Data.Migrations
                 column: "completed_at");
 
             migrationBuilder.CreateIndex(
+                name: "ix_subscription_provider_subscription_id",
+                schema: "fortuna",
+                table: "subscription",
+                column: "provider_subscription_id");
+
+            migrationBuilder.CreateIndex(
                 name: "ix_subscription_user_id",
                 schema: "fortuna",
                 table: "subscription",

@@ -457,6 +457,9 @@ namespace ArturRios.Fortuna.Data.Migrations
                     b.HasKey("Id")
                         .HasName("pk_subscription");
 
+                    b.HasIndex("ProviderSubscriptionId")
+                        .HasDatabaseName("ix_subscription_provider_subscription_id");
+
                     b.HasIndex("UserId")
                         .IsUnique()
                         .HasDatabaseName("ix_subscription_user_id");

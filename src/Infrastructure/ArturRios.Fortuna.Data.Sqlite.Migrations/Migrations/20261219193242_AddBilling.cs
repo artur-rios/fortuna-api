@@ -113,6 +113,11 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                 column: "completed_at");
 
             migrationBuilder.CreateIndex(
+                name: "ix_subscription_provider_subscription_id",
+                table: "subscription",
+                column: "provider_subscription_id");
+
+            migrationBuilder.CreateIndex(
                 name: "ix_subscription_user_id",
                 table: "subscription",
                 column: "user_id",

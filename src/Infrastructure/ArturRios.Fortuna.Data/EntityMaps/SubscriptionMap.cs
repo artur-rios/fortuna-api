@@ -31,6 +31,8 @@ public sealed class SubscriptionMap : IEntityTypeConfiguration<Subscription>
         builder.Property(item => item.LastEventAt);
         builder.Property(item => item.UpdatedAt).IsRequired().IsConcurrencyToken();
         builder.HasIndex(item => item.UserId).IsUnique();
+        // The ledger finds the profile of an event that carries no reference by the subscription it holds.
+        builder.HasIndex(item => item.ProviderSubscriptionId);
         builder.HasOne<UserProfile>()
             .WithOne()
             .HasForeignKey<Subscription>(item => item.UserId)
