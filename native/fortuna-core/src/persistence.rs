@@ -459,6 +459,51 @@ impl NativeStore {
         .collect()
     }
 
+    /// The records of `resource` whose `parent_key` field names `parent_id`, in the order
+    /// [`Self::list_records`] returns them. The parent filter runs in SQL, so a parent's
+    /// children are read without loading every record of the resource, and `omit`, when
+    /// given, names a top-level field left out of each row by SQLite (an attachment's file),
+    /// so it never reaches Rust.
+    pub(crate) fn list_children(
+        &self,
+        user_id: Uuid,
+        resource: &str,
+        parent_key: &str,
+        parent_id: Uuid,
+        omit: Option<&str>,
+        include_deleted: bool,
+    ) -> Result<Vec<Value>, StoreError> {
+        let connection = self.open().map_err(|_| StoreError)?;
+        let mut statement = connection
+            .prepare(
+                "SELECT CASE WHEN ?5 IS NULL THEN body_json
+                             ELSE json_remove(body_json, '$.' || ?5) END
+                 FROM native_offline_record
+                 WHERE user_id = ?1 AND resource = ?2 AND (?3 = 1 OR is_deleted = 0)
+                   AND json_extract(body_json, '$.' || ?4) = ?6
+                 ORDER BY created_at, public_id",
+            )
+            .map_err(|_| StoreError)?;
+        let rows = statement
+            .query_map(
+                params![
+                    user_id.to_string(),
+                    resource,
+                    include_deleted,
+                    parent_key,
+                    omit,
+                    parent_id.to_string()
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|_| StoreError)?;
+        rows.map(|row| {
+            let json = row.map_err(|_| StoreError)?;
+            serde_json::from_str(&json).map_err(|_| StoreError)
+        })
+        .collect()
+    }
+
     /// Merges `body` into a live record. The read and the write run in one IMMEDIATE
     /// transaction, so concurrent updates of the same record serialize instead of the later
     /// writer silently discarding the earlier one's fields. A soft-deleted record is not

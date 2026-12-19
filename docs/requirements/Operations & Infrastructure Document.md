@@ -161,11 +161,11 @@ fortuna-api/
 | IR-18 | A single `docker-compose.yml` shall bring the instance up on Docker Desktop for Windows and on a Linux VPS — in every environment of [section 6](#6-environments) — differing only in the environment file supplied |
 | IR-19 | The container shall declare a health check against the liveness endpoint |
 | IR-20 | The instance shall make no Heimdall call on the request path except fetching Heimdall's published key set, cached and refetched at most once a minute when a token names a key it does not know, so a token whose key is known is verified without Heimdall; a desktop installation shall run with no network at all |
-| IR-21 | The in-process desktop core shall publish `fortuna_core.dll` for Windows x64 and `libfortuna_core.so` for Linux x64 together with its generated C header |
+| IR-21 | The in-process desktop core shall publish `fortuna_core.dll` for Windows x64, `libfortuna_core.so` for Linux x64, and the Android libraries for arm64-v8a and x86_64, together with its generated C header |
 | IR-22 | Native initialization shall take an explicit database path and configuration, create and migrate the native SQLite schema on demand, and native shutdown shall invalidate all process-local sessions |
 | IR-23 | A native operation called before initialization shall return the distinct HTTP-compatible status `503` and a JSON failure envelope rather than crash |
 | IR-24 | Every native function that returns JSON shall allocate it in the native library, document ownership in the header, and accept release through `fortuna_string_free` on success and failure alike |
-| IR-25 | Native CI shall build and test the library on Windows and Linux, reject generated-header drift, and publish both platform artifacts on every pull request into and every commit to `develop` and `main` that changes the native core or the OpenAPI document it is generated from |
+| IR-25 | Native CI shall build and test the library on Windows and Linux, build it for Android arm64-v8a and x86_64, reject generated-header drift, and publish every platform artifact on every pull request into and every commit to `develop` and `main` that changes the native core or the OpenAPI document it is generated from |
 | IR-26 | The native core shall own a namespaced SQLite schema independent from EF migrations; monetary values in it shall use SQLite `TEXT` and arbitrary-precision JSON serialization |
 | IR-27 | The hosted API shall expose Prometheus metrics only on a dedicated private listener, selected by the connection's local port and never by a request header, outside authentication and the OpenAPI document |
 | IR-28 | In each environment, the email Heimdall sends Fortuna's people shall come from Fortuna: Fortuna's scope in Heimdall has the sender `Fortuna` at Fortuna's address on that environment's mail domain, an address that environment's Hermes lists for Heimdall's client ([6.1](#61-fortunas-scope-in-heimdall)) |
@@ -508,11 +508,12 @@ PostgreSQL is **not** a service in the compose file. Each machine already runs a
 between services and environments, each service and environment owning its own database — which is
 why `Search Path` is pinned (IR-05).
 
-A **desktop installation** is another shape rather than another environment. Its preferred package
-places the generated `fortuna_core.h` contract and `fortuna_core.dll` (Windows) or
-`libfortuna_core.so` (Linux) beside the client. The client calls initialization with a writable
-SQLite path, calls operations from a worker isolate, frees every returned string and shuts the core
-down before exit. No helper process, bound port, Heimdall connection, aggregator or rate source is
+A **local-mode installation** (Windows, Linux or Android) is another shape rather than another
+environment. Its package carries the native core with the client: `fortuna_core.dll` (Windows) or
+`libfortuna_core.so` (Linux) beside the executable, and `libfortuna_core.so` in the Android app's
+`jniLibs` for `arm64-v8a` and `x86_64`, all built against the generated `fortuna_core.h` contract.
+The client calls initialization with a writable SQLite path, calls operations from a worker isolate,
+frees every returned string and shuts the core down before exit. No helper process, bound port, Heimdall connection, aggregator or rate source is
 required (IR-20 … IR-26).
 
 The managed HTTP host remains an alternative local deployment: it selects `SQLite` through
