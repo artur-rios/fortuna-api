@@ -213,7 +213,7 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             operation.Responses[status.ToString(CultureInfo.InvariantCulture)] = Response(
                 status,
                 kinds,
-                envelope,
+                Declared(context, status) ?? envelope,
                 context,
                 action.EndpointMetadata,
                 retryAfter: status == StatusCodes.Status429TooManyRequests && handler.RelaysRetryAfter);
@@ -326,6 +326,18 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             .OrderBy(response => response.StatusCode)
             .Select(response => response.Type!)
             .FirstOrDefault(IsEnvelope);
+
+    /// <summary>
+    ///     The envelope an action declares for an error status with <c>[ProducesResponseType]</c>, which wins over
+    ///     the success envelope: a refusal that carries its own data (<c>BillingRefusal</c>) says so in the contract.
+    /// </summary>
+    private static Type? Declared(OperationFilterContext context, int status) =>
+        status >= 400
+            ? context.ApiDescription.SupportedResponseTypes
+                .Where(response => response.StatusCode == status && response.Type is not null)
+                .Select(response => response.Type!)
+                .FirstOrDefault(IsEnvelope)
+            : null;
 
     private static bool IsEnvelope(Type type)
     {

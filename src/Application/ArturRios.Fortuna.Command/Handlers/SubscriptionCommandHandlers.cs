@@ -157,8 +157,10 @@ public sealed class ChangePlanCommandHandler(
             return output.WithError(BillingMessages.PlanUnchanged);
         }
 
-        // FR-BL-07: a bigger plan or a longer period applies at once; the rest at the end of the period paid.
-        var now = command.Plan > current.Plan || command.Period > currentPeriod;
+        // FR-BL-07: a longer period, or a bigger plan on the same period, applies at once; the rest (a shorter
+        // period, a smaller plan) at the end of the period paid.
+        var now = command.Period > currentPeriod ||
+                  (command.Period == currentPeriod && command.Plan > current.Plan);
         var key = $"change:{profile.PublicId}:{command.Plan}:{command.Period}:{SubscriptionBilling.Minute(time)}";
         var result = await provider.ChangePlanAsync(
             subscriptionId,

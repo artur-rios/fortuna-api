@@ -35896,12 +35896,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               },
               "text/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               }
             },
@@ -35937,12 +35937,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               },
               "text/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CancelSubscriptionCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               }
             },
@@ -36075,12 +36075,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               },
               "text/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               }
             },
@@ -36136,12 +36136,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               },
               "text/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ChangePlanCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               }
             },
@@ -36274,12 +36274,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               },
               "text/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               }
             },
@@ -36335,12 +36335,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               },
               "text/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/StartCheckoutCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               }
             },
@@ -36446,12 +36446,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               },
               "text/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               }
             },
@@ -36487,12 +36487,12 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               },
               "text/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OpenCustomerAreaCommandOutputDataOutput"
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
                 }
               }
             },

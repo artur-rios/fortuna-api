@@ -241,6 +241,36 @@ public sealed class SubscriptionRoutesTests : IAsyncLifetime
     }
 
     [FunctionalFact]
+    public async Task GivenYearlySync_WhenChangedToMonthlyOpenFinance_ThenAppliesAtPeriodEnd()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start(new FakeBillingProvider());
+        using var client = Signed(factory, subject);
+        await SeedPaidAsync(factory, client, subject, SubscriptionState.Active, Plan.Sync, BillingPeriod.Yearly);
+
+        var response = await client.PostAsJsonAsync(
+            "/api/subscription/change", new { plan = "SyncOpenFinance", period = "Monthly" });
+
+        var data = Data(await response.Content.ReadAsStringAsync());
+        Assert.Equal("periodEnd", data.GetProperty("applies").GetString());
+        Assert.Equal(PeriodEnd, data.GetProperty("at").GetDateTimeOffset(), TimeSpan.FromSeconds(1));
+    }
+
+    [FunctionalFact]
+    public async Task GivenMonthlyOpenFinance_WhenChangedToYearlySync_ThenAppliesNow()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start(new FakeBillingProvider());
+        using var client = Signed(factory, subject);
+        await SeedPaidAsync(
+            factory, client, subject, SubscriptionState.Active, Plan.SyncOpenFinance, BillingPeriod.Monthly);
+
+        var response = await client.PostAsJsonAsync("/api/subscription/change", new { plan = "Sync", period = "Yearly" });
+
+        Assert.Equal("now", Data(await response.Content.ReadAsStringAsync()).GetProperty("applies").GetString());
+    }
+
+    [FunctionalFact]
     public async Task GivenSamePlan_WhenChanged_Then400()
     {
         var fake = new FakeBillingProvider();

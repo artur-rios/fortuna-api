@@ -79,6 +79,25 @@ public sealed partial class OpenApiDocumentAccuracyTests
     }
 
     [UnitFact]
+    public void GivenDeclaredRefusalType_WhenDocumented_ThenTheErrorAnswersReferenceIt()
+    {
+        using var contract = Contract();
+        var operations = Operations(contract).ToDictionary(operation => operation.Key, operation => operation.Value);
+        var declared = new[] { "checkout", "change", "cancellation", "portal" }
+            .SelectMany(route => new[] { 409, 503 }.Select(status => ($"POST /api/subscription/{route}", status)))
+            .ToArray();
+
+        foreach (var (key, status) in declared)
+        {
+            var schema = operations[key].GetProperty("responses").GetProperty(status.ToString())
+                .GetProperty("content").GetProperty("application/json").GetProperty("schema")
+                .GetProperty("$ref").GetString();
+
+            Assert.EndsWith("/BillingRefusalDataOutput", schema, StringComparison.Ordinal);
+        }
+    }
+
+    [UnitFact]
     public void GivenControllerStatusMaps_WhenDocumented_ThenEverySuccessStatusTheyMapIsDeclaredByTheController()
     {
         using var contract = Contract();
