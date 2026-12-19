@@ -25,8 +25,9 @@ credit card and investment tracking; transaction recording including transfers, 
 recurring commitments; classification by category, tag and counterparty; budgets and goals;
 data ingestion from Pluggy, Excel and supported PDF statement layouts behind one pluggable source
 contract; attachments over a pluggable storage abstraction; tabular and aggregated read models with
-drill-down; forward projections; export to CSV, Excel and PDF; and a two-stage deletion lifecycle
-with an append-only audit trail.
+drill-down; forward projections; export to CSV, Excel and PDF, and the personal-data archive with its import; a
+two-stage deletion lifecycle with an append-only audit trail; and, on a hosted instance that takes
+payments, the plans that keep a user's data on the server and add Open Finance, sold through Moneta.
 
 Platform concerns — solution layout, configuration, health checks, logging, deployment — are
 specified as `IR-xx` and `FR-HC-xx` in the
@@ -46,6 +47,8 @@ specific to this document.
 | **Display currency** | The currency a caller asks a multi-currency aggregate to be expressed in. |
 | **Ingestion source** | An implementation of the source contract: manual, Pluggy, Excel, or a PDF layout. |
 | **Job** | A unit of work accepted by the API and executed off the request thread. |
+| **Subscription** | A profile's paid plan, bought through Moneta, or its granted plan (§4.13). |
+| **Admits the server** | Said of a subscription whose state lets its user read and write their data on a hosted instance that takes payments (§4.13.2). |
 | **Drill-down key** | The value an aggregated bucket carries so a caller can request the finer breakdown behind it. |
 
 ---
@@ -416,6 +419,13 @@ imported; the payment-option and regulatory pages are ignored by design.
 | FR-EX-13 | A personal-data archive shall include each owned attachment as a file under the path named by its portable metadata |
 | FR-EX-14 | A personal-data archive shall encode every monetary value as an invariant exact decimal string without floating-point conversion |
 | FR-EX-15 | A personal-data archive shall be available only to its owner until its stated expiry; foreign, absent and expired handles shall return not-found |
+| FR-EX-16 | The system shall restore a personal-data archive of schema version 1 into the acting user's account as a durable asynchronous job, and report its status and outcome through its handle |
+| FR-EX-17 | An archive import shall run in one of two modes: *empty*, refused with `409 Conflict` while the account holds any record but its profile, and *replace*, which removes every record the account holds, as FR-BL-16's deletion does, before restoring |
+| FR-EX-18 | An archive import shall keep every restored record's public identifier, creation and last-update timestamps and soft-deleted state, rebuild its references from the public identifiers the archive carries, restore each attachment's file, and set the profile's display name and display currency from the archive |
+| FR-EX-19 | An archive import shall restore the financial, classification, planning, attachment and import-evidence records (import jobs and imported records); it shall not restore the local account, connections, connection resources, processing consents, audit entries or export history, which belong to the side that wrote the archive. The import is audited as one operation |
+| FR-EX-20 | An archive import shall apply in one transaction: a refused or failed import leaves the account as it was, and importing the same archive again in replace mode produces the same account |
+| FR-EX-21 | An archive import shall refuse, naming the reason and restoring nothing, an archive that is not a ZIP, has no readable manifest, declares another archive type or schema version, misses a part or file its manifest lists, holds a record its entity's rules refuse or a reference to a record it does not contain, or exceeds the configured maximum size |
+| FR-EX-22 | The hosted API and the native core shall write archives with the same parts, record fields and attachment paths, so that each restores the other's |
 
 ### 3.14 Record Lifecycle and Audit — `RL`
 
@@ -435,6 +445,38 @@ imported; the payment-option and regulatory pages are ignored by design.
 | FR-RL-12 | The system shall list only the soft-deleted transactions, or only the soft-deleted financial accounts, of the acting user on request, so a client can show what is restorable without reading every live record |
 | FR-RL-12 | Account erasure shall remove every owned financial, classification, planning, ingestion, connection, attachment, export and background-job record in one explicit dependency-ordered transaction; any failure shall leave the account entirely intact |
 | FR-RL-13 | Audit entries shall identify an actor only by a random opaque subject reference held in a separate revocable mapping, and account erasure shall append its final non-identifying entry before destroying that mapping |
+
+### 3.15 Plans and Billing — `BL`
+
+Fortuna is free on the device. On a hosted instance whose configuration enables payments, keeping the data
+on the server and Open Finance are sold as two plans through Moneta, the owner's billing system, which
+Fortuna reaches only through `ArturRios.Billing.Moneta` (IR-29). A self-hosted instance runs without
+payments. The plans are defined in §4.13.1 and the subscription states in §4.13.2.
+
+| ID | Requirement |
+| --- | --- |
+| FR-BL-01 | The system shall run without payments unless its configuration enables them; without payments it shall read no Moneta setting, give every signed-in user every feature with no plan limit, and answer every subscription, billing and grant route `404 Not Found` |
+| FR-BL-02 | The system shall tell any caller, without a session, whether payments are enabled and, when they are, the plans with their attachment allowance, connection allowance and prices, monthly and yearly, in every currency Moneta's catalogue holds for them, in minor units; prices are read from Moneta's catalogue, never from Fortuna's code or configuration, and no Moneta price identifier is returned |
+| FR-BL-03 | The system shall read Moneta's catalogue at most once an hour, again one minute after a failed read, and keep answering with the last prices it read while Moneta cannot be reached; before the first successful read it shall return the plans with no prices |
+| FR-BL-04 | The system shall keep one subscription per user profile, paid or granted, with its plan, its period (none for a grant), its state, the end of its current period or the end of its grant, a plan change Moneta has scheduled, and the date its server data is deleted once it has ended |
+| FR-BL-05 | The system shall start a Moneta hosted checkout for a plan and a period chosen by a user signed in through Heimdall and answer its address, carrying the profile's public identifier as the checkout's reference with its proof in the checkout's metadata and the address Heimdall holds for the person as the customer's; it shall refuse a checkout while the profile's paid subscription is live (§4.13.2), and a paid subscription replaces a grant |
+| FR-BL-06 | The system shall apply Moneta's events only once `ArturRios.Billing.Moneta` has verified their signature, each event once, never an event older than the last one applied to the same profile, acting on the subscription state the event carries and never on its type's name; it shall answer every authentic event, recording and acting on none that names no Fortuna profile |
+| FR-BL-07 | The system shall send an allowed change of plan or period to Moneta and follow Moneta's timing: a bigger plan on the same period, or a longer period, applies at once, Moneta charging the prorated difference or crediting the unused time; a smaller plan on the same period, or a shorter period, applies at the end of the period already paid. The subscription changes only when Moneta's event arrives |
+| FR-BL-08 | The system shall cancel a paid subscription at Moneta at the end of the period already paid on the user's request; the plan holds until then |
+| FR-BL-09 | The system shall answer a session link to Moneta's customer area for a profile that has paid through Moneta, for the payment methods, bills, receipts, refunds, cancellation and paying an overdue bill |
+| FR-BL-10 | The system shall report to a signed-in user their subscription: whether they have one, paid or granted, its plan, period, state and period or grant end, a scheduled change, whether it is cancelled at the period end, the date its server data is deleted, and the attachment storage and connections used against the plan's allowance |
+| FR-BL-11 | With payments enabled, the system shall refuse every route that reads or writes a user's financial data, for a user signed in through Heimdall whose subscription does not admit using the server (§4.13.2), with `402 Payment Required` and the code `subscription-required`; the profile, plans, subscription, consent, personal-data archive, erasure and authentication routes stay open, so a user can always subscribe, take their data and leave |
+| FR-BL-12 | With payments enabled, the system shall refuse creating or reauthenticating a Pluggy connection unless the user's plan includes Open Finance (`402`, `open-finance-required`), and creating one while the user holds 5 connections that are not removed (`409`, `connection-limit`) |
+| FR-BL-13 | With payments enabled, the system shall refuse a Pluggy synchronization unless the plan includes Open Finance (`402`, `open-finance-required`), and while Moneta holds the subscription suspended (`402`, `payment-overdue`) |
+| FR-BL-14 | With payments enabled, the system shall refuse an attachment, or an archive import, that would take the stored size of the user's attachments, soft-deleted ones included, past the plan's allowance, with `413 Content Too Large`, the code `attachment-quota`, the bytes stored and the allowance |
+| FR-BL-15 | When a user's plan stops including Open Finance (a change to Sync applied, a subscription or grant ended, a grant removed), the system shall delete each of the user's connections' items at Pluggy and mark the connections removed, keeping everything they imported; a deletion Pluggy refuses or cannot take is retried until it succeeds |
+| FR-BL-16 | When a subscription ends (Moneta reports it ended, a grant reaches its end or is removed), the system shall stop admitting the user to the server (FR-BL-11), keep their data, and delete it the configured number of days after the end (30 by default) unless the user subscribes again first; the deletion removes every record the user owns, as account erasure does, but keeps the profile and its subscription so the user can sign in and subscribe again |
+| FR-BL-17 | The system shall email a user whose subscription has ended, through Hermes, when it ends and again the configured number of days before the deletion (7 by default), saying when the data is deleted and that the app can download it; a failed email is retried and never delays the deletion |
+| FR-BL-18 | The system shall, once a day, end the grants past their end, read back from Moneta every paid subscription that is cancelled, past due or suspended and still not ended a day after its period end, ending it when Moneta answers that it has ended, and delete the data of the subscriptions whose deletion date has passed; a missed day is caught up by the next run and a run repeated the same day changes nothing |
+| FR-BL-19 | The system shall let only the installation administrator grant a user a plan without payment, until a date or with no end, and remove a grant; a grant is refused while the user's paid subscription is live |
+| FR-BL-20 | The system shall cancel a user's live paid subscription at Moneta at once when the user's account is erased (UC-78) |
+| FR-BL-21 | The system shall keep, on the user's profile, the email address of the person's Heimdall identity, learnt when they sign in through Fortuna, and use it only for the checkout's customer address and the emails of FR-BL-17 |
+| FR-BL-22 | The system shall answer `503 Service Unavailable` with the code `billing-unavailable` when Moneta cannot be reached for a checkout, a plan change, a cancellation or a customer-area link, and change nothing |
 
 ---
 
@@ -520,6 +562,7 @@ erDiagram
 | PublicId | `uuid` | Required, unique | External identifier. |
 | ExternalSubject | `text` | Unique, nullable | The Heimdall subject claim this profile was provisioned from. Null for a local-account-only profile. |
 | DisplayName | `varchar(200)` | Required | Shown in the client; sourced from the token on provisioning. |
+| Email | `varchar(320)` | Nullable | The Heimdall identity's address, learnt at sign-in through Fortuna; used only for billing (FR-BL-21). Null for a local-account profile. |
 | DisplayCurrencyId | `bigint` | FK → Currency, required | The currency multi-currency aggregates default to. |
 | IsDeleted | `boolean` | Required, default false | Soft-deletion flag. |
 | CreatedAt / UpdatedAt | `timestamptz` | Required | Lifecycle timestamps. |
@@ -760,6 +803,61 @@ required for owner-scoped audit reads but contains no audit facts itself. Accoun
 this mapping; audit rows have no user foreign key, name, external subject, credential or record
 content and therefore remain append-only without continuing to identify the erased person.
 
+### 4.13 Subscription and Billing Event Fields
+
+| Subscription field | Type | Constraints | Description |
+| --- | --- | --- | --- |
+| Id | `bigint` | PK | Internal key. Not addressable: a profile has at most one. |
+| UserId | `bigint` | FK → User, unique | The profile it belongs to. |
+| Source | `smallint` | Required | `Paid` (through Moneta) or `Grant` (UC-90). |
+| Plan | `smallint` | Required | `Sync` or `SyncOpenFinance` (§4.13.1). |
+| Period | `smallint` | Nullable | `Monthly` or `Yearly`; none for a grant. |
+| State | `smallint` | Required | §4.13.2. |
+| CurrentPeriodEndsAt | `timestamptz` | Nullable | The end of the period paid, or of a grant; none for a grant with no end. |
+| CancelsAtPeriodEnd | `boolean` | Required | Cancelled, holding its plan until the period end. |
+| ScheduledPlan / ScheduledPeriod / ScheduledAt | `smallint` / `smallint` / `timestamptz` | Nullable | A change Moneta applies at the period end. |
+| ProviderSubscriptionId / ProviderCustomerId | `varchar(200)` | Nullable | Moneta's identifiers; none for a grant. |
+| EndedAt | `timestamptz` | Nullable | When it ended. |
+| DataDeletesAt / DataDeletedAt | `timestamptz` | Nullable | When the server data is, or was, deleted (FR-BL-16). |
+| EndEmailSentAt / WarningEmailSentAt | `timestamptz` | Nullable | The emails of FR-BL-17. |
+| LastEventAt | `timestamptz` | Nullable | When the last Moneta event applied occurred; older events are not applied. |
+| UpdatedAt | `timestamptz` | Required, concurrency token | Last change. |
+
+| Billing Event field | Type | Constraints | Description |
+| --- | --- | --- | --- |
+| Id | `bigint` | PK | Internal key. |
+| Provider / ProviderEventId | `varchar(50)` / `varchar(200)` | Required, unique together | Moneta's event, recorded once (FR-BL-06). |
+| EventType | `varchar(100)` | Required | As Moneta names it; recorded, never acted on. |
+| OccurredAt / ReceivedAt | `timestamptz` | Required | When Moneta and Fortuna saw it. |
+| UserId | `bigint` | FK → User, nullable | The profile it applied to; cleared on erasure. |
+| Applied | `boolean` | Required | Whether it changed the subscription. |
+
+A user's erasure (UC-78) removes their subscription and clears `UserId` on their billing events, which hold
+nothing else about them.
+
+#### 4.13.1 Plans
+
+| Plan | Moneta code | Attachments | Connections | Open Finance | Monthly | Yearly |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Sync` | `sync` | 1 GiB | 0 | No | $4 / R$ 19,90 | $40 / R$ 199,00 |
+| `SyncOpenFinance` | `sync-open-finance` | 1 GiB | 5 | Yes | $10 / R$ 49,90 | $100 / R$ 499,00 |
+
+The allowances are Fortuna's, in code; 1 GiB is 1 073 741 824 bytes. The prices are the amounts in Moneta's
+catalogue, shown here as the owner set them; Fortuna reads them from Moneta (FR-BL-02) and never from this
+table. There is no free trial.
+
+#### 4.13.2 Subscription States
+
+| State | From Moneta's state | Admits the server | Pluggy synchronization | The app says |
+| --- | --- | --- | --- | --- |
+| `Active` | Active, Trialing | Yes | Yes, with Open Finance | The plan, and the renewal or the end if cancelled |
+| `PastDue` | PastDue | Yes | Yes, with Open Finance | The payment is late; Moneta retries it |
+| `Suspended` | Suspended (`Unpaid`) | Yes | No (FR-BL-13) | The payment is overdue; pay it in the customer area |
+| `Ended` | Canceled, IncompleteExpired, TrialEnded, Paused | No | No | The date the server data is deleted |
+
+A grant is `Active` until its end, then `Ended`. A subscription is **live** while it is not `Ended`. Moneta's
+`Incomplete` and unknown states are recorded and not applied.
+
 ---
 
 ## 5. HTTP and Native Interface Overview
@@ -796,6 +894,8 @@ deliberately not generated. The native equivalents for health and local recovery
 | PUT | `/api/me` | Update display name and display currency | FR-ID-05 |
 | POST | `/api/me/data-export` | Queue a complete, expiring personal-data archive | FR-EX-09 … FR-EX-14 |
 | GET | `/api/me/data-export/{jobId}` | Read progress or retrieve the owner's finished archive | FR-EX-15 |
+| POST | `/api/me/data-import` | Queue the restore of a personal-data archive, in `empty` or `replace` mode | FR-EX-16 … FR-EX-21 |
+| GET | `/api/me/data-import/{jobId}` | Read an archive import's progress and outcome | FR-EX-16 |
 | POST | `/api/me/erasure` | Irreversibly erase the caller and every record they own after exact confirmation | FR-ID-36, FR-ID-37, FR-RL-12, FR-RL-13 |
 | GET | `/api/me/consents` | Report recognized purposes, current versions and the caller's decisions | FR-ID-38, FR-ID-42 |
 | POST | `/api/me/consents` | Explicitly grant a named current processing-consent version | FR-ID-39 |
@@ -953,6 +1053,28 @@ The liveness `contractVersion` is the OpenAPI `info.version`, not an assembly or
 client can therefore reject an incompatible contract before using a domain endpoint without
 receiving deployment detail that it cannot act on.
 
+### 5.11 Plans and Billing Endpoints
+
+| Method | Path | Description | Requirement |
+| --- | --- | --- | --- |
+| GET | `/api/server` | Whether payments are enabled, and the plans with their allowances and prices — *anonymous* | FR-BL-01 … FR-BL-03 |
+| GET | `/api/subscription` | The acting user's subscription, usage and deletion date | FR-BL-10 |
+| POST | `/api/subscription/checkout` | Start a Moneta hosted checkout for a plan and period | FR-BL-05 |
+| POST | `/api/subscription/change` | Change a paid subscription's plan or period, on Moneta's timing | FR-BL-07 |
+| POST | `/api/subscription/cancellation` | Cancel a paid subscription at the period end | FR-BL-08 |
+| POST | `/api/subscription/portal` | A session link to Moneta's customer area | FR-BL-09 |
+| POST | `/api/billing/moneta/webhook` | Apply a Moneta event — *anonymous, signed by Moneta* | FR-BL-06 |
+| PUT | `/api/users/{id}/grant` | Grant a user a plan — *instance administrator* | FR-BL-19 |
+| DELETE | `/api/users/{id}/grant` | Remove a user's grant — *instance administrator* | FR-BL-19 |
+
+With payments disabled, every route of this table but `GET /api/server` answers `404 Not Found`. The native
+core generates none of them: local mode has no plans, and a client in local mode reads the plans from the
+hosted instance it would subscribe on. The native core does generate and implement the two archive-import
+routes of §5.1.
+
+Every refusal of FR-BL-11 to FR-BL-14 and FR-BL-22 carries its code in the failure envelope's `data.code`,
+beside the message, so a client tells them apart without reading the text.
+
 ---
 
 ## 6. Non-Functional Requirements
@@ -1018,13 +1140,21 @@ receiving deployment detail that it cannot act on.
 | Configure the instance and its integrations | ❌ | ❌ | ✅ | ❌ |
 | Manage user access to the instance | ❌ | ❌ | ⚠️ through Heimdall, not through Fortuna | ❌ |
 | Create a local account, authenticate it, consume a recovery code | ❌ | ⚠️ creation once, while none exists | ❌ | ⚠️ desktop mode only |
+| Read whether the instance takes payments, and its plans and prices | ✅ | ✅ | ✅ | ✅ |
+| Subscribe, change plan, cancel, open Moneta's customer area, read own subscription | ✅ | ❌ | ❌ | ❌ |
+| Grant a user a plan, remove a grant | ❌ | ❌ | ✅ | ❌ |
+| Import a personal-data archive into own account | ✅ | ✅ | ❌ | ❌ |
+| Deliver a Moneta event | ❌ | ❌ | ❌ | ⚠️ signed by Moneta |
 | Public liveness check | ✅ | ✅ | ✅ | ✅ |
 
 **Legend:** ✅ allowed · ⚠️ allowed under the stated condition · ❌ denied.
 
 The row that matters most is *"Read or modify another user's records"*: it is `❌` in **every**
 column, administrators included. There is no role in this system that reads another person's
-financial data.
+financial data. Granting a plan (UC-90) reads and changes only the user's subscription.
+
+With payments enabled, the rows on an owner's financial data are further subject to their subscription
+admitting the server (FR-BL-11), and Open Finance to their plan (FR-BL-12, FR-BL-13).
 
 ---
 
@@ -1097,13 +1227,14 @@ outcome and time; deleting the mapping makes all retained entries unlinkable.
 | F-11 Tabular queries | FR-RP-01, FR-TX-10, FR-TX-11 |
 | F-12 Chart aggregations with drill-down | FR-RP-02 through FR-RP-11 |
 | F-13 Forward projections | FR-PJ-01 through FR-PJ-06 |
-| F-14 Export and data portability | FR-EX-01 through FR-EX-15 |
+| F-14 Export and data portability | FR-EX-01 through FR-EX-22 |
 | F-15 Attachments | FR-AT-01 through FR-AT-11 |
 | F-16 Budgets and goals | FR-PL-01 through FR-PL-07 |
 | F-17 Identity and isolation | FR-ID-01 through FR-ID-08, FR-ID-16 through FR-ID-57 |
 | F-18 Desktop offline account | FR-ID-09 through FR-ID-15 |
 | F-19 Asynchronous operations | FR-IM-03, FR-IM-04, FR-IM-05, FR-IM-21, FR-IM-22, FR-CU-05, FR-EX-04, FR-EX-09 |
 | F-20 Two-stage deletion, account erasure and audit | FR-RL-01 through FR-RL-13, FR-IM-23 |
+| F-21 Plans and billing | FR-BL-01 through FR-BL-22, FR-EX-16 through FR-EX-22 |
 
 ### 9.2 Business Rule → Requirements
 
@@ -1155,3 +1286,14 @@ outcome and time; deleting the mapping makes all retained entries unlinkable.
 | BR-44 Consent text is versioned | FR-ID-38, FR-ID-39 |
 | BR-45 Withdrawal stops external access, not local use or history | FR-ID-41, FR-ID-43, FR-IM-16 |
 | BR-46 Every request is logged with its client IP address | NFR-38 |
+| BR-47 Only the server and Open Finance are paid | FR-BL-01, FR-BL-11 through FR-BL-14 |
+| BR-48 Two plans, priced in Moneta's catalogue, no trial | FR-BL-02, FR-BL-03, §4.13.1 |
+| BR-49 Moneta decides payment | FR-BL-05 through FR-BL-09, FR-BL-18 |
+| BR-50 Moneta times a change; a smaller plan at the period end | FR-BL-07, FR-BL-15 |
+| BR-51 A late payment changes nothing; a suspension pauses Open Finance | FR-BL-13, §4.13.2 |
+| BR-52 An ended subscription keeps the data 30 days | FR-BL-15 through FR-BL-18 |
+| BR-53 Refunds follow Moneta's rules | FR-BL-09 |
+| BR-54 Only the administrator grants a plan | FR-BL-19 |
+| BR-55 Self-hosting is free | FR-BL-01 |
+| BR-56 Data moves between device and server whole | FR-EX-16 through FR-EX-22 |
+| BR-57 Subscribing needs a Heimdall identity in Fortuna's scope | FR-BL-05, FR-BL-21 |

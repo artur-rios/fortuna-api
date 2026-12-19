@@ -169,6 +169,8 @@ fortuna-api/
 | IR-26 | The native core shall own a namespaced SQLite schema independent from EF migrations; monetary values in it shall use SQLite `TEXT` and arbitrary-precision JSON serialization |
 | IR-27 | The hosted API shall expose Prometheus metrics only on a dedicated private listener, selected by the connection's local port and never by a request header, outside authentication and the OpenAPI document |
 | IR-28 | In each environment, the email Heimdall sends Fortuna's people shall come from Fortuna: Fortuna's scope in Heimdall has the sender `Fortuna` at Fortuna's address on that environment's mail domain, an address that environment's Hermes lists for Heimdall's client ([6.1](#61-fortunas-scope-in-heimdall)) |
+| IR-29 | Fortuna shall reach Moneta only through `ArturRios.Billing.Moneta`, registered with `AddMonetaBilling(read, "FORTUNA", …)` and the plan codes `sync` and `sync-open-finance`, as Fortuna's own integration on the owner's one Moneta seller, with its own API key and webhook secret ([6.2](#62-payments-through-moneta)) |
+| IR-30 | Fortuna shall send its own email (FR-BL-17) through Hermes as Hermes' client `fortuna`, from the sender `Fortuna` at Fortuna's address on that environment's mail domain, keeping each email in a durable outbox that is retried until Hermes takes it |
 
 ---
 
@@ -204,6 +206,11 @@ process at startup rather than surfacing as a failure later (IR-08).
 | Metrics | `FORTUNA_METRICS_PORT` | Local port whose listener serves `GET /metrics` (IR-27) and `GET /internal/health` (FR-HC-13). Defaults to `9464`; `0` disables the exporter. The container entrypoint opens this port next to `8080`; outside the container it must also be one Kestrel listens on (`ASPNETCORE_HTTP_PORTS`). |
 | Reverse proxy | `FORTUNA_FORWARDED_KNOWN_NETWORKS`, `FORTUNA_FORWARDED_KNOWN_PROXIES` | Comma-separated CIDR networks and IP addresses whose `X-Forwarded-For` / `X-Forwarded-Proto` are believed, one hop deep; loopback is always trusted. Set the proxy's network in production, or every caller is the proxy — see [4.1](#41-client-ip-addresses). |
 | CORS | `FORTUNA_CORS_ALLOWED_ORIGINS` | Empty by default, which refuses every cross-origin request; a browser client does not reach the API until its origin is listed. |
+| Payments | `FORTUNA_PAYMENTS_ENABLED` | `false` by default: no plans, no limits, no Moneta setting read (FR-BL-01). `true` only on Fortuna's own hosted instance ([6.2](#62-payments-through-moneta)). |
+| Moneta | `FORTUNA_MONETA_BASE_URL`, `FORTUNA_MONETA_API_KEY`, `FORTUNA_MONETA_WEBHOOK_SECRET`, `FORTUNA_MONETA_PRICE_IDS`, `FORTUNA_MONETA_SUCCESS_URL`, `FORTUNA_MONETA_CANCEL_URL`, `FORTUNA_MONETA_RETURN_URL` | Read only with payments on, all required then. The price ids are `code:monthlyId:yearlyId` for the codes `sync` and `sync-open-finance`. The key and the webhook secret are **secret**. |
+| Subscription ends | `FORTUNA_SUBSCRIPTION_RETENTION_DAYS`, `FORTUNA_SUBSCRIPTION_WARNING_DAYS` | Days an ended subscription's data is kept (default `30`, 1 to 365) and days before the deletion that the warning is sent (default `7`, less than the retention). |
+| Hermes | `FORTUNA_HERMES_BASE_URL`, `FORTUNA_HERMES_API_KEY` | Read only with payments on, required then (IR-30). The key is **secret**. |
+| Archive import | `FORTUNA_ARCHIVE_IMPORT_MAX_BYTES` | The largest archive `POST /api/me/data-import` accepts; default 2 GiB, room for the plans' 1 GiB of attachments and the data. |
 | Logging | `FORTUNA_LOG_DIRECTORY`, `FORTUNA_LOG_LEVEL` | The log directory is a mounted volume in a container. |
 
 No secret value appears in this document, in the repository, or in a log line. The `docker/*.env.example`
@@ -551,6 +558,42 @@ still checks the address against that Hermes, so the order is the same there. If
 removed from Hermes, Heimdall sends the email from its own sender instead, with a warning naming the scope,
 so the person still gets it: list the address again, or clear the scope's sender.
 
+### 6.2 Payments through Moneta
+
+Payments are off unless `FORTUNA_PAYMENTS_ENABLED` is `true` (FR-BL-01), which is only for Fortuna's own
+hosted instance in homologation and production; a self-hosted instance leaves it unset (BR-55). With it on,
+a missing or malformed `FORTUNA_MONETA_*` or `FORTUNA_HERMES_*` setting stops the process at startup, naming
+the setting (IR-08).
+
+One Moneta seller bills Heimdall, Mosaic and Fortuna, on the owner's Stripe account (IR-29). What the owner
+sets up, in each environment, homologation first:
+
+1. **In Moneta's seller area, connect the seller's Stripe account**, in test mode in homologation and live in
+   production, if Heimdall's or Mosaic's set-up has not already.
+2. **In Moneta's Catalogue, create two products**, *Fortuna Sync* and *Fortuna Sync + Open Finance*, each
+   with a monthly and a yearly price carrying a BRL and a USD amount: R$ 19,90 / $4 and R$ 199,00 / $40 for
+   Sync, R$ 49,90 / $10 and R$ 499,00 / $100 for Sync + Open Finance (§4.13.1 of the System Requirements).
+   Read their price ids with `curl -H "Authorization: Bearer <key>" <base>/api/v1/products`, once step 3
+   has given the key.
+3. **Create an integration named "Fortuna"**: copy its `mk_` API key; set its webhook endpoint to
+   `https://<api host>/api/billing/moneta/webhook` (`https://fortuna-api.techcraftsmen.net/...` in
+   production) and copy its `whsec_` secret.
+4. **Make Fortuna a Hermes client** in that environment's Hermes: `HERMES_CLIENTS__<n>__ID=fortuna`, the
+   SHA-256 hash of a new key as `HERMES_CLIENTS__<n>__KEYHASHES__0`, `HERMES_CLIENTS__<n>__SENDER=Fortuna
+   <fortuna@mail.techcraftsmen.dev>` in production (homologation's sandbox domain there), and
+   `HERMES_CLIENTS__<n>__RECIPIENTPOLICY=any`; then redeploy hermes-api.
+5. **Set Fortuna's variables** with `ygg vars set fortuna-api@<env> KEY=value` (`KEY=-` asks for a secret,
+   typed hidden): `FORTUNA_PAYMENTS_ENABLED=true`, `FORTUNA_MONETA_BASE_URL`, `FORTUNA_MONETA_API_KEY`,
+   `FORTUNA_MONETA_WEBHOOK_SECRET`, `FORTUNA_MONETA_PRICE_IDS=sync:<monthly id>:<yearly id>,sync-open-finance:<monthly id>:<yearly id>`,
+   `FORTUNA_MONETA_SUCCESS_URL`, `FORTUNA_MONETA_CANCEL_URL` and `FORTUNA_MONETA_RETURN_URL` (fortuna-ui's
+   pages, listed under *Billing return pages* in its Operations & Infrastructure Document),
+   `FORTUNA_HERMES_BASE_URL` and `FORTUNA_HERMES_API_KEY` (the key of step 4). Then redeploy fortuna-api.
+6. **Grant the users already on the instance** Sync + Open Finance with no end (UC-90, BR-54), from the
+   administration screen of fortuna-ui, before anyone is told that billing has arrived.
+
+Moneta's events for the seller's other apps reach Fortuna's webhook too when they name no Fortuna profile;
+Fortuna answers them and records nothing (FR-BL-06).
+
 ---
 
 ## 7. Build & Delivery
@@ -626,4 +669,5 @@ and a continuous integration run answer the same question, and so that raising i
 | In-process desktop native core and C ABI | IR-21 … IR-26 | — |
 | Health and monitoring | FR-HC-01 … FR-HC-17 | UC-75 |
 | Metrics | IR-27 | — |
-| Email sent as Fortuna | IR-28 | — |
+| Email sent as Fortuna | IR-28, IR-30 | UC-91 |
+| Payments through Moneta | IR-29 | UC-83 … UC-91 |

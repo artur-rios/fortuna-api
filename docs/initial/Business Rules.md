@@ -157,6 +157,22 @@ letting the ones below it shift.
 | **BR-45** | Withdrawing external-processing consent revokes dependent connections immediately while retaining already-imported history; local and file ingestion are never gated by it. | Withdrawal ends future third-party access without destroying the owner's ledger or obstructing processing that never leaves the installation. |
 | **BR-46** | The hosted API logs the start of every request with the caller's IP address, and tags it on the request's trace as `client.address`. The address is personal data under the GDPR and the LGPD: it goes to the console and the monthly JSON log files under the log directory, is kept as long as those files are, and is never stored in the database, an audit entry or an export. Behind a reverse proxy it is the caller's address only when the proxy is a configured trusted proxy (`FORTUNA_FORWARDED_KNOWN_NETWORKS` / `FORTUNA_FORWARDED_KNOWN_PROXIES`); otherwise it is the proxy's. | The source of a credential-stuffing run, or of an account used by someone else, is the first question an investigation asks, and only the address answers it. It is the one identifier the logs carry on purpose, so it is declared here rather than left to a library default. |
 
+### Plans and billing
+
+| # | Rule | Rationale |
+| --- | --- | --- |
+| **BR-47** | Everything Fortuna does on the device is free, with no limit on accounts, transactions, imports, reports or exports. Only keeping the data on the owner's server, synced between devices, and Open Finance are paid. | They are what costs the owner money per user. |
+| **BR-48** | The plans are Sync (the data on the server, with up to 1 GiB of attachments) and Sync + Open Finance (adding up to 5 active bank connections), at $4 and $10 a month, or ten times that a year, or R$ 19,90 and R$ 49,90 a month, or ten times that a year. The prices are the amounts in Moneta's catalogue, and Moneta's checkout settles which currency applies. There is no free trial. | The whole app is already free on the device. |
+| **BR-49** | Payments happen only on Moneta's hosted checkout and customer area, and Moneta decides everything about payment: renewals, retries, suspension, cancellation for non-payment, refunds and disputes. Fortuna changes a paid subscription only on a Moneta event whose signature it has verified, and ends it only when Moneta reports it ended. | Card details never touch Fortuna, nobody can fake a payment, and payment policy lives in one place. |
+| **BR-50** | Moneta times a change of plan or period: a bigger plan on the same period, or a longer period, applies at once, charging the prorated difference or crediting the unused time; a smaller plan or a shorter period applies at the end of the period already paid. When a plan without Open Finance applies, the bank connections are removed at Pluggy and everything they imported stays. | A user keeps what they paid for, and the owner stops paying Pluggy for connections nobody pays for. |
+| **BR-51** | A subscription whose renewal Moneta is still retrying changes nothing. One Moneta has suspended for an overdue payment keeps the data on the server but pauses Open Finance synchronizations until the bill is paid; its connections are removed only when it ends. | A late payment never costs the user their data. |
+| **BR-52** | When a subscription ends, the server stops serving the user's data, the bank connections are removed at Pluggy at once, and the server keeps the data for 30 days, during which the user can take it into the app or subscribe again; then the server deletes it. The user is emailed when it ends and a week before the deletion. | Ending a subscription never loses the user's data. |
+| **BR-53** | Refunds follow Moneta's rules: a customer may ask in Moneta's customer area, within 7 days of a payment, for its full refund, which Moneta gives at once and which cancels the subscription at once; any other refund is the seller's call in Moneta. A cancelled subscription keeps its plan until the end of the period already paid. | The published refund policy must say what actually happens to a payment. |
+| **BR-54** | Only the instance administrator may grant a user a plan without payment, or remove a grant. At the release of billing, every user already on the hosted instance is granted Sync + Open Finance. | Nobody loses anything when billing arrives, and the owner decides who uses the server without paying. |
+| **BR-55** | A self-hosted instance has no payments, no plans and no limits; its Open Finance uses the self-hoster's own Pluggy credentials. | Self-hosting is free. |
+| **BR-56** | Data moves between a device and the server whole, through the personal-data archive: the user chooses which side's copy is kept, and the other is saved as an archive before it is replaced. Nothing is merged. | Nobody loses data when they subscribe, stop paying or switch devices. |
+| **BR-57** | Subscribing needs a Heimdall identity in Fortuna's scope; while sign-up to Fortuna is invite-only, that takes an invitation. A local account is not a Heimdall identity. | The owner opens sign-up separately. |
+
 ## Validation Constraints
 
 | Entity | Field | Constraint |
@@ -243,7 +259,8 @@ with it; hard-deleting it is refused while any live transaction remains (`BR-40`
 - **Never let one user's data become reachable by another**, including through an export, an error
   message, a log line, or the difference between two response codes.
 - **Never move money.** Fortuna has no payment, transfer-at-bank or trading capability, and no
-  endpoint may acquire one.
+  endpoint may acquire one. Fortuna's own subscription is paid on Moneta's hosted pages, never through
+  Fortuna, which sees no card detail (BR-49).
 - **Never hard-delete a record that was not soft-deleted first**, and never hard-delete an audit
   entry at all.
 - **Never present a projection as recorded history.**
