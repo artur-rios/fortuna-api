@@ -45,4 +45,18 @@ public sealed class UserProfile : RecordLifecycleEntity
     public string DisplayName { get; private set; } = string.Empty;
     public long DisplayCurrencyId { get; private set; }
     public Currency DisplayCurrency { get; private set; } = null!;
+
+    /// <summary>The address Heimdall holds for the person, recorded for billing emails.</summary>
+    public string? Email { get; private set; }
+
+    public void RecordEmail(string email)
+    {
+        var normalized = BoundedText.Required(email, 320, nameof(email));
+        if (!normalized.Contains('@'))
+        {
+            throw new ArgumentException("An email address is required.", nameof(email));
+        }
+
+        Email = normalized;
+    }
 }
