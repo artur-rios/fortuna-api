@@ -478,6 +478,7 @@ payments. The plans are defined in §4.13.1 and the subscription states in §4.1
 | FR-BL-21 | The system shall keep, on the user's profile, the email address of the person's Heimdall identity, read from Heimdall's record of the person with their own token on their first request once payments are enabled, and use it only for the checkout's customer address and the emails of FR-BL-17 |
 | FR-BL-22 | The system shall answer `503 Service Unavailable` with the code `billing-unavailable` when Moneta cannot be reached for a checkout, a plan change, a cancellation or a customer-area link, and change nothing |
 | FR-BL-23 | The system shall list the instance's user profiles to the installation administrator, paged, with each one's public identifier, display name, email address, creation date and subscription (source, plan, state, end and deletion date), and nothing of their financial data |
+| FR-BL-24 | Fortuna's documentation site shall publish, before payments are enabled on any instance, pages with the features, the plans and their prices, the terms, the refund policy and the privacy notice; the terms and the privacy notice shall name the Owner as the seller, Stripe as the processor of card payments and Moneta as the Owner's own billing system, and name no merchant of record; the refund policy shall state Moneta's refund rules (BR-53). The wording is the Owner's to approve |
 
 ---
 
@@ -1236,7 +1237,7 @@ outcome and time; deleting the mapping makes all retained entries unlinkable.
 | F-18 Desktop offline account | FR-ID-09 through FR-ID-15 |
 | F-19 Asynchronous operations | FR-IM-03, FR-IM-04, FR-IM-05, FR-IM-21, FR-IM-22, FR-CU-05, FR-EX-04, FR-EX-09 |
 | F-20 Two-stage deletion, account erasure and audit | FR-RL-01 through FR-RL-13, FR-IM-23 |
-| F-21 Plans and billing | FR-BL-01 through FR-BL-23, FR-EX-16 through FR-EX-22 |
+| F-21 Plans and billing | FR-BL-01 through FR-BL-24, FR-EX-16 through FR-EX-22 |
 
 ### 9.2 Business Rule → Requirements
 
@@ -1294,7 +1295,7 @@ outcome and time; deleting the mapping makes all retained entries unlinkable.
 | BR-50 Moneta times a change; a smaller plan at the period end | FR-BL-07, FR-BL-15 |
 | BR-51 A late payment changes nothing; a suspension pauses Open Finance | FR-BL-13, §4.13.2 |
 | BR-52 An ended subscription keeps the data 30 days | FR-BL-15 through FR-BL-18 |
-| BR-53 Refunds follow Moneta's rules | FR-BL-09 |
+| BR-53 Refunds follow Moneta's rules | FR-BL-09, FR-BL-24 |
 | BR-54 Only the administrator grants a plan | FR-BL-19, FR-BL-23 |
 | BR-55 Self-hosting is free | FR-BL-01 |
 | BR-56 Data moves between device and server whole | FR-EX-16 through FR-EX-22 |
