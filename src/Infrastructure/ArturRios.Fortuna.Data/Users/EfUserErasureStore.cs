@@ -78,11 +78,19 @@ public sealed class EfUserErasureStore(
             })
             .ToArray();
         var userPayloadMarker = user.PublicId.ToString("D");
+        // The payload is jsonb on PostgreSQL, which has no LIKE: the recurring jobs are matched in memory.
+        var recurringJobs = await context.BackgroundJobs
+            .Where(item => item.Type == "recurring-transaction-materialization")
+            .Select(item => new { item.Id, item.Payload })
+            .ToArrayAsync(cancellationToken);
+        var recurringJobIds = recurringJobs
+            .Where(item => item.Payload.Contains(userPayloadMarker, StringComparison.Ordinal))
+            .Select(item => item.Id)
+            .ToArray();
         var backgroundJobIds = await context.BackgroundJobs
             .Where(item => exportJobIds.Contains(item.Id) ||
                            importJobKeys.Contains(item.IdempotencyKey) ||
-                           (item.Type == "recurring-transaction-materialization" &&
-                            item.Payload.Contains(userPayloadMarker)))
+                           recurringJobIds.Contains(item.Id))
             .Select(item => item.Id)
             .ToArrayAsync(cancellationToken);
         var attachmentKeys = await context.Attachments
