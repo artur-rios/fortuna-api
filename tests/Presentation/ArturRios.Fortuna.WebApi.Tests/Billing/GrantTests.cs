@@ -95,6 +95,27 @@ public sealed class GrantTests : IAsyncLifetime
     }
 
     [FunctionalFact]
+    public async Task GivenUserWithoutPlan_WhenAdminRoutes_Then403NotSubscriptionRequired()
+    {
+        await using var factory = BillingTestHost.Start(database);
+        using var client = factory.CreateClient();
+        BillingTestHost.Authorize(client, Guid.NewGuid(), HeimdallRoles.User);
+        var id = Guid.NewGuid();
+
+        var list = await client.GetAsync("/api/users");
+        var put = await client.PutAsJsonAsync($"/api/users/{id}/grant", new { plan = "Sync" });
+        var delete = await client.DeleteAsync($"/api/users/{id}/grant");
+        var erase = await client.SendAsync(new HttpRequestMessage(HttpMethod.Delete, $"/api/users/{id}")
+        {
+            Content = JsonContent.Create(new { Confirmation = "ERASE" })
+        });
+
+        Assert.All(
+            new[] { list, put, delete, erase },
+            response => Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode));
+    }
+
+    [FunctionalFact]
     public async Task GivenPaymentsOff_WhenUsersListed_ThenListedWithoutSubscriptions()
     {
         await using var factory = BillingTestHost.Start(database, settings: Off());

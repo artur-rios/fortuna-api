@@ -258,7 +258,8 @@ public sealed class EraseUserCommandHandlerTests
         public Task<UserErasureResult?> EraseAsync(
             Guid userId,
             DateTimeOffset erasedAt,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool queuePluggyDeletions = false)
         {
             ErasedUserId = userId;
 

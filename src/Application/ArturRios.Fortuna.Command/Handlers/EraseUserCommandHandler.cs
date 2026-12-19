@@ -52,8 +52,7 @@ public sealed class EraseUserCommandHandler(
 
         // FR-BL-20: with payments on, a live paid subscription is cancelled at Moneta now, before anything is erased,
         // so a person who is erased is never billed again; Moneta unavailable stops the erasure. The user's Pluggy
-        // items are queued before the erasure removes their connections (the queue holds no reference to the user).
-        IReadOnlyList<string> queuedItems = [];
+        // items are queued by the erasure itself, inside its transaction (the queue holds no reference to the user).
         if (billing.PaymentsEnabled)
         {
             var refusal = await CancelPaidSubscriptionAsync(target.Id, cancellationToken);
@@ -61,15 +60,13 @@ public sealed class EraseUserCommandHandler(
             {
                 return DataOutput<EraseUserCommandOutput?>.New.WithError(refusal);
             }
-
-            queuedItems = await billingUsers.QueueItemDeletionsAsync(
-                target.Id, timeProvider.GetUtcNow(), cancellationToken);
         }
 
         var result = await erasure.EraseAsync(
             target.Id,
             timeProvider.GetUtcNow(),
-            cancellationToken);
+            cancellationToken,
+            billing.PaymentsEnabled);
         if (result is null)
         {
             return DataOutput<EraseUserCommandOutput?>.New.WithError(
@@ -81,7 +78,7 @@ public sealed class EraseUserCommandHandler(
             provisionedProfiles.Forget(externalSubject);
         }
 
-        await DeleteQueuedItemsAsync(queuedItems);
+        await DeleteQueuedItemsAsync(result.QueuedItems ?? []);
 
         return DataOutput<EraseUserCommandOutput?>.New
             .WithData(new EraseUserCommandOutput
@@ -123,7 +120,7 @@ public sealed class EraseUserCommandHandler(
     }
 
     /// <summary>Tries each queued Pluggy deletion once; what fails stays queued for the daily run.</summary>
-    private async Task DeleteQueuedItemsAsync(IReadOnlyList<string> queuedItems)
+    private async Task DeleteQueuedItemsAsync(IReadOnlyCollection<string> queuedItems)
     {
         try
         {

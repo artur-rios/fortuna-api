@@ -20,6 +20,8 @@ public sealed class SubscriptionGateMiddleware(RequestDelegate next)
         new("/api/me/data-export"),
         new("/api/me/erasure"),
         new("/api/server"),
+        // Administrator routes with no financial data: every action needs SystemAdmin, who is never gated.
+        new("/api/users"),
         new("/api/subscription"),
         new("/api/billing"),
         new("/api/auth"),

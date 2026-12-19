@@ -83,6 +83,41 @@ public sealed class ErasureBillingTests : IAsyncLifetime
     }
 
     [FunctionalFact]
+    public async Task GivenMonetaDown_WhenSelfErasedWithLivePaid_Then503AndNothingErased()
+    {
+        var fake = new FakeBillingProvider { CancelSubscriptionResult = BillingResult<bool>.Unavailable() };
+        await using var factory = Start(fake);
+        var subject = Guid.NewGuid();
+        using var client = factory.CreateClient();
+        BillingTestHost.Authorize(client, subject, HeimdallRoles.User);
+        (await client.GetAsync("/api/me")).EnsureSuccessStatusCode();
+        long userId;
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            userId = (await context.UserProfiles.SingleAsync(item => item.ExternalSubject == subject.ToString("D"))).Id;
+            var subscription = Subscription.ForUser(userId);
+            var now = DateTimeOffset.UtcNow;
+            subscription.Apply(
+                new SubscriptionSnapshot(
+                    "sub_self", "cus_1", SubscriptionState.Active, Plan.Sync, BillingPeriod.Monthly,
+                    now.AddDays(10), false, null, null, null),
+                now.AddMinutes(-5), now, 30);
+            context.Subscriptions.Add(subscription);
+            await context.SaveChangesAsync();
+        }
+
+        var response = await client.PostAsJsonAsync("/api/me/erasure", new { Confirmation = "ERASE" });
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        var root = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+        Assert.Equal("billing-unavailable", root.GetProperty("data").GetProperty("code").GetString());
+        await using var check = factory.Services.CreateAsyncScope();
+        Assert.True(await check.ServiceProvider.GetRequiredService<AppDbContext>().UserProfiles
+            .AnyAsync(item => item.Id == userId));
+    }
+
+    [FunctionalFact]
     public async Task GivenGrant_WhenErased_ThenMonetaNotAskedAndErased()
     {
         var fake = new FakeBillingProvider();

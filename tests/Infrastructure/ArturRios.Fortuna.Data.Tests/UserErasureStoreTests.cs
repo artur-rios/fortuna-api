@@ -185,6 +185,78 @@ public sealed class UserErasureStoreTests
         }
     }
 
+    [FunctionalFact]
+    public async Task GivenQueueingRequested_WhenErased_ThenPluggyDeletionsAreQueuedWithTheErasure()
+    {
+        var path = TemporaryDatabasePath();
+        try
+        {
+            var objects = new RecordingObjectStore();
+            await using (var context = CreateContext(path))
+            {
+                await context.Database.MigrateAsync();
+                var seeded = await SeedAsync(context, objects, attachmentCount: 0);
+
+                var result = await Store(context, objects).EraseAsync(
+                    seeded.UserId,
+                    DateTimeOffset.Parse("2026-09-09T22:00:00Z"),
+                    CancellationToken.None,
+                    queuePluggyDeletions: true);
+
+                Assert.Single(result!.QueuedItems!);
+            }
+
+            await using var assertion = CreateContext(path);
+            Assert.Single(await assertion.PluggyItemDeletions.ToListAsync());
+        }
+        finally
+        {
+            SqliteTestDatabase.Delete(path);
+        }
+    }
+
+    [FunctionalFact]
+    public async Task GivenErasureFailsAfterQueueing_WhenErased_ThenNoPluggyDeletionIsLeft()
+    {
+        var path = TemporaryDatabasePath();
+        try
+        {
+            var objects = new RecordingObjectStore();
+            Guid userId;
+            await using (var context = CreateContext(path))
+            {
+                await context.Database.MigrateAsync();
+                var seeded = await SeedAsync(context, objects, attachmentCount: 0);
+                userId = seeded.UserId;
+                using var cancellation = new CancellationTokenSource();
+                var saves = 0;
+                // The first save in the erasure's transaction holds the queued deletions; it then fails and rolls back.
+                context.SavingChanges += (_, _) =>
+                {
+                    if (++saves == 1)
+                    {
+                        cancellation.Cancel();
+                    }
+                };
+
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                    Store(context, objects).EraseAsync(
+                        userId,
+                        DateTimeOffset.Parse("2026-09-09T22:00:00Z"),
+                        cancellation.Token,
+                        queuePluggyDeletions: true));
+            }
+
+            await using var assertion = CreateContext(path);
+            Assert.True(await assertion.UserProfiles.AnyAsync(item => item.PublicId == userId));
+            Assert.Empty(await assertion.PluggyItemDeletions.ToListAsync());
+        }
+        finally
+        {
+            SqliteTestDatabase.Delete(path);
+        }
+    }
+
     private static EfUserErasureStore Store(AppDbContext context, RecordingObjectStore objects) => new(
         context,
         new EfAttachmentLifecycleStore(context, objects),

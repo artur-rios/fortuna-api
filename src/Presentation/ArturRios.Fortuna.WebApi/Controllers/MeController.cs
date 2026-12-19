@@ -3,6 +3,7 @@ using ArturRios.Fortuna.Command.Output;
 using ArturRios.Fortuna.Domain.Security;
 using ArturRios.Fortuna.Query.Input;
 using ArturRios.Fortuna.Query.Output;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.WebApi.OpenApi;
 using ArturRios.Output;
@@ -48,6 +49,8 @@ public sealed class MeController : FortunaController
 
     [HttpPost("erasure")]
     [RoleRequirement((int)HeimdallRoles.User)]
+    [ProducesResponseType<DataOutput<EraseUserCommandOutput>>(StatusCodes.Status200OK)]
+    [ProducesResponseType<DataOutput<BillingRefusal>>(StatusCodes.Status503ServiceUnavailable)]
     public async Task<ActionResult<DataOutput<EraseUserCommandOutput?>>> Erase(
         [FromBody] EraseUserCommand command)
     {

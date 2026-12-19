@@ -18,7 +18,7 @@ public sealed record UserListing(
     DateTimeOffset? EndsAt,
     DateTimeOffset? DataDeletesAt);
 
-/// <summary>The users as the administrator sees them, and the Pluggy deletions an erasure owes.</summary>
+/// <summary>The users as the administrator sees them, .</summary>
 public interface IBillingUsers
 {
     /// <summary>The profile with this public id, or null.</summary>
@@ -26,13 +26,4 @@ public interface IBillingUsers
 
     /// <summary>A page of users, oldest first, each with their subscription if any.</summary>
     Task<ReadPage<UserListing>> ListAsync(PageRequest page, CancellationToken cancellationToken);
-
-    /// <summary>
-    ///     Queues a Pluggy deletion for each live Pluggy connection of the user, saved at once, before an erasure
-    ///     removes the connections. Returns the item references queued.
-    /// </summary>
-    Task<IReadOnlyList<string>> QueueItemDeletionsAsync(
-        Guid publicId,
-        DateTimeOffset now,
-        CancellationToken cancellationToken);
 }

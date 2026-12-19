@@ -47,25 +47,4 @@ public sealed class EfBillingUsers(AppDbContext context) : IBillingUsers
                 row.Source, row.Plan, row.State, row.EndsAt, row.DeletesAt))],
             total);
     }
-
-    public async Task<IReadOnlyList<string>> QueueItemDeletionsAsync(
-        Guid publicId,
-        DateTimeOffset now,
-        CancellationToken cancellationToken)
-    {
-        var references = await context.Connections
-            .Where(item => item.User.PublicId == publicId &&
-                           item.Status != ConnectionStatus.Revoked &&
-                           item.DataSourceType == TransactionSourceType.Pluggy)
-            .Select(item => item.ExternalReference)
-            .ToListAsync(cancellationToken);
-        foreach (var reference in references)
-        {
-            context.PluggyItemDeletions.Add(new PluggyItemDeletion(reference, now));
-        }
-
-        await context.SaveChangesAsync(cancellationToken);
-
-        return references;
-    }
 }

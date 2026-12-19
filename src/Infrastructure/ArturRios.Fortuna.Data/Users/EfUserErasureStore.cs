@@ -1,7 +1,9 @@
 using System.Data;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Domain.Auditing;
+using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Domain.Ingestion;
+using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Users;
 using Microsoft.EntityFrameworkCore;
@@ -18,7 +20,8 @@ public sealed class EfUserErasureStore(
     public async Task<UserErasureResult?> EraseAsync(
         Guid userId,
         DateTimeOffset erasedAt,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool queuePluggyDeletions = false)
     {
         await using var transaction = await context.Database.BeginTransactionAsync(
             IsolationLevel.Serializable,
@@ -100,9 +103,17 @@ public sealed class EfUserErasureStore(
         var liveConnections = await context.Connections
             .Where(item => item.UserId == user.Id && item.Status != ConnectionStatus.Revoked)
             .ToListAsync(cancellationToken);
+        // FR-BL-20: the Pluggy items' deletions are queued with the erasure, so they commit or roll back with it
+        // (the queue holds no reference to the user); the caller tries them once the erasure has committed.
+        List<string> queuedItems = [];
         foreach (var connection in liveConnections)
         {
             connection.Revoke(erasedAt);
+            if (queuePluggyDeletions && connection.DataSourceType == TransactionSourceType.Pluggy)
+            {
+                context.PluggyItemDeletions.Add(new PluggyItemDeletion(connection.ExternalReference, erasedAt));
+                queuedItems.Add(connection.ExternalReference);
+            }
         }
 
         await context.SaveChangesAsync(cancellationToken);
@@ -158,7 +169,8 @@ public sealed class EfUserErasureStore(
             subjectReference,
             counts,
             liveConnections.Count,
-            deletion.Orphaned.Count == 0 ? null : deletion.Orphaned);
+            deletion.Orphaned.Count == 0 ? null : deletion.Orphaned,
+            queuedItems);
     }
 
     /// <summary>
