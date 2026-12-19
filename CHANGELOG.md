@@ -92,6 +92,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- The native core fails, when it starts, every job a stopped process left pending or running (it was killed or
+  crashed), with the reason `interrupted`, so an import can be retried and no job reads as in progress forever.
+  Finished jobs are left alone.
 - The native core (offline mode) reads a transaction that no import stored as manual (`sourceType` 1), as the
   HTTP API does, instead of 0. Schema migration 9 marks the transactions stored by earlier versions once. A
   transaction's source, reconciliation and import figures can no longer be set through its create or update body:

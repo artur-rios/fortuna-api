@@ -42,6 +42,25 @@ fn main() {
     println!("cargo:rerun-if-changed={}", contract.display());
     // Regenerate when the checked-in header is edited by hand or deleted.
     println!("cargo:rerun-if-changed={}", header.display());
+
+    single_connection_mode();
+}
+
+/// Sets `cfg(single_connection)`, the one place that condition is written:
+/// `any(feature = "single-connection", all(target_family = "wasm", target_os = "unknown"))`.
+/// The web core's OPFS VFS allows one connection per database and the browser has no threads,
+/// so in this mode the store keeps one connection and lends it out, and jobs run inline. The
+/// feature turns the mode on in a native build, whose tests then prove no path opens a second
+/// connection.
+fn single_connection_mode() {
+    println!("cargo:rustc-check-cfg=cfg(single_connection)");
+    let feature = env::var_os("CARGO_FEATURE_SINGLE_CONNECTION").is_some();
+    let wasm = env::var("CARGO_CFG_TARGET_FAMILY")
+        .is_ok_and(|families| families.split(',').any(|family| family == "wasm"));
+    let unknown_os = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "unknown");
+    if feature || (wasm && unknown_os) {
+        println!("cargo:rustc-cfg=single_connection");
+    }
 }
 
 #[derive(Debug)]

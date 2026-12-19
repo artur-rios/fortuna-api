@@ -11,6 +11,11 @@ build = "build.rs"
 name = "fortuna_core"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Single-connection mode on a native build: the store keeps one connection and runs jobs inline, as the web core
+# must. Its test run proves no code path opens a second connection. See build.rs (`single_connection`).
+single-connection = []
+
 [dependencies]
 argon2 = { version = "0.6.0", features = ["rand_core", "zeroize"] }
 base64 = "0.23.1"

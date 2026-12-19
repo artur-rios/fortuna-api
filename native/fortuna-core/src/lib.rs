@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(single_connection))]
 use std::thread::JoinHandle;
 
 use argon2::Argon2;
@@ -19,6 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod aggregation;
 mod classification;
+mod connection;
 mod export;
 mod import;
 mod installment;
@@ -88,7 +90,59 @@ struct Core {
     token_lifetime_seconds: i64,
     sessions: Mutex<HashMap<[u8; 32], Session>>,
     /// The background work this core started, joined at shutdown so none outlives it (#201).
-    workers: Mutex<Vec<JoinHandle<()>>>,
+    workers: Workers,
+}
+
+/// A core's background work. In single-connection mode (`cfg(single_connection)`, see build.rs)
+/// there are no threads, as on the web: work runs inline and the job is complete when the call
+/// that queued it returns, so there is nothing to join.
+#[derive(Debug, Default)]
+struct Workers {
+    #[cfg(not(single_connection))]
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Workers {
+    /// Runs `work` on its own thread, kept to be joined.
+    #[cfg(not(single_connection))]
+    fn spawn(&self, work: impl FnOnce() + Send + 'static) {
+        let mut handles = self
+            .handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        handles.retain(|handle| !handle.is_finished());
+        handles.push(std::thread::spawn(work));
+    }
+
+    /// Runs `work` now, on the caller's thread.
+    #[cfg(single_connection)]
+    fn spawn(&self, work: impl FnOnce() + Send + 'static) {
+        work();
+    }
+
+    /// Waits for every worker, including one a call still in flight starts while the earlier
+    /// ones are joined.
+    #[cfg(not(single_connection))]
+    fn join(&self) {
+        loop {
+            let handles: Vec<JoinHandle<()>> = std::mem::take(
+                &mut *self
+                    .handles
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            if handles.is_empty() {
+                return;
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Inline work has finished before it is joined.
+    #[cfg(single_connection)]
+    fn join(&self) {}
 }
 
 #[derive(Clone, Debug)]
@@ -182,33 +236,15 @@ impl<T: Serialize> DataOutput<T> {
 }
 
 impl Core {
-    /// Runs `work` on its own thread, kept to be joined at shutdown.
+    /// Runs `work` in the background (inline in single-connection mode), kept to be joined at
+    /// shutdown.
     fn spawn_worker(&self, work: impl FnOnce() + Send + 'static) {
-        let mut workers = self
-            .workers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        workers.retain(|worker| !worker.is_finished());
-        workers.push(std::thread::spawn(work));
+        self.workers.spawn(work);
     }
 
-    /// Waits for every worker this core started, including one a call still in flight starts
-    /// while the earlier ones are joined.
+    /// Waits for every worker this core started.
     fn join_workers(&self) {
-        loop {
-            let workers: Vec<JoinHandle<()>> = std::mem::take(
-                &mut *self
-                    .workers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            );
-            if workers.is_empty() {
-                return;
-            }
-            for worker in workers {
-                let _ = worker.join();
-            }
-        }
+        self.workers.join();
     }
 
     fn authenticate(
@@ -358,7 +394,7 @@ fn initialize_core(config: InitializeRequest) -> Result<(), c_int> {
         local_auth_enabled: config.local_auth_enabled,
         token_lifetime_seconds: config.token_lifetime_seconds,
         sessions: Mutex::new(HashMap::new()),
-        workers: Mutex::new(Vec::new()),
+        workers: Workers::default(),
     }));
     Ok(())
 }
@@ -1884,7 +1920,7 @@ mod tests {
             local_auth_enabled: true,
             token_lifetime_seconds: i64::MAX,
             sessions: Mutex::new(HashMap::new()),
-            workers: Mutex::new(Vec::new()),
+            workers: Workers::default(),
         });
         *core_slot().lock().unwrap() = Some(broken);
         let failed = call(fortuna_api_local_accounts_recover_post, &recover);
@@ -4111,6 +4147,36 @@ mod tests {
         drop(connection);
         let _ = std::fs::remove_file(path);
     }
+
+    #[cfg(single_connection)]
+    #[test]
+    fn given_single_connection_mode_when_a_personal_archive_is_queued_then_it_is_complete_when_first_polled()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+
+        let queued = call(
+            fortuna_api_me_data_export_post,
+            &serde_json::json!({"token": token}).to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_ACCEPTED, queued.status, "{}", queued.body);
+        let job_id = body_of(&queued)["data"]["jobId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let polled = call(
+            fortuna_api_me_data_export_by_job_id_get,
+            &serde_json::json!({"token": token, "route": {"jobId": job_id}}).to_string(),
+        );
+
+        // The job ran inline, on the one connection, before the request returned.
+        assert_eq!(3, body_of(&polled)["data"]["status"], "{}", polled.body);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn given_transactions_when_searched_then_filters_sorting_and_totals_follow_http() {
         let _guard = test_guard();
