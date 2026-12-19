@@ -10619,4 +10619,114 @@ mod tests {
         stop();
         let _ = std::fs::remove_file(path);
     }
+
+    #[test]
+    fn given_attachments_on_several_transactions_when_one_is_listed_then_only_its_rows_are_returned_without_content()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = account_in(&token, "Wallet", "BRL", "0");
+        let category = test_category(&token);
+        let listed_one = expense(&token, &account, &category, "5", "2026-03-03");
+        let other = expense(&token, &account, &category, "7", "2026-03-04");
+        let attach = |transaction: &str, name: &str| {
+            let attached = call(
+                fortuna_api_transactions_by_id_attachments_post,
+                &serde_json::json!({"token": token, "route": {"id": transaction},
+                    "body": {"fileName": name, "contentType": "application/pdf",
+                        "content": STANDARD.encode(b"%PDF-1")}})
+                .to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
+        };
+        attach(&other, "other-1.pdf");
+        attach(&listed_one, "mine-1.pdf");
+        attach(&other, "other-2.pdf");
+        attach(&listed_one, "mine-2.pdf");
+
+        let listed = call(
+            fortuna_api_transactions_by_id_attachments_get,
+            &routed(&token, &listed_one),
+        );
+
+        assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+        let body = body_of(&listed);
+        let rows = body["data"].as_array().unwrap();
+        let names: Vec<&str> = rows
+            .iter()
+            .map(|row| row["fileName"].as_str().unwrap())
+            .collect();
+        assert_eq!(vec!["mine-1.pdf", "mine-2.pdf"], names);
+        assert!(
+            rows.iter().all(|row| row.get("content").is_none()),
+            "{body}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row["transactionId"] == listed_one.as_str()),
+            "{body}"
+        );
+        assert_eq!(2, body["totalItems"], "{body}");
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_attachments_of_several_parents_when_the_store_lists_one_parents_children_then_the_query_returns_only_its_rows_without_the_omitted_field()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = account_in(&token, "Wallet", "BRL", "0");
+        let category = test_category(&token);
+        let listed_one = expense(&token, &account, &category, "5", "2026-03-03");
+        let other = expense(&token, &account, &category, "7", "2026-03-04");
+        for transaction in [&listed_one, &other, &listed_one] {
+            let attached = call(
+                fortuna_api_transactions_by_id_attachments_post,
+                &serde_json::json!({"token": token, "route": {"id": transaction},
+                    "body": {"fileName": "a.pdf", "contentType": "application/pdf",
+                        "content": STANDARD.encode(b"%PDF-1")}})
+                .to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
+        }
+        let user_id: String = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT user_id FROM native_offline_record WHERE public_id = ?1",
+                params![listed_one],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        // The rows straight from the store, before any projection: the parent filter and
+        // the omission of the file happen in SQL, so no other parent's attachment and no
+        // file content ever reaches Rust.
+        let rows = current_core()
+            .unwrap()
+            .store
+            .list_children(
+                Uuid::parse_str(&user_id).unwrap(),
+                "attachments",
+                "transactionId",
+                Uuid::parse_str(&listed_one).unwrap(),
+                Some("content"),
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(2, rows.len());
+        assert!(
+            rows.iter()
+                .all(|row| row["transactionId"] == listed_one.as_str())
+        );
+        assert!(rows.iter().all(|row| row.get("content").is_none()));
+        assert!(rows.iter().all(|row| row["fileName"] == "a.pdf"));
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
 }

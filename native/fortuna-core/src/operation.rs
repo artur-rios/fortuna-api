@@ -1022,16 +1022,22 @@ fn nested_operation(
     }
     if operation.method == "GET" {
         let child_resource = child_resource(parent_resource, action);
-        return match core.store.list_records(user_id, &child_resource, false) {
+        // A list row is the output schema's, which for an attachment has no file: only a
+        // read of one attachment carries it. The store filters by parent and leaves the
+        // content out in SQL, so listing one transaction's attachments reads no other
+        // transaction's rows and no file into memory.
+        let omitted = (child_resource == "attachments").then_some("content");
+        return match core.store.list_children(
+            user_id,
+            &child_resource,
+            parent_key(parent_resource),
+            parent_id,
+            omitted,
+            false,
+        ) {
             Ok(records) => paginated(
                 records
                     .into_iter()
-                    .filter(|record| {
-                        record[parent_key(parent_resource)].as_str() == Some(&parent_id.to_string())
-                    })
-                    // A list row is the output schema's, which for an attachment has no
-                    // file: only a read of one attachment carries it. The store reads whole
-                    // records, so the content is loaded and dropped here.
                     .map(|record| {
                         if child_resource == "attachments" {
                             return project_payload("AttachmentOutput", &record);

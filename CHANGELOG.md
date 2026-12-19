@@ -83,7 +83,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   its declared type (`application/pdf`, `image/jpeg` or `image/png`) and a name of at most 300 characters are
   accepted, and a refusal lists every reason with the server's messages, before the transaction is looked up.
   The record keeps `sizeInBytes`, the file name without its path and the type in lower case, and the list of a
-  transaction's attachments no longer carries each file's `content`.
+  transaction's attachments no longer carries each file's `content`: the core reads only that transaction's
+  rows, with the file left out by SQLite, instead of every attachment of the user with its file.
 - The requirements now make local mode, the native core's in-process mode, the default everywhere the core is
   carried: Windows x64, Linux x64, and Android arm64-v8a and x86_64 (NFR-29, NFR-34, IR-25). The web follows later.
 
