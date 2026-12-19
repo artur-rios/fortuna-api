@@ -28,7 +28,9 @@ CI runs the tests and publishes a native library plus the header for both suppor
 The Flutter app packages the core for Android as `libfortuna_core.so` in its `jniLibs`, for `arm64-v8a`
 (devices) and `x86_64` (the emulator). `ci/native-android.sh` builds both with
 [`cargo-ndk`](https://github.com/bbqsrc/cargo-ndk) (pinned) and the Android NDK r27c (downloaded and verified
-against its checksum), for API level 24, and checks that each library exports `fortuna_capabilities`:
+against its checksum), for API level 24, linked for 16 KB pages (Android 15+ devices with 16 KB pages refuse a
+library aligned to 4 KB). It then checks that each library exports `fortuna_capabilities` and that every `LOAD`
+segment is aligned to 16 KB (`0x4000`):
 
 ```bash
 ci/native-android.sh
