@@ -52,6 +52,26 @@ public sealed class SubscriptionTests
     }
 
     [UnitFact]
+    public void GivenSamePaidSubscription_WhenSnapshotHasNoPlanOrPeriod_ThenBothKept()
+    {
+        var subscription = Paid(Plan.SyncOpenFinance);
+
+        // A price no longer in the settings: Moneta's state still applies, on the plan and period held.
+        var change = subscription.Apply(
+            new SubscriptionSnapshot("sub_1", "cus_1", SubscriptionState.PastDue, null, null, T0.AddDays(30), false,
+                null, null, null),
+            T0.AddMinutes(1),
+            T0.AddMinutes(1),
+            30);
+
+        Assert.True(change.Changed);
+        Assert.False(change.LostOpenFinance);
+        Assert.Equal(SubscriptionState.PastDue, subscription.State);
+        Assert.Equal(Plan.SyncOpenFinance, subscription.Plan);
+        Assert.Equal(BillingPeriod.Monthly, subscription.Period);
+    }
+
+    [UnitFact]
     public void GivenSnapshotOlderThanLastEvent_WhenApplied_ThenNothingChanges()
     {
         var subscription = Paid();

@@ -7,22 +7,23 @@ namespace ArturRios.Fortuna.Shared.Billing;
 public static class BillingStateMapping
 {
     /// <summary>
-    ///     The snapshot <see cref="Subscription.Apply" /> takes. The plan comes from the price's code, which the
-    ///     package already resolved through <c>FORTUNA_MONETA_PRICE_IDS</c>; a price that is no plan of Fortuna's, or a
-    ///     state Fortuna does not act on (<c>Incomplete</c>, <c>Unknown</c>), gives no state, so nothing is applied.
-    ///     Moneta reports no scheduled change in an event, so none is carried.
+    ///     The snapshot <see cref="Subscription.Apply" /> takes. The state is Moneta's, whatever the price; a state
+    ///     Fortuna does not act on (<c>Incomplete</c>, <c>Unknown</c>) gives none, so nothing is applied. The plan and
+    ///     period come from the price's code, which the package already resolved through
+    ///     <c>FORTUNA_MONETA_PRICE_IDS</c>; a price that is no plan of Fortuna's (another app's, or one removed from
+    ///     the settings after the profile subscribed) gives neither, and <see cref="Subscription.Apply" /> then keeps
+    ///     the plan and period of the subscription it already holds, so its cancellation still ends it. Moneta
+    ///     reports no scheduled change in an event, so none is carried.
     /// </summary>
     public static SubscriptionSnapshot ToSnapshot(ProviderSubscription subscription)
     {
         ArgumentNullException.ThrowIfNull(subscription);
 
         Plan? plan = PlanCatalog.TryParseCode(subscription.PlanCode, out var known) ? known : null;
-        var state = plan is null ? null : ToState(subscription.State);
-
         return new SubscriptionSnapshot(
             subscription.Id,
             subscription.CustomerId,
-            state,
+            ToState(subscription.State),
             plan,
             plan is null ? null : ToPeriod(subscription.Cycle),
             subscription.PeriodEndsAt,

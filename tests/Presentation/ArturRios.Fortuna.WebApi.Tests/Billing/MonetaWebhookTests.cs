@@ -201,6 +201,29 @@ public sealed class MonetaWebhookTests : IAsyncLifetime
     }
 
     [FunctionalFact]
+    public async Task GivenHeldSubscription_WhenCanceledOnUnknownPrice_ThenEnded()
+    {
+        await using var factory = BillingTestHost.Start(database, moneta: true);
+        using var client = factory.CreateClient();
+        var profile = await ProfileAsync(factory);
+        await SendAsync(client, "subscription.created", "Active", "sub_1", profile.PublicId.ToString(), Start);
+
+        // The price was removed from FORTUNA_MONETA_PRICE_IDS after the profile subscribed to it.
+        var (status, eventId) = await SendAsync(
+            client, "subscription.canceled", "Canceled", "sub_1", null, Start.AddMinutes(1),
+            priceId: "price_retired");
+
+        Assert.Equal(HttpStatusCode.OK, status);
+        var subscription = await SubscriptionAsync(factory, profile.Id);
+        Assert.Equal(SubscriptionState.Ended, subscription!.State);
+        Assert.NotNull(subscription.EndedAt);
+        Assert.NotNull(subscription.DataDeletesAt);
+        Assert.Equal(Plan.Sync, subscription.Plan);
+        Assert.Equal(BillingPeriod.Monthly, subscription.Period);
+        Assert.True((await EventsAsync(factory)).Single(item => item.ProviderEventId == eventId).Applied);
+    }
+
+    [FunctionalFact]
     public async Task GivenPaymentsOff_WhenPosted_Then404()
     {
         await using var factory = BillingTestHost.Start(

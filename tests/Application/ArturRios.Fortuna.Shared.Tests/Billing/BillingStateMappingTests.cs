@@ -67,15 +67,18 @@ public sealed class BillingStateMappingTests
     }
 
     [UnitTheory]
-    [InlineData(null)]
-    [InlineData("starter")]
-    [InlineData("SYNC")]
-    public void GivenUnknownPriceCode_WhenMapped_ThenNoPlanAndNoState(string? planCode)
+    [InlineData(null, SubscriptionStates.Active, SubscriptionState.Active)]
+    [InlineData("starter", SubscriptionStates.Canceled, SubscriptionState.Ended)]
+    [InlineData("SYNC", SubscriptionStates.Unpaid, SubscriptionState.Suspended)]
+    public void GivenUnknownPriceCode_WhenMapped_ThenNoPlanNorPeriodButStateMapped(
+        string? planCode,
+        SubscriptionStates moneta,
+        SubscriptionState expected)
     {
-        var snapshot = BillingStateMapping.ToSnapshot(Moneta(SubscriptionStates.Active, planCode));
+        var snapshot = BillingStateMapping.ToSnapshot(Moneta(moneta, planCode));
 
         Assert.Null(snapshot.Plan);
         Assert.Null(snapshot.Period);
-        Assert.Null(snapshot.State);
+        Assert.Equal(expected, snapshot.State);
     }
 }

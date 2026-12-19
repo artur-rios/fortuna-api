@@ -100,7 +100,8 @@ public sealed class Subscription
 
         Source = SubscriptionSource.Paid;
         Plan = newPlan;
-        Period = snapshot.Period;
+        // The period follows the plan: a price no longer in the settings names neither, and the held ones stay.
+        Period = snapshot.Period ?? (sameSubscription ? Period : null);
         State = state;
         CurrentPeriodEndsAt = snapshot.PeriodEndsAt;
         CancelsAtPeriodEnd = snapshot.CancelsAtPeriodEnd;
