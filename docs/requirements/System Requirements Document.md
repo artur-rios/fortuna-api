@@ -170,6 +170,7 @@ know, at most once a minute.
 | FR-ID-54 | The system shall relay Heimdall's invitation outcomes with their status and message: `403` "This scope accepts registrations by invitation only." for a codeless request to an `InviteOnly` scope, `400` "This invitation code is not valid." for a code that is not valid whatever the cause, and, for a password registration, `409` "This address already has an account. Sign in instead." with the code not spent; it shall answer a password registration to a closed scope as FR-ID-47 does and a malformed request with `400` without calling Heimdall. A Google sign-up with a code for an address already held shall answer Heimdall's `409` "A person with this email already exists." with the code not spent, and Google in a `Closed` scope, where Heimdall answers that Google sign-in is not available, `401` as UC-76 answers any refused Google sign-in. On the code check and the mode lookup, any Heimdall refusal but its rate limit shall answer `503` without Heimdall's text |
 | FR-ID-55 | The system shall never log, echo or store an invitation code, including when the upstream call fails |
 | FR-ID-56 | The system shall admit a token Heimdall issued only for the configured Fortuna scope: a User's when its `scopeId` names that scope, a Scope Admin's when its `ownedScopeIds` include it, and a System Admin's whatever its scope; any other shall be refused with `401 Unauthorized` and the refusal logged with the token's scopes and Fortuna's. Local-account tokens are not subject to it |
+| FR-ID-57 | The system shall report, without a session, whether a desktop local account exists, so a client offers sign-in or creation; the answer shall name no account, and the route shall be hidden where local accounts are off |
 
 ### 3.2 Currency and Exchange Rates — `CU`
 
@@ -773,7 +774,7 @@ request is `{"token":"...","route":{...},"query":{...},"body":{...}}`; `body` is
 HTTP JSON body. Anonymous local-account operations may pass that body directly. Every response uses
 the matching HTTP numeric status and camel-case output envelope.
 
-There are 115 generated offline route exports. `fortuna_capabilities` returns the method, path,
+There are 116 generated offline route exports. `fortuna_capabilities` returns the method, path,
 area, symbol and long-running flag of each one the native core implements (`operations`), the same
 fields plus a reason for each one it exports but does not implement (`notImplemented`), and the
 unavailable route families (`unavailable`). An export that is not implemented always answers `501`
@@ -801,6 +802,7 @@ deliberately not generated. The native equivalents for health and local recovery
 | DELETE | `/api/me/consents/{purpose}` | Withdraw consent and revoke its dependent external connections | FR-ID-41, FR-ID-42 |
 | DELETE | `/api/users/{id}` | Perform the same count-only erasure on an instance administrator's documented authority | FR-ID-36, FR-ID-37, FR-RL-12, FR-RL-13 |
 | POST | `/api/local-accounts` | Create the desktop local account, returning its recovery codes once — *desktop mode only, anonymous* | FR-ID-09 |
+| GET | `/api/local-accounts/status` | Whether the desktop local account exists, naming none — *desktop mode only, anonymous* | FR-ID-57 |
 | POST | `/api/local-accounts/authenticate` | Authenticate a local account — *anonymous* | FR-ID-11 |
 | POST | `/api/local-accounts/recover` | Consume a recovery code to restore access — *anonymous* | FR-ID-12 |
 | POST | `/api/local-accounts/recovery-codes/regenerate` | Issue a new set of recovery codes | FR-ID-13 |
@@ -984,13 +986,13 @@ receiving deployment detail that it cannot act on.
 | NFR-25 | Maintainability | Merged line coverage shall not fall below **90%**, enforced in continuous integration and reproducibly on a developer machine |
 | NFR-26 | Portability | One `docker compose` invocation shall bring the instance up on Docker Desktop for Windows (the local environment) and on a Linux VPS (development, homologation and production), differing only in the environment file supplied |
 | NFR-27 | Privacy | An export, an error message and a log line shall each contain only data the requesting user owns |
-| NFR-28 | Portability | Shared deployments shall use the managed PostgreSQL persistence implementation and desktop offline deployments shall use the native SQLite persistence implementation. Both shall implement the same documented business model and preserve exact monetary results; an operation the native core does not implement shall answer `501` rather than a result that differs from the HTTP API's |
-| NFR-29 | Portability | Desktop offline mode shall be available as an in-process C ABI dynamic library on Windows x64 and Linux x64, without starting a process or opening a listening socket |
+| NFR-28 | Portability | Shared deployments shall use the managed PostgreSQL persistence implementation and local mode on Windows, Linux, Android and the web shall use the native SQLite persistence implementation. Both shall implement the same documented business model and preserve exact monetary results; an operation the native core does not implement shall answer `501` rather than a result that differs from the HTTP API's |
+| NFR-29 | Portability | Local mode shall be available as an in-process C ABI dynamic library on Windows x64, Linux x64, and Android arm64-v8a and x86_64, and on the web as the same core compiled to WebAssembly (`wasm32-unknown-unknown`) running in a Web Worker with its SQLite database in the browser's origin private file system (OPFS), without starting a process or opening a listening socket. The web build's module (`fortuna_core_bg.wasm`) shall be at most 2.5 MB gzip-compressed (gzip -9) after `wasm-opt -Oz`, and shall load only when local mode is in use |
 | NFR-30 | Compatibility | The native ABI shall return HTTP-compatible numeric statuses and the same camel-case `DataOutput<T>` response shapes as corresponding HTTP operations; route, query and authorization metadata may be wrapped into the ABI's single JSON request object |
 | NFR-31 | Memory safety | Every native response, successful or failed, shall be owned by the library, released through one exported free function, and protected so no Rust panic unwinds across the C boundary |
-| NFR-32 | Concurrency | Native operations shall permit calls from concurrent background threads and synchronize lifecycle and authentication state without sharing an SQLite connection between calls |
-| NFR-33 | Security | The native core shall never log credentials, shall zeroize its credential-bearing request copies, and shall retain local session tokens only as cryptographic hashes until expiration or shutdown |
-| NFR-34 | Maintainability | The C header shall be generated from the exports, committed, drift-checked in continuous integration, and shipped with each Windows and Linux native artifact |
+| NFR-32 | Concurrency | Native operations shall permit calls from concurrent background threads and synchronize lifecycle and authentication state without sharing an SQLite connection between calls. On the web there is one worker and one database owner at a time: a second browser tab shall be refused rather than open the same database |
+| NFR-33 | Security | The native core shall never log credentials, shall zeroize its credential-bearing request copies, and shall retain local session tokens only as cryptographic hashes until expiration or shutdown. On the web, zeroization is best-effort and covers the core's own copies only: the JavaScript and Dart copies of a request, and the copies wasm-bindgen leaves while passing it, are outside the core's control |
+| NFR-34 | Maintainability | The C header shall be generated from the exports, committed, drift-checked in continuous integration, and shipped with each Windows, Linux and Android native artifact |
 | NFR-35 | Compatibility | The native build shall derive its offline operation registry from the checked-in OpenAPI contract, export one concrete symbol for every eligible method/path pair, and expose capability discovery that states the available operations, the exported operations it does not implement, and the deliberately unavailable operations |
 | NFR-36 | Responsiveness | Native long-running operations (the personal data archive) shall return an accepted job with progress immediately; callers shall monitor completion through the generated job retrieval operations rather than block the calling thread |
 | NFR-37 | Compatibility | Every integer enum published in OpenAPI shall include an `x-enum-varnames` entry whose names align positionally with its values, so generated clients preserve the domain vocabulary without changing the integer wire format |
@@ -1098,7 +1100,7 @@ outcome and time; deleting the mapping makes all retained entries unlinkable.
 | F-14 Export and data portability | FR-EX-01 through FR-EX-15 |
 | F-15 Attachments | FR-AT-01 through FR-AT-11 |
 | F-16 Budgets and goals | FR-PL-01 through FR-PL-07 |
-| F-17 Identity and isolation | FR-ID-01 through FR-ID-08, FR-ID-16 through FR-ID-56 |
+| F-17 Identity and isolation | FR-ID-01 through FR-ID-08, FR-ID-16 through FR-ID-57 |
 | F-18 Desktop offline account | FR-ID-09 through FR-ID-15 |
 | F-19 Asynchronous operations | FR-IM-03, FR-IM-04, FR-IM-05, FR-IM-21, FR-IM-22, FR-CU-05, FR-EX-04, FR-EX-09 |
 | F-20 Two-stage deletion, account erasure and audit | FR-RL-01 through FR-RL-13, FR-IM-23 |

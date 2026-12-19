@@ -13,6 +13,11 @@ fn main() {
         generated,
     )
     .expect("write generated native operations");
+    fs::write(
+        PathBuf::from(env::var("OUT_DIR").expect("output directory")).join("web_dispatch.rs"),
+        generate_dispatch(&operations),
+    )
+    .expect("write generated symbol dispatch");
 
     let config = cbindgen::Config::from_file(crate_dir.join("cbindgen.toml"))
         .expect("valid cbindgen configuration");
@@ -42,6 +47,25 @@ fn main() {
     println!("cargo:rerun-if-changed={}", contract.display());
     // Regenerate when the checked-in header is edited by hand or deleted.
     println!("cargo:rerun-if-changed={}", header.display());
+
+    single_connection_mode();
+}
+
+/// Sets `cfg(single_connection)`, the one place that condition is written:
+/// `any(feature = "single-connection", all(target_family = "wasm", target_os = "unknown"))`.
+/// The web core's OPFS VFS allows one connection per database and the browser has no threads,
+/// so in this mode the store keeps one connection and lends it out, and jobs run inline. The
+/// feature turns the mode on in a native build, whose tests then prove no path opens a second
+/// connection.
+fn single_connection_mode() {
+    println!("cargo:rustc-check-cfg=cfg(single_connection)");
+    let feature = env::var_os("CARGO_FEATURE_SINGLE_CONNECTION").is_some();
+    let wasm = env::var("CARGO_CFG_TARGET_FAMILY")
+        .is_ok_and(|families| families.split(',').any(|family| family == "wasm"));
+    let unknown_os = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "unknown");
+    if feature || (wasm && unknown_os) {
+        println!("cargo:rustc-cfg=single_connection");
+    }
 }
 
 #[derive(Debug)]
@@ -141,37 +165,12 @@ fn exclusion_reason(_method: &str, path: &str) -> Option<&'static str> {
     }
 }
 
-/// Operations the native core exports for ABI stability but does not implement. Each answers
-/// `FORTUNA_STATUS_NOT_IMPLEMENTED` (501) instead of reporting success for work it did not do,
-/// and `fortuna_capabilities` lists it under `notImplemented` rather than `operations`.
-fn not_implemented_reason(method: &str, path: &str) -> Option<&'static str> {
-    const IMPORTS: &str = "File ingestion is not implemented by the native core: it has no workbook or PDF statement parser, so an offline import would not be processed.";
-    const EXPORTS: &str = "Data-set exports are not implemented by the native core; the personal data archive (POST /api/me/data-export) is available offline.";
-    const REPORTS: &str = "Reports and projections are not computed by the native core.";
-    const TRANSFERS: &str = "Transfers are not implemented by the native core: it does not create the paired transaction legs, currency conversion and lifecycle cascade of a transfer.";
-    const INSTALLMENTS: &str = "Installment plans are not implemented by the native core: it does not split a purchase into installments assigned to billing cycles.";
-    const STATEMENTS: &str = "Credit-card statements are not implemented by the native core: it does not assign charges to billing cycles, close or settle them.";
-    const MATERIALIZATION: &str = "Recurring occurrences are not materialized by the native core.";
-    const PLANNING: &str =
-        "Budget consumption and goal progress are not computed by the native core.";
-    const RECONCILIATION: &str =
-        "Reconciliation needs imported records, which the native core does not create.";
-    match (method, path) {
-        ("post", "/api/imports/excel" | "/api/imports/pdf") => Some(IMPORTS),
-        ("post", "/api/import-jobs/{id}/retry") => Some(IMPORTS),
-        ("post", "/api/exports") => Some(EXPORTS),
-        (_, path) if path.starts_with("/api/reports/") || path.starts_with("/api/projections/") => {
-            Some(REPORTS)
-        }
-        (_, path) if path.starts_with("/api/transfers") => Some(TRANSFERS),
-        (_, path) if path.starts_with("/api/installment-plans") => Some(INSTALLMENTS),
-        (_, path) if path.starts_with("/api/statements/") => Some(STATEMENTS),
-        ("get", "/api/credit-cards/{id}/statements") => Some(STATEMENTS),
-        ("post", "/api/recurring-transactions/materialize") => Some(MATERIALIZATION),
-        ("get", "/api/budgets/{id}/consumption" | "/api/goals/{id}/progress") => Some(PLANNING),
-        ("post", "/api/transactions/{id}/reconcile") => Some(RECONCILIATION),
-        _ => None,
-    }
+/// Operations the native core exports for ABI stability but does not implement, and why. Each
+/// answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (501) instead of reporting success for work it did not
+/// do, and `fortuna_capabilities` lists it under `notImplemented` rather than `operations`. None
+/// today: the core implements every route it exports (#200).
+fn not_implemented_reason(_method: &str, _path: &str) -> Option<&'static str> {
+    None
 }
 
 fn symbol(method: &str, path: &str) -> String {
@@ -286,18 +285,63 @@ fn generate_rust(operations: &[Operation]) -> String {
     output
 }
 
+/// The C exports written by hand in src/lib.rs. Every other request export is generated per
+/// route above. `fortuna_string_free` is not a request and is never dispatched.
+const HAND_WRITTEN_EXPORTS: [&str; 7] = [
+    "fortuna_capabilities",
+    "fortuna_initialize",
+    "fortuna_shutdown",
+    "fortuna_version",
+    "fortuna_health",
+    "fortuna_api_local_accounts_authenticate",
+    "fortuna_api_accounts_get_by_id",
+];
+
+/// `export_by_symbol`, which finds a request export by its C ABI symbol: the hand-written ones
+/// and one per route, implemented or not, plus `fortuna_smoke_panic` in a `smoke-panic` build.
+/// `dispatch_symbol` (src/lib.rs) calls through it, so the web core reaches every route by the
+/// same name as the C ABI.
+fn generate_dispatch(operations: &[Operation]) -> String {
+    let mut output = String::from(
+        "// Generated by build.rs from the C exports. Do not edit.\n\n/// The request export named `symbol`, if there is one.\nfn export_by_symbol(symbol: &str) -> Option<RequestExport> {\n    match symbol {\n",
+    );
+    let symbols = HAND_WRITTEN_EXPORTS
+        .iter()
+        .copied()
+        .chain(operations.iter().map(|operation| operation.symbol.as_str()));
+    for symbol in symbols {
+        output.push_str(&format!("        {symbol:?} => Some({symbol}),\n"));
+    }
+    // The browser smoke test's panic (src/lib.rs), only with the `smoke-panic` feature.
+    output.push_str(
+        "        #[cfg(feature = \"smoke-panic\")]\n        \"fortuna_smoke_panic\" => Some(fortuna_smoke_panic),\n",
+    );
+    output.push_str("        _ => None,\n    }\n}\n");
+    output
+}
+
 fn append_operation_declarations(contents: String, operations: &[Operation]) -> String {
     let marker = "#endif  /* FORTUNA_CORE_H */";
     // Glob patterns are spelled `/api/auth/...` rather than with `**`: a slash followed by an
     // asterisk inside a C block comment opens a nested comment, which compilers warn about.
     let mut declarations = String::from(
-        "\n#ifdef __cplusplus\nextern \"C\" {\n#endif  // __cplusplus\n\n/**\n * Offline route exports generated from docs/openapi/fortuna.json.\n * Request metadata uses {token, route, query, body}; body is the unchanged HTTP JSON body.\n * Deliberately unavailable: /api/auth/... (Heimdall), /api/connections/... and\n * GET /api/data-sources (Pluggy), POST /api/exchange-rates/sync (remote rate source),\n * DELETE /api/users/{id} (no offline administrator), /api/me/consents/... (hosted\n * external processing only), POST /api/local-accounts/password-reset (use recovery\n * codes), and the HTTP-host health routes.\n *\n * Exported but not implemented offline: each of these always answers\n * FORTUNA_STATUS_NOT_IMPLEMENTED (501) with a failure envelope stating the reason, and\n * fortuna_capabilities lists it under notImplemented instead of operations:\n",
+        "\n#ifdef __cplusplus\nextern \"C\" {\n#endif  // __cplusplus\n\n/**\n * Offline route exports generated from docs/openapi/fortuna.json.\n * Request metadata uses {token, route, query, body}; body is the unchanged HTTP JSON body.\n * Deliberately unavailable: /api/auth/... (Heimdall), /api/connections/... and\n * GET /api/data-sources (Pluggy), POST /api/exchange-rates/sync (remote rate source),\n * DELETE /api/users/{id} (no offline administrator), /api/me/consents/... (hosted\n * external processing only), POST /api/local-accounts/password-reset (use recovery\n * codes), and the HTTP-host health routes.\n *\n",
     );
-    for operation in operations
+    let not_implemented: Vec<&Operation> = operations
         .iter()
         .filter(|operation| operation.not_implemented.is_some())
-    {
-        declarations.push_str(&format!(" *   {} {}\n", operation.method, operation.path));
+        .collect();
+    if not_implemented.is_empty() {
+        declarations.push_str(
+            " * Every export is implemented offline: fortuna_capabilities lists no route under\n * notImplemented.\n",
+        );
+    } else {
+        declarations.push_str(
+            " * Exported but not implemented offline: each of these always answers\n * FORTUNA_STATUS_NOT_IMPLEMENTED (501) with a failure envelope stating the reason, and\n * fortuna_capabilities lists it under notImplemented instead of operations:\n",
+        );
+        for operation in not_implemented {
+            declarations.push_str(&format!(" *   {} {}\n", operation.method, operation.path));
+        }
     }
     declarations.push_str(
         " *\n * Call fortuna_capabilities to discover the machine-readable availability contract.\n */\n",

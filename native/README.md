@@ -1,6 +1,6 @@
 # Fortuna native core
 
-The native core is the in-process backend for Windows and Linux desktop installations. It is a
+The native core is the in-process backend for Windows, Linux and Android installations (local mode). It is a
 Rust `cdylib` with its own SQLite persistence layer, selected after the .NET NativeAOT feasibility
 probe showed that EF Core 10 could not produce this library reliably. The ASP.NET Core API remains
 the server and connected-mode backend; it is not linked into this library.
@@ -22,6 +22,105 @@ git diff --exit-code -- native/fortuna-core/include/fortuna_core.h
 ```
 
 CI runs the tests and publishes a native library plus the header for both supported platforms.
+
+### Android
+
+The Flutter app packages the core for Android as `libfortuna_core.so` in its `jniLibs`, for `arm64-v8a`
+(devices) and `x86_64` (the emulator). `ci/native-android.sh` builds both with
+[`cargo-ndk`](https://github.com/bbqsrc/cargo-ndk) (pinned) and the Android NDK r27c (downloaded and verified
+against its checksum), for API level 24, linked for 16 KB pages (Android 15+ devices with 16 KB pages refuse a
+library aligned to 4 KB). It then checks that each library exports `fortuna_capabilities` and that every `LOAD`
+segment is aligned to 16 KB (`0x4000`):
+
+```bash
+ci/native-android.sh
+ls native/fortuna-core/target/android/jniLibs/*/libfortuna_core.so
+```
+
+The `native-android` check runs it in the same Rust image as `native-build` and archives
+`native/fortuna-core/target/android/jniLibs/**`. Outside that image you need `rustup`, `curl` and `unzip`.
+
+### Web
+
+In the browser the core is WebAssembly (`wasm32-unknown-unknown`, through `wasm-bindgen` 0.2.130) running in a
+dedicated module worker, with its SQLite database in the origin's private file system (OPFS, through the `sahpool`
+VFS of `sqlite-wasm-vfs`). It is the same core: `rusqlite` and every route are unchanged, the store keeps one
+connection and runs jobs inline (single-connection mode), and no threads, `SharedArrayBuffer` or cross-origin
+isolation headers are needed. [The web-core decision](../docs/superpowers/specs/2026-12-18-web-core-decision.md) has
+why, and what each browser measured.
+
+The web app serves three files under `core/`, and fetches them only in local mode:
+
+| File | What it is |
+| --- | --- |
+| `core/worker.js` | The worker ([web/worker.js](fortuna-core/web/worker.js)): it loads the core and answers requests |
+| `core/fortuna_core.js` | The `wasm-bindgen` bindings: `installOpfs()` and `call(symbol, request)` |
+| `core/fortuna_core_bg.wasm` | The core, shrunk by `wasm-opt -Oz`: at most 2.5 MiB gzip -9 (NFR-29) |
+
+Build them with `ci/native-web.sh build <out-dir>`. It installs what is missing, each tool at a pinned version: rustup
+and Rust 1.99.1 where there is no rustup (its installer checked against its SHA-256), the `wasm32-unknown-unknown`
+target, clang, lld and llvm through apt (which needs root), `wasm-bindgen-cli` and binaryen's `wasm-opt`. The Rust
+image of the native checks has all it needs to run it:
+
+```bash
+docker run --rm --cpus 4 --memory 6g -v "$PWD:/src" -w /src rust:1.99.1-bookworm ci/native-web.sh build target/web
+ls target/web    # worker.js fortuna_core.js fortuna_core_bg.wasm
+```
+
+It prints the module's size line (`fortuna_core_bg.wasm: <raw> bytes, gzip -9 <n> bytes (budget 2621440)`) and fails
+over budget.
+
+#### The worker protocol
+
+The app posts one message per request, and the worker answers each with its `id`, one at a time:
+
+| Message | Shape |
+| --- | --- |
+| Request | `{id: number, symbol: string, request: string}`: the C ABI symbol and its request JSON, as `dart:ffi` passes them |
+| Reply | `{id, status: number, body: string}`: the core's status and response JSON |
+| Failure | `{id, error: {kind, message}}`, `kind` one of `openElsewhere`, `storageUnavailable`, `crashed` |
+
+The body stays a JSON **string**: it is never parsed in JavaScript, so an amount such as `123456789012345.6789` keeps
+every digit until the app's own decoder reads it. The failures:
+
+- **`openElsewhere`: one tab at a time.** OPFS's sync access handles are exclusive, so the worker holds the Web Lock
+  `fortuna-core` for its whole life. A worker that cannot take it (another tab of the same origin holds the core)
+  answers every request `openElsewhere` and never starts the core. Once the other tab closes, a new worker takes
+  it.
+- **`storageUnavailable`:** the browser has no Web Locks, or it refused OPFS (private browsing, storage turned off).
+  Every request answers it.
+- **`crashed`:** the core panicked, or its module did not load (a network failure while fetching `fortuna_core.js`
+  or the wasm, most often). On this target a panic aborts, which traps the instance, so that request and every later
+  one answer `crashed`, with the panic's (or the load failure's) message. The app terminates the worker, which
+  releases the lock and the OPFS handles, and starts a new one, which loads the module and initializes again; every
+  earlier commit is still there. A message
+  that is not a request (no data, or a symbol or request that is not a string) is answered `crashed` with the message
+  `bad request` too, but only for that message: the core goes on answering.
+
+The worker installs OPFS once, before its first request. The app then calls `fortuna_initialize` with
+`"databasePath": "fortuna.db"`, a name inside the OPFS pool. `PRAGMA journal_mode = WAL` has no effect there: SQLite
+uses a rollback journal, and each commit is durable when its call returns.
+
+#### The `native-web` check
+
+`ci/native-web.sh check` is the `native-web` check of `yggdrasil.yml`, run in Playwright's image (1.66.1), with the same
+`paths` as `native-build`:
+
+1. the worker's protocol tests (`node --test native/fortuna-core/web/`);
+2. a build with the `smoke-panic` feature, which adds `fortuna_smoke_panic`, a symbol that panics, reachable only
+   through `call` (it is not a C export and never in the header; release builds never enable the feature);
+3. the browser smoke test (`ci/native-web.sh smoke <dir>`, [web/smoke](fortuna-core/web/smoke/run.mjs)) on that
+   build in Chromium, Firefox and WebKit. It checks that 20 transactions survive a reload, that a second tab gets
+   `openElsewhere` while the first still answers, that a panic answers `crashed` and a new worker finds the data, and
+   that `123456789012345.6789` comes back with every digit;
+4. the build as shipped, without `smoke-panic`, and its size line.
+
+```bash
+ci-check native-web    # or: docker run --rm --cpus 4 --memory 6g -v "$PWD:/src" -w /src <the check's image> ci/native-web.sh check
+```
+
+The image's Playwright and [web/smoke/package-lock.json](fortuna-core/web/smoke/package-lock.json) must be the same
+version. Playwright's WebKit is its Linux build, not Safari: check Safari on a device before a release.
 
 ## ABI contract
 
@@ -47,7 +146,7 @@ are synchronized.
 | `fortuna_api_local_accounts_authenticate` | HTTP authentication body: `{"name":"...","secret":"..."}` | `200` |
 | `fortuna_api_accounts_get_by_id` | `{"token":"...","id":"uuid","includeDeleted":false}` | `200` |
 
-The header additionally contains 115 concrete route functions generated from the checked-in OpenAPI
+The header additionally contains 116 concrete route functions generated from the checked-in OpenAPI
 contract. Their deterministic names end in the lowercase HTTP method; for example,
 `fortuna_api_transactions_by_id_put` mirrors `PUT /api/transactions/{id}`. An authenticated call
 wraps transport metadata while leaving the HTTP body unchanged:
@@ -66,35 +165,282 @@ function's symbol, method, path, area and `longRunning` flag, and `unavailable` 
 connected identity, administrator-only user erasure, Pluggy, remote rate synchronization and
 HTTP-host health routes are not exported at all.
 
-### Exported but not implemented offline
+### Routes not implemented offline
 
-Every eligible route has an export, so the ABI stays stable, but 26 of them are not implemented by the
-native core. Each answers `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope whose
-error names the route and the reason, before and after initialization alike, and does no work: no job
-is queued, no record is stored. `fortuna_capabilities` lists them under `notImplemented` (same fields
-as `operations`, plus `reason`) and not under `operations`, so a client can show them as not
-available offline without calling them. The generated header lists them too.
+Every eligible route has an export, and the native core implements all of them (#200). A route it
+did not implement would answer `FORTUNA_STATUS_NOT_IMPLEMENTED` (`501`) with a failure envelope
+whose error names the route and the reason, before and after initialization alike, and do no work.
+`fortuna_capabilities` would list it under `notImplemented` (same fields as `operations`, plus
+`reason`) instead of `operations`; that list is empty today, and the generated header says so.
 
-| Routes | Why |
-| --- | --- |
-| `POST /api/imports/excel`, `POST /api/imports/pdf`, `POST /api/import-jobs/{id}/retry` | No workbook or PDF statement parser exists natively, so an import would not be processed |
-| `POST /api/exports` | No data-set export renderer exists natively; the personal data archive is available |
-| `/api/reports/*` (4), `/api/projections/*` (2) | Reports and projections are not computed natively |
-| `/api/transfers` and `/api/transfers/{id}` (4) | Paired transaction legs, conversion and lifecycle cascade are not implemented |
-| `/api/installment-plans` and `/api/installment-plans/{id}` (4) | Splitting a purchase into installments assigned to billing cycles is not implemented |
-| `GET /api/statements/{id}`, `POST /api/statements/{id}/close`, `POST /api/statements/{id}/settle`, `GET /api/credit-cards/{id}/statements` | Charges are not assigned to billing cycles natively |
-| `POST /api/recurring-transactions/materialize` | Occurrences are not materialized natively |
-| `GET /api/budgets/{id}/consumption`, `GET /api/goals/{id}/progress` | Consumption and progress are not computed natively |
-| `POST /api/transactions/{id}/reconcile` | Needs imported records, which the native core does not create |
-
-Earlier versions answered these with a success while doing nothing: imports and exports returned
+Earlier versions answered unimplemented routes with a success while doing nothing: imports and exports returned
 `202` and marked their job completed without parsing or rendering anything, and the rest stored the
 request as one generic record. Schema migration 5 marks every such import and export job failed with
 the reason, so a client shows that the file was never imported. The generic records are kept and
 are part of the personal data archive.
 
-Import-job reads (`GET /api/import-jobs`, `GET /api/import-jobs/{id}`, its `records`) and
-`GET /api/exports/{id}` remain available, so those jobs can still be seen.
+Those jobs can still be read through `GET /api/import-jobs` and `GET /api/exports/{id}`. Their files
+were not kept, so retrying one answers `409`.
+
+### Excel imports ported from the HTTP API
+
+`POST /api/imports/excel` (UC-59), `GET /api/import-jobs`, `GET /api/import-jobs/{id}`, its `records`
+(UC-61, UC-63) and `POST /api/import-jobs/{id}/retry` (UC-62) follow the HTTP host's validator, command
+handlers, `ExcelWorkbookParser`, `ExcelImportJobHandler`, `EfExcelImportStore` and import-job queries:
+
+- **Request:** the HTTP form's fields as JSON (`targetId`, `targetType`, `dateColumn`, `amountColumn`,
+  `directionColumn`, `descriptionColumn`, `categoryColumn`, `externalIdColumn`,
+  `createMissingCategories`), with `fileName` and the workbook as base64 in `content` in place of
+  `File`. Up to 10 MiB, as `FORTUNA_EXCEL_IMPORT_MAX_BYTES` defaults. The header is checked at
+  once, and the import is queued (`202`) and processed by a worker.
+- **Rows:** the first sheet's first used row names the columns. A date cell or serial number is a
+  date; text is read day first when it has a slash, else month first. A number cell is an amount;
+  text with a comma is read the pt-BR way first. Directions take the parser's English and
+  Portuguese words, or `1` and `2`.
+- **Outcomes:** every row is stored as an imported record, `Imported`, `Duplicate` or `Rejected`
+  with the parser's reason. A duplicate has the date, the stored amount and the target of a
+  transaction that existed before the import, and its external id when the row has one, or
+  repeats a row of the same file. An amount beyond `numeric(19,4)` fails the whole import and
+  keeps nothing.
+- **Transactions:** an imported row becomes a reconciled transaction marked as imported from
+  Excel. A missing category is created when asked, else the row goes to `Uncategorized`. A card
+  charge joins its billing cycle's statement, the next open one when that cycle is settled.
+- **Jobs:** schema migration 8 keeps each import's file beside its job, so a failed job can be
+  retried. A job's counts come from its records. The list filters by `sourceType` and `status`
+  and sorts as the HTTP host does.
+
+The core reads the workbook with `calamine`. Text cells follow the parser's own rules. The HTTP host
+first converts a cell with ClosedXML, which in its invariant culture reads a text `12,50` as `1250`.
+Cell text in `rawPayload` is written as ClosedXML's defaults write it (`1/10/2026`, `TRUE`, `1E+15`).
+
+### PDF invoice imports ported from the HTTP API
+
+`POST /api/imports/pdf` (UC-60) follows the HTTP host's validator, command handler,
+`NubankPdfInvoiceParser`, `PdfInvoiceImportJobHandler` and
+`EfPdfInvoiceImportStore`. Its job is read, listed and retried like an Excel import's, with
+`sourceType` `4` and the invoice's period once it has been read.
+
+- **Request:** `creditCardId`, `fileName` and the invoice as base64 in `content`. Up to 20 MiB, as
+  `FORTUNA_PDF_IMPORT_MAX_BYTES` defaults, starting with `%PDF-`. A missing card answers `404`, a
+  deleted one `409`.
+- **Reading:** the text layer's words are grouped into lines by their baselines, top to bottom and
+  left to right, page by page. A PDF without one fails with the OCR message. The Nubank layout's
+  header, summary and lines are read with the parser's patterns, and an invoice whose lines do not
+  add up to its amount due fails with both figures.
+- **Applying:** in one store transaction, on the card, as the host does.
+  - **Statement:** the invoice takes the statement of its period, created when missing. It receives
+    the summary and closes.
+  - **Late invoice:** when that statement is settled, the lines arrive late on the next open
+    statement instead, and the summary is left alone.
+  - **Lines:** each line becomes a reconciled `Uncategorized` transaction, with its foreign
+    currency details.
+  - **Installments:** an installment purchase joins its plan, or starts one.
+  - **Payments:** a payment is on no statement. Payments matching the invoice's and the previous
+    closed statement's figures settle that statement.
+  - **Duplicates:** a line already imported on the card is a `Duplicate` record, identified as the
+    host identifies it (`nubank:<period end>:<sequence>:<hash>`).
+- **Failures:** a summary that does not reconcile, a due date before the period's end, a zero line,
+  an unsupported currency or a card deleted meanwhile fails the job with the host's message and
+  keeps nothing.
+
+The core reads the PDF with `lopdf` and its own small text extractor, not PdfPig. A word's baseline
+places it, where PdfPig uses its glyphs' bounding boxes. A font without a `Widths` array is assumed
+500 units a glyph wide. Text-layer PDFs as the bank issues them read alike; an unusual layout may
+group words differently than over HTTP.
+
+### Reconciliation ported from the HTTP API
+
+`POST /api/transactions/{id}/reconcile` (UC-40) follows the HTTP host's validator, command handler
+and `EfTransactionStore.ReconcileAsync`:
+
+- **Reconciling:** the body names an import job and one of its records (`importJobId`,
+  `importedRecordId`, the number the transaction reads give). The record must be the owner's, not
+  rejected, with an amount and a date, and not matched to another transaction, deleted or not.
+  The transaction then carries the record's job, amount and date.
+- **Unreconciling:** `{"unreconcile": true}`, with no references, frees the record.
+- **Refusals:** a transaction already reconciled, or not reconciled when undoing, answers `409`,
+  as does one on a settled statement. A record matched elsewhere answers `409` and names the other
+  transaction in `messages`.
+- **Answer:** the transaction's figures, with the match and whether it differs from the record by
+  more than a cent or a day (the HTTP host's default tolerances).
+
+An imported record's `transactionId`, in `GET /api/import-jobs/{id}/records`, is the transaction
+reconciled with it, as over HTTP: an import's own transactions until they are unreconciled.
+
+A transaction's `sourceType` is `1` (Manual) unless an import stored it, and its import fields
+(`sourceType`, `isReconciled`, `importJobId`, `importedRecordId`, `importedAmount`,
+`importedOccurredOn`) are set only by an import or a reconciliation: a client's are dropped from a
+create or an update, as the HTTP API binds none of them. Schema migration 9 marks, once, the
+transactions earlier versions stored without a source as manual, keeping their timestamps.
+
+### Transfers ported from the HTTP API
+
+Transfers between the owner's own accounts (UC-34, UC-35) follow `RecordTransferCommandHandler` and the
+transfer cascade of the HTTP host's transaction store, with its validation messages and statuses:
+
+- A transfer is two transactions in the owner's root `Transfers` category, created on first use: an expense
+  on the origin and an earning on the destination. They are stored together with the `transfers` record
+  that pairs them, or not at all. Each leg answers `isTransfer: true`.
+- Between currencies, the inbound leg is converted at the latest rate on or before the transfer date and
+  rounded to the destination's minor units. It records the original amount, currency, rate and rate
+  date. With no rate the transfer is refused with `409`.
+- Legs move both balances but are left out of the income and expense totals of `GET /api/transactions`.
+- Deleting, restoring or permanently deleting either leg, or the transfer, does the same to the other
+  leg and the transfer. A transfer left half-deleted is deleted whole.
+- A leg's update may change only its description, category and tags (`400` otherwise).
+- A transfer whose destination is a statement pays it, as settling the statement does (below).
+
+### Table reports ported from the HTTP API
+
+`POST /api/reports/table` (UC-67) follows the HTTP host's validator, query handler and
+`EfTableReportReader`:
+
+- **Record sets:** the same 18, with the same columns and joins and the same live rules. A
+  transaction's account, card and category must be live, and a statement's card, a movement's
+  investment and an attachment's transaction too.
+- **Filters:** each column type takes the reader's operators (`eq`, `ne`, `gt`, `gte`, `lt`,
+  `lte`, `contains`, `startsWith`, `endsWith`). Values are parsed as the reader parses them. Text
+  patterns ignore case, and a null cell matches no filter.
+- **Sorts:** the requested sorts, else the set's default order, then the id. Nulls sort last
+  ascending and first descending, as in PostgreSQL. Text compares case-insensitively, then
+  ordinally, where PostgreSQL applies its collation.
+- **Totals:**
+  - Integer and plain decimal columns are summed.
+  - Money columns are summed per currency and figure date, each converted to the display
+    currency. Balances and limits have no date and convert at today's rate.
+  - A set with no matching rows has no totals.
+- **Statement figures:** a statement's purchase total and amount due come from its live charges,
+  as the statement routes compute them.
+
+### Data-set exports ported from the HTTP API
+
+`POST /api/exports` (UC-73) follows the HTTP host's validator, command handler, `DataExportBuilder`
+and `DataExportRenderer`:
+
+- **Rows and totals:** the table report's reader, with every matching row. A money column brings
+  its `currencyCode` column along. Without a display currency the totals are per column and
+  currency. With one, each column is converted, rounded to the currency's minor units, and left
+  empty when a rate is missing.
+- **CSV:** UTF-8 with a byte-order mark and the locale's list separator. Text starting with `=`,
+  `+`, `-`, `@`, a tab or a carriage return is prefixed with `'`, so a spreadsheet does not run it
+  as a formula.
+- **xlsx:** one sheet named `Export`, every cell as text, the totals below a blank row.
+- **PDF:** a title, the header and one line per row, then the totals: 55 lines a page in Helvetica,
+  each cut at 115 characters, and characters outside Latin-1 written as `?`.
+- **Locale:** numbers, dates and times are written for `pt-BR` (the default), `pt-PT`, `en-US`,
+  `en-GB`, `es-ES`, `fr-FR`, `de-DE` or `it-IT`. Any other locale is refused, where the HTTP host
+  accepts every specific .NET culture and defaults to `FORTUNA_LOCALE`.
+- **Delivery:** always direct, with the file as base64 in `data.content` beside `fileName` and
+  `contentType`. The HTTP host answers with the file itself, and queues an export of more than
+  `FORTUNA_EXPORT_SYNC_THRESHOLD_ROWS` rows (`202`).
+
+### Aggregation and drill-down ported from the HTTP API
+
+`GET /api/reports/aggregate` (UC-68) and `GET /api/reports/drill-down` (UC-69) follow the HTTP
+host's validators and query handlers, and its aggregation reader:
+
+- **Aggregation:** live, non-transfer transactions in the range, after the filters, are summed per
+  bucket of the dimension and per currency and date, each converted at its date.
+  - Dimensions: a period (every period in the range, empty ones included, weeks from Monday),
+    a category (or its root category), an account, a card, a counterparty ("No counterparty"
+    included), or a tag (one row per live tag).
+  - Shares are taken of the absolute totals once every bucket converts. The range's maximum is
+    the HTTP default, 366 days.
+- **Drill-down:** a bucket's key opens into its one transaction; or into the next period, or the
+  dimension asked for; or into its transactions, newest first, by page. Records added or changed
+  since the key was issued are flagged.
+- **Keys:** the HTTP host protects a drill-down key with ASP.NET Data Protection. The core signs
+  it with HMAC-SHA256 under a secret each process draws at random. Its payload is readable but
+  cannot be altered, and it expires after 15 minutes or when the app restarts.
+
+### Net position and projections ported from the HTTP API
+
+`GET /api/reports/net-position` (UC-70), `GET /api/projections/cash-flow` (UC-71) and
+`GET /api/projections/commitments` (UC-72) follow the HTTP host's readers and query handlers, with
+its `FigureConverter`:
+
+- **Net position:** each currency nets its live accounts' balances and investments' positions, less
+  what its live cards owe, on the as-of date. It is converted at that date's rate. Investments and
+  cards created later are left out.
+- **Cash flow:** today's balances roll forward period by period (daily, weekly or monthly):
+  - projected: recurring occurrences not yet materialized;
+  - committed: future installments, and closed statements on their due date (or tomorrow when
+    overdue);
+  - estimated, when asked: the daily average of up to 90 days of history, needing at least 30.
+  Each flow converts at its own date. A flow without a rate is left out and reported.
+- **Commitments:** future installments on open statements and closed statements with an amount due,
+  due by the horizon, each converted at its due date, overdue ones first, with monthly totals.
+- The horizon's maximum is the HTTP host's default, 366 days: the native core has no
+  `FORTUNA_PROJECTION_MAX_HORIZON_DAYS`.
+
+### Budget consumption and goal progress ported from the HTTP API
+
+`GET /api/budgets/{id}/consumption` (UC-49) and `GET /api/goals/{id}/progress` (UC-51) follow the HTTP
+host's `EfBudgetStore` and `EfGoalStore`:
+
+- **Budget periods:** a budget's period counts both bounds from its anchor. A requested date before
+  the anchor answers the "precedes the budget's start" detail.
+- **Consumption:** the live expenses of the budget's categories (and their live descendants when
+  asked) in the period are summed per currency and day. Transfer legs are left out. Each sum is
+  converted at its day's rate and grouped by currency and rate.
+- **Goal progress:** a goal adds its live accounts' balances and its live investments' positions on
+  today, each converted at today's rate. A position is the latest valuation plus the movements
+  after it. Deleted resources are listed but excluded.
+- **Unconverted figures:** a figure left unconverted leaves no total and adds the partial-conversion
+  message.
+- A transaction stored without a currency counts in its account's or card's currency, as the HTTP
+  host records it.
+
+### Recurring materialization ported from the HTTP API
+
+`POST /api/recurring-transactions/materialize` (UC-38) follows the HTTP host's
+`EfRecurringTransactionStore.MaterializeAsync`:
+
+- Every live rule that has started records each occurrence due through today, from the day after its
+  `lastMaterializedOn` marker, oldest rule first. Each occurrence carries `recurringTransactionId`
+  and is never recorded twice, and the marker only moves forward.
+- An occurrence with an imported twin (same target, direction, amount and date) is
+  `isPossibleDuplicate`. A card occurrence is assigned to its statement.
+- A rule whose account, card or category is deleted is skipped with the reason.
+- Clients can't set `lastMaterializedOn`, `recurringTransactionId` or `isPossibleDuplicate`.
+- One difference: the run is one store transaction, so a store failure answers `500` and records
+  nothing, where the HTTP host reports the failed occurrence and goes on (UC-38 AF-04). The next run
+  starts again from the same markers.
+
+### Installment plans ported from the HTTP API
+
+Installment plans (UC-36) follow the HTTP host's `RecordInstallmentPlanCommandHandler`,
+`InstallmentPlan.TrySplit` and `EfInstallmentPlanStore`:
+
+- A purchase is split into card charges that add up to its total. The first one takes the
+  rounding remainder.
+- Each charge falls in the billing cycle after the previous one, on the purchase's day of the
+  month, clamped to that cycle. Each is assigned to its cycle's statement, late-arriving after a
+  settled one.
+- In another currency the total is converted at the purchase date's rate, and each installment
+  keeps its share of the original amount.
+- Installments carry `installmentPlanId` and `installmentNumber`. One is deleted, restored or
+  erased only with the whole plan, and keeps its amount, direction and date (`400` otherwise).
+- A plan with an installment in a settled statement is frozen (`409`).
+
+### Credit-card statements ported from the HTTP API
+
+Statements (UC-20 … UC-23) follow the HTTP host's `BillingCycle`, `CreditCardStatementResolver` and
+`EfCreditCardStatementStore`:
+
+- Every card charge belongs to the statement of its billing cycle (`statementId`). The statement is
+  created open on first use. A charge dated in a settled cycle goes to the next open statement and is
+  marked `isLateArriving`. Changing a charge's date to another cycle moves it there.
+- A statement's purchase total is computed from its live charges (expenses less earnings), and its
+  amount due adds the previous balance.
+- `POST /api/statements/{id}/close` closes an open statement. `POST /api/statements/{id}/settle`, or a
+  transfer to the statement, pays a closed one with a transfer from an account, converted across
+  currencies at the latest rate. What is left unpaid becomes the previous balance of the next
+  statement that is not settled.
+- A settled statement is frozen: its charges and its payment can't be repriced, moved, deleted or
+  restored (`409`).
+- Schema migration 7 assigns the card charges that earlier versions stored to their statements, once,
+  keeping their timestamps.
 
 ### Classification rules ported from the HTTP API
 
@@ -116,6 +462,12 @@ tables are never read by the builder.
 
 Local tokens are opaque, are stored only as SHA-256 hashes, expire at the configured lifetime, and
 are invalidated at shutdown. Credential-bearing request copies are zeroized and never logged.
+
+On the web this wiping (NFR-33) is best-effort: it covers the core's own copies only. The request
+reaches the core as a JavaScript string, and the app's Dart and JavaScript copies of it can never be
+wiped. wasm-bindgen copies it into linear memory, and when it holds non-ASCII characters it grows
+that buffer by reallocating, which leaves an earlier, unwiped copy in freed wasm memory. The core
+wipes the string it is handed once the export has read it (`call` in `src/web.rs`).
 
 ## Persistence boundary
 

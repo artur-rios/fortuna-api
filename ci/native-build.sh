@@ -33,6 +33,10 @@ cargo clippy --manifest-path "$manifest" --all-targets --locked -- -D warnings
 # Test native boundary
 cargo test --manifest-path "$manifest" --locked
 
+# Test again in single-connection mode, as the web core runs: one connection, jobs inline. A path that opens a second
+# connection while the first is lent fails here with "nested database connection".
+cargo test --manifest-path "$manifest" --locked --features single-connection
+
 # Build native library
 cargo build --manifest-path "$manifest" --release --locked
 

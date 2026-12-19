@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_int};
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -15,8 +15,22 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
-use super::classification::{self, CounterpartyLink};
-use super::persistence::{self, LocalAccountCreationError};
+use super::aggregation;
+use super::classification::{self, CounterpartyLink, CounterpartyRename};
+use super::export;
+use super::import;
+use super::installment;
+use super::materialize;
+use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
+use super::planning;
+use super::projection;
+use super::reconcile;
+use super::recurrence;
+use super::search;
+use super::statement::{self, UpdatePlan};
+use super::table;
+use super::transfer::{self, LegStep};
+use super::validation;
 use super::{
     AUTHENTICATED, AuthenticateRequest, Core, DataOutput, FORTUNA_STATUS_ACCEPTED,
     FORTUNA_STATUS_BAD_REQUEST, FORTUNA_STATUS_CONFLICT, FORTUNA_STATUS_CREATED,
@@ -36,6 +50,10 @@ const INVALID_RECOVERY_CODE: &str = "The recovery code is invalid or has already
 const LOCAL_ACCOUNT_EXISTS: &str = "A local account already exists on this installation.";
 /// Mirrors `LocalAccountInputLimits` in the HTTP host. Lengths count characters, not bytes.
 const NAME_MAXIMUM_LENGTH: usize = 200;
+/// `FORTUNA_UPLOAD_MAX_BYTES`'s default, the limit of an attachment's file.
+const ATTACHMENT_MAXIMUM_BYTES: usize = 10 * 1024 * 1024;
+const ATTACHMENT_CONTENT_TYPES: [&str; 3] = ["application/pdf", "image/jpeg", "image/png"];
+const ATTACHMENT_FILE_REQUIRED: &str = "A document file is required.";
 const SECRET_MINIMUM_LENGTH: usize = 8;
 /// Bounds the input handed to Argon2 from anonymous requests.
 const SECRET_MAXIMUM_LENGTH: usize = 1024;
@@ -205,6 +223,7 @@ pub(crate) fn execute(operation: OperationSpec, request_json: *const c_char) -> 
 
     let response = match (operation.method, operation.path) {
         ("POST", "/api/local-accounts") => create_local_account(&core, &mut request),
+        ("GET", "/api/local-accounts/status") => local_account_status(&core),
         ("POST", "/api/local-accounts/authenticate") => authenticate(&core, &mut request),
         ("POST", "/api/local-accounts/recover") => recover_local_account(&core, &mut request),
         ("POST", "/api/local-accounts/recovery-codes/regenerate") => {
@@ -296,14 +315,66 @@ fn execute_authenticated(
     if operation.path == "/api/me/data-export/{jobId}" {
         return get_personal_archive(core, request, user_id);
     }
-    if operation.path.starts_with("/api/import-jobs") || operation.path == "/api/exports/{id}" {
-        return job_operation(core, operation, request, user_id);
+    if operation.path == import::EXCEL {
+        return import::excel(core, request, user_id, &timestamp);
+    }
+    if operation.path == import::PDF {
+        return import::pdf(core, request, user_id, &timestamp);
+    }
+    if operation.path == "/api/import-jobs/{id}/retry" {
+        return import::retry(core, request, user_id, &timestamp);
+    }
+    if operation.path.starts_with("/api/import-jobs") {
+        return import::read(core, operation.path, request, user_id);
+    }
+    if operation.path == "/api/exports/{id}" {
+        return export_job(core, request, user_id);
     }
     if operation.path == "/api/exchange-rates" && operation.method == "POST" {
         return record_manual_rate(core, request, user_id, &timestamp);
     }
     if operation.path == "/api/exchange-rates/convert" {
         return convert_figure(core, request, user_id);
+    }
+    if operation.path.starts_with("/api/statements/")
+        || operation.path == "/api/credit-cards/{id}/statements"
+    {
+        return statement::execute(core, operation, request, user_id, &timestamp);
+    }
+    if operation.path == "/api/exports" {
+        return export::execute(core, operation, request, user_id);
+    }
+    if operation.path == "/api/reports/table" {
+        return table::execute(core, operation, request, user_id);
+    }
+    if matches!(
+        operation.path,
+        "/api/reports/aggregate" | "/api/reports/drill-down"
+    ) {
+        return aggregation::execute(core, operation, request, user_id);
+    }
+    if matches!(
+        operation.path,
+        "/api/reports/net-position" | "/api/projections/cash-flow" | "/api/projections/commitments"
+    ) {
+        return projection::execute(core, operation, request, user_id);
+    }
+    if operation.path == "/api/budgets/{id}/consumption"
+        || operation.path == "/api/goals/{id}/progress"
+    {
+        return planning::execute(core, operation, request, user_id);
+    }
+    if operation.path == "/api/recurring-transactions/materialize" {
+        return materialize::execute(core, operation, request, user_id, &timestamp);
+    }
+    if operation.path.starts_with("/api/installment-plans") {
+        return installment::execute(core, operation, request, user_id, &timestamp);
+    }
+    if operation.path.starts_with("/api/transfers") {
+        return transfer::execute(core, operation, request, user_id, &timestamp);
+    }
+    if operation.path == reconcile::RECONCILE {
+        return reconcile::execute(core, operation, request, user_id, &timestamp);
     }
     execute_record_operation(core, operation, request, user_id, &timestamp)
 }
@@ -324,7 +395,7 @@ fn request_personal_archive(core: &Core, user_id: Uuid, timestamp: &str) -> (c_i
             };
             let store = core.store.clone();
             let expires_at_for_job = expires_at.clone();
-            std::thread::spawn(move || {
+            core.spawn_worker(move || {
                 let generated_at = wire_timestamp(Utc::now());
                 if store
                     .generate_personal_archive(user_id, job_id, &generated_at, &expires_at_for_job)
@@ -391,6 +462,22 @@ fn get_personal_archive(core: &Core, request: &OperationRequest, user_id: Uuid) 
             )
         }
         Ok(None) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+/// Whether a local account exists, asked before sign-in, as the HTTP host answers it: no name,
+/// and hidden where local accounts are off.
+fn local_account_status(core: &Core) -> (c_int, String) {
+    if !core.local_auth_enabled {
+        return failure(FORTUNA_STATUS_NOT_FOUND, LOCAL_AUTH_DISABLED);
+    }
+    match core.store.local_account_exists() {
+        Ok(exists) => success(
+            FORTUNA_STATUS_OK,
+            serde_json::json!({ "exists": exists }),
+            "Local account status retrieved.",
+        ),
         Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     }
 }
@@ -605,6 +692,9 @@ fn execute_record_operation(
     let id = route_uuid(request, "id");
     let include_deleted = query_bool(request, "includeDeleted");
 
+    if operation.method == "GET" && operation.path == "/api/transactions" {
+        return search::search_transactions(core, request, user_id);
+    }
     if operation.method == "GET" && !operation.path.contains("{id}") {
         // DeletedOnly, as the HTTP host offers it on these two lists, narrows to the
         // soft-deleted records whatever IncludeDeleted says.
@@ -618,13 +708,31 @@ fn execute_record_operation(
                 if deleted_only {
                     records.retain(|record| record["isDeleted"].as_bool().unwrap_or(false));
                 }
-                list_result(operation, records, request)
+                match with_reference_names(core, user_id, resource, records) {
+                    Ok(records) => list_result(operation, records, request),
+                    Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+                }
             }
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
     if operation.method == "POST" && !operation.path.contains("{id}") {
         let mut body = request_body(request);
+        if resource == "transactions" {
+            transfer::drop_leg_fields(&mut body);
+            statement::drop_assignment_fields(&mut body);
+            installment::drop_member_fields(&mut body);
+            materialize::drop_occurrence_fields(&mut body);
+            reconcile::drop_import_fields(&mut body);
+        } else if resource == "recurring-transactions" {
+            materialize::drop_marker(&mut body);
+        }
+        if let Err(response) = validate(resource, &body, true) {
+            return response;
+        }
+        if resource == "counterparties" {
+            return create_counterparty(core, operation, &body, user_id, timestamp);
+        }
         let created = if classification::names_counterparty(resource) {
             let link = match classification::counterparty_link(&mut body, true) {
                 Ok(link) => link,
@@ -632,11 +740,15 @@ fn execute_record_operation(
             };
             core.store.write(user_id, timestamp, |records| {
                 classification::apply_counterparty_link(records, &mut body, link)?;
+                if resource == "transactions" {
+                    statement::assign(records, &mut body)?;
+                }
                 records.insert(resource, body)
             })
         } else {
             core.store.create_record(user_id, resource, body, timestamp)
         };
+        let created = created.and_then(|record| named(core, user_id, resource, record));
         return match created {
             Ok(record) => success(
                 FORTUNA_STATUS_CREATED,
@@ -651,10 +763,15 @@ fn execute_record_operation(
     };
 
     if operation.method == "GET" && operation.path.ends_with("/{id}") {
-        return match core
+        let found = core
             .store
             .get_record(user_id, resource, id, include_deleted)
-        {
+            .and_then(|record| {
+                record
+                    .map(|record| named(core, user_id, resource, record))
+                    .transpose()
+            });
+        return match found {
             Ok(Some(record)) => success(
                 FORTUNA_STATUS_OK,
                 project_payload(operation.response_schema, &record),
@@ -668,6 +785,48 @@ fn execute_record_operation(
         let mut body = request_body(request);
         if let Err(error) = keep_immutable_fields(resource, &mut body) {
             return failure(FORTUNA_STATUS_BAD_REQUEST, error);
+        }
+        if let Err(response) = validate(resource, &body, false) {
+            return response;
+        }
+        if resource == "recurring-transactions" {
+            materialize::drop_marker(&mut body);
+        }
+        if resource == "transactions" {
+            transfer::drop_leg_fields(&mut body);
+            statement::drop_assignment_fields(&mut body);
+            installment::drop_member_fields(&mut body);
+            materialize::drop_occurrence_fields(&mut body);
+            reconcile::drop_import_fields(&mut body);
+            let refusal =
+                transfer::leg_update_refusal(core, user_id, id, &body).and_then(|refusal| {
+                    match refusal {
+                        Some(refusal) => Ok(Some(refusal)),
+                        None => installment::member_update_refusal(core, user_id, id, &body),
+                    }
+                });
+            match refusal {
+                Ok(None) => {}
+                Ok(Some(error)) => return failure(FORTUNA_STATUS_BAD_REQUEST, error),
+                Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+            }
+            let plan = core.store.write(user_id, timestamp, |records| {
+                statement::plan_update(records, id, &body)
+            });
+            match plan {
+                Ok(UpdatePlan::Keep) => {}
+                Ok(UpdatePlan::Frozen) => {
+                    return failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN);
+                }
+                Ok(UpdatePlan::Assign(statement_id, late)) => {
+                    body["statementId"] = Value::String(statement_id.to_string());
+                    body["isLateArriving"] = Value::Bool(late);
+                }
+                Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+            }
+        }
+        if resource == "counterparties" {
+            return rename_counterparty(core, operation, &body, user_id, id, timestamp);
         }
         let updated = if classification::names_counterparty(resource) {
             let link = match classification::counterparty_link(&mut body, false) {
@@ -693,6 +852,11 @@ fn execute_record_operation(
             core.store
                 .update_record(user_id, resource, id, body, timestamp)
         };
+        let updated = updated.and_then(|record| {
+            record
+                .map(|record| named(core, user_id, resource, record))
+                .transpose()
+        });
         return match updated {
             Ok(Some(record)) => success(
                 FORTUNA_STATUS_OK,
@@ -707,34 +871,88 @@ fn execute_record_operation(
         && (operation.path.ends_with("/{id}") || operation.path.ends_with("/hard"))
     {
         let hard = operation.path.ends_with("/hard");
-        return match core
-            .store
-            .set_deleted(user_id, resource, id, true, hard, timestamp)
-        {
-            Ok(true) => success(
+        let step = if hard {
+            LegStep::HardDelete
+        } else {
+            LegStep::Delete
+        };
+        return match lifecycle(core, user_id, resource, id, step, timestamp) {
+            Ok(DeletionOutcome::Changed) => success(
                 FORTUNA_STATUS_OK,
                 serde_json::json!({"id": id, "isDeleted": true, "hardDeleted": hard}),
                 format!("{} deleted successfully.", operation.area),
             ),
-            Ok(false) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(DeletionOutcome::NotFound) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(DeletionOutcome::NotSoftDeleted) => failure(
+                FORTUNA_STATUS_CONFLICT,
+                soft_deletion_required(resource, SoftDeletionStep::HardDelete),
+            ),
+            Ok(DeletionOutcome::Frozen) => {
+                failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN)
+            }
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
     if operation.method == "POST" && operation.path.ends_with("/restore") {
-        return match core
-            .store
-            .set_deleted(user_id, resource, id, false, false, timestamp)
-        {
-            Ok(true) => success(
+        return match lifecycle(core, user_id, resource, id, LegStep::Restore, timestamp) {
+            Ok(DeletionOutcome::Changed) => success(
                 FORTUNA_STATUS_OK,
                 serde_json::json!({"id": id, "isDeleted": false, "hardDeleted": false}),
                 format!("{} restored successfully.", operation.area),
             ),
-            Ok(false) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(DeletionOutcome::NotFound) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(DeletionOutcome::NotSoftDeleted) => failure(
+                FORTUNA_STATUS_CONFLICT,
+                soft_deletion_required(resource, SoftDeletionStep::Restore),
+            ),
+            Ok(DeletionOutcome::Frozen) => {
+                failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN)
+            }
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
     nested_operation(core, operation, request, user_id, id, timestamp)
+}
+
+/// Takes a lifecycle `step` on record `id` of `resource`; a transfer leg takes the other leg and
+/// its transfer with it (UC-35 AF-01).
+fn lifecycle(
+    core: &Core,
+    user_id: Uuid,
+    resource: &str,
+    id: Uuid,
+    step: LegStep,
+    timestamp: &str,
+) -> Result<DeletionOutcome, persistence::StoreError> {
+    if resource == "transactions" {
+        if let Some(outcome) = transfer::leg_lifecycle(core, user_id, id, step, timestamp)? {
+            return Ok(outcome);
+        }
+        if let Some(outcome) = installment::member_lifecycle(core, user_id, id, step, timestamp)? {
+            return Ok(outcome);
+        }
+        // As `EfTransactionStore`: not found, then not soft-deleted, then a settled statement.
+        let refusal = core.store.read(user_id, |records| {
+            let Some(transaction) = records.get("transactions", id)? else {
+                return Ok(Some(DeletionOutcome::NotFound));
+            };
+            let deleted = transaction["isDeleted"].as_bool().unwrap_or(false);
+            if !matches!(step, LegStep::Delete) && !deleted {
+                return Ok(Some(DeletionOutcome::NotSoftDeleted));
+            }
+            Ok(statement::frozen(records, &[transaction])?.then_some(DeletionOutcome::Frozen))
+        })?;
+        if let Some(outcome) = refusal {
+            return Ok(outcome);
+        }
+    }
+    let (deleted, hard) = match step {
+        LegStep::Delete => (true, false),
+        LegStep::Restore => (false, false),
+        LegStep::HardDelete => (true, true),
+    };
+    core.store
+        .set_deleted(user_id, resource, id, deleted, hard, timestamp)
 }
 
 fn nested_operation(
@@ -761,6 +979,16 @@ fn nested_operation(
         }
         _ => {}
     }
+    // The HTTP host validates a file before it looks for the transaction it is for.
+    let attachment_body =
+        if operation.method == "POST" && operation.path == "/api/transactions/{id}/attachments" {
+            match attachment_upload(request_body(request)) {
+                Ok(body) => Some(body),
+                Err(errors) => return failures(FORTUNA_STATUS_BAD_REQUEST, errors),
+            }
+        } else {
+            None
+        };
     let parent_resource = resource_for(operation.path);
     let Ok(Some(parent)) = core
         .store
@@ -770,13 +998,6 @@ fn nested_operation(
     };
     let action = operation.path.rsplit('/').next().unwrap_or("operation");
     if operation.method == "GET" && action == "balance" {
-        let opening_balance = parent
-            .get("openingBalance")
-            .and_then(value_decimal)
-            .unwrap_or(Decimal::ZERO);
-        // Same rule as the HTTP host's AccountBalanceCalculator: before the UTC day the account
-        // was opened its balance is the opening balance; from then on it adds every live
-        // movement dated on or before `asOf`.
         let as_of = match query_string(request, "asOf") {
             None => Utc::now().date_naive(),
             Some(value) => match NaiveDate::parse_from_str(&value, "%Y-%m-%d") {
@@ -784,33 +1005,10 @@ fn nested_operation(
                 _ => return failure(FORTUNA_STATUS_BAD_REQUEST, AS_OF_OUT_OF_RANGE),
             },
         };
-        let opened_after = record_date(&parent, "createdAt").is_some_and(|opened| as_of < opened);
         let Ok(transactions) = core.store.list_records(user_id, "transactions", false) else {
             return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR);
         };
-        let balance = transactions
-            .into_iter()
-            .filter(|_| !opened_after)
-            .filter(|transaction| {
-                transaction["financialAccountId"]
-                    .as_str()
-                    .and_then(|value| Uuid::parse_str(value).ok())
-                    == Some(parent_id)
-            })
-            .filter(|transaction| {
-                record_date(transaction, "occurredOn").is_none_or(|occurred| occurred <= as_of)
-            })
-            .fold(opening_balance, |total, transaction| {
-                let amount = transaction
-                    .get("amount")
-                    .and_then(value_decimal)
-                    .unwrap_or(Decimal::ZERO);
-                if transaction["direction"].as_i64() == Some(1) {
-                    total - amount
-                } else {
-                    total + amount
-                }
-            });
+        let balance = account_balance(&parent, &transactions, as_of);
         return success(
             FORTUNA_STATUS_OK,
             serde_json::json!({
@@ -824,12 +1022,27 @@ fn nested_operation(
     }
     if operation.method == "GET" {
         let child_resource = child_resource(parent_resource, action);
-        return match core.store.list_records(user_id, &child_resource, false) {
+        // A list row is the output schema's, which for an attachment has no file: only a
+        // read of one attachment carries it. The store filters by parent and leaves the
+        // content out in SQL, so listing one transaction's attachments reads no other
+        // transaction's rows and no file into memory.
+        let omitted = (child_resource == "attachments").then_some("content");
+        return match core.store.list_children(
+            user_id,
+            &child_resource,
+            parent_key(parent_resource),
+            parent_id,
+            omitted,
+            false,
+        ) {
             Ok(records) => paginated(
                 records
                     .into_iter()
-                    .filter(|record| {
-                        record[parent_key(parent_resource)].as_str() == Some(&parent_id.to_string())
+                    .map(|record| {
+                        if child_resource == "attachments" {
+                            return project_payload("AttachmentOutput", &record);
+                        }
+                        record
                     })
                     .collect(),
                 request,
@@ -875,7 +1088,7 @@ fn nested_operation(
         };
     }
     let child_resource = child_resource(parent_resource, action);
-    let mut body = request_body(request);
+    let mut body = attachment_body.unwrap_or_else(|| request_body(request));
     if !body.is_object() {
         return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_REQUEST);
     }
@@ -896,62 +1109,23 @@ fn nested_operation(
     }
 }
 
-fn job_operation(
-    core: &Core,
-    operation: OperationSpec,
-    request: &OperationRequest,
-    user_id: Uuid,
-) -> (c_int, String) {
-    if operation.path == "/api/import-jobs" {
-        return match core.store.list_jobs(user_id) {
-            Ok(jobs) => paginated(
-                jobs.into_iter()
-                    .filter(|job| {
-                        job["kind"]
-                            .as_str()
-                            .is_some_and(|kind| kind.starts_with("/api/imports/"))
-                    })
-                    .map(import_job_output)
-                    .collect(),
-                request,
-                "Import jobs retrieved successfully.",
-            ),
-            Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
-        };
-    }
+/// `GET /api/exports/{id}`: exports are delivered at once offline, so only a job an earlier
+/// version queued can be read, as it was left.
+fn export_job(core: &Core, request: &OperationRequest, user_id: Uuid) -> (c_int, String) {
     let Some(id) = route_uuid(request, "id") else {
         return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_REQUEST);
     };
-    // Import-job routes see only import jobs and the export route only export jobs, as in the
-    // HTTP host, where they are separate tables; any other kind is indistinguishable from missing.
-    let import_route = operation.path.starts_with("/api/import-jobs");
-    let records_route = operation.path.ends_with("/records");
+    // The export route sees only export jobs, as in the HTTP host, where jobs of each kind have
+    // their own table; any other kind is indistinguishable from missing.
     match core.store.get_job(user_id, id) {
         Ok(Some(job))
-            if job["kind"].as_str().is_some_and(|kind| {
-                if import_route {
-                    kind.starts_with("/api/imports/")
-                } else {
-                    kind.starts_with("/api/exports")
-                }
-            }) =>
+            if job["kind"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("/api/exports")) =>
         {
-            if records_route {
-                // The native core creates no imported records: an import job never ran here.
-                return paginated(
-                    Vec::<Value>::new(),
-                    request,
-                    "Imported records retrieved successfully.",
-                );
-            }
-            let data = if import_route {
-                import_job_output(job)
-            } else {
-                export_job_output(job)
-            };
             success(
                 FORTUNA_STATUS_OK,
-                data,
+                export_job_output(job),
                 "Operation job retrieved successfully.",
             )
         }
@@ -960,28 +1134,46 @@ fn job_operation(
     }
 }
 
-fn import_job_output(job: Value) -> Value {
-    let source_type = match job["kind"].as_str() {
-        Some("/api/imports/excel") => 3,
-        Some("/api/imports/pdf") => 4,
-        _ => 1,
-    };
-    serde_json::json!({
-        "id": job["id"],
-        "connectionId": null,
-        "sourceType": source_type,
-        "status": job["status"],
-        "processedCount": 0,
-        "importedCount": 0,
-        "duplicateCount": 0,
-        "rejectedCount": 0,
-        "periodStart": null,
-        "periodEnd": null,
-        "failureReason": job["failureReason"],
-        "progress": job["progress"],
-        "createdAt": job["createdAt"],
-        "updatedAt": job["updatedAt"],
-    })
+/// The balance of `account` on `as_of`, by the HTTP host's `AccountBalanceCalculator`: before the
+/// UTC day the account was opened it is the opening balance; from then on it adds every movement
+/// of the live `transactions` dated on or before `as_of`.
+pub(crate) fn account_balance(
+    account: &Value,
+    transactions: &[Value],
+    as_of: NaiveDate,
+) -> Decimal {
+    let opening_balance = account
+        .get("openingBalance")
+        .and_then(value_decimal)
+        .unwrap_or(Decimal::ZERO);
+    if record_date(account, "createdAt").is_some_and(|opened| as_of < opened) {
+        return opening_balance;
+    }
+    let account_id = account["id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok());
+    transactions
+        .iter()
+        .filter(|transaction| {
+            transaction["financialAccountId"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+                == account_id
+        })
+        .filter(|transaction| {
+            record_date(transaction, "occurredOn").is_none_or(|occurred| occurred <= as_of)
+        })
+        .fold(opening_balance, |total, transaction| {
+            let amount = transaction
+                .get("amount")
+                .and_then(value_decimal)
+                .unwrap_or(Decimal::ZERO);
+            if transaction["direction"].as_i64() == Some(1) {
+                total - amount
+            } else {
+                total + amount
+            }
+        })
 }
 
 fn export_job_output(job: Value) -> Value {
@@ -1248,11 +1440,19 @@ fn route_string(request: &OperationRequest, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn route_uuid(request: &OperationRequest, name: &str) -> Option<Uuid> {
+pub(crate) fn route_uuid(request: &OperationRequest, name: &str) -> Option<Uuid> {
     route_string(request, name).and_then(|value| Uuid::parse_str(&value).ok())
 }
 
-fn query_bool(request: &OperationRequest, name: &str) -> bool {
+/// The query value `name` carries, under its own name or with a lower-case first letter.
+pub(crate) fn query_value<'a>(request: &'a OperationRequest, name: &str) -> Option<&'a Value> {
+    request
+        .query
+        .get(name)
+        .or_else(|| request.query.get(&lower_first(name)))
+}
+
+pub(crate) fn query_bool(request: &OperationRequest, name: &str) -> bool {
     request
         .query
         .get(name)
@@ -1262,7 +1462,7 @@ fn query_bool(request: &OperationRequest, name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn query_string(request: &OperationRequest, name: &str) -> Option<String> {
+pub(crate) fn query_string(request: &OperationRequest, name: &str) -> Option<String> {
     request
         .query
         .get(name)
@@ -1357,6 +1557,216 @@ fn keep_immutable_fields(resource: &str, body: &mut Value) -> Result<(), &'stati
     Ok(())
 }
 
+fn create_counterparty(
+    core: &Core,
+    operation: OperationSpec,
+    body: &Value,
+    user_id: Uuid,
+    timestamp: &str,
+) -> (c_int, String) {
+    let name = match classification::counterparty_name(body) {
+        Ok(name) => name,
+        Err((status, error)) => return failure(status, error),
+    };
+    match core.store.write(user_id, timestamp, |records| {
+        classification::create_counterparty(records, name)
+    }) {
+        Ok((record, reused)) => success(
+            if reused {
+                FORTUNA_STATUS_OK
+            } else {
+                FORTUNA_STATUS_CREATED
+            },
+            project_payload(operation.response_schema, &record),
+            if reused {
+                classification::COUNTERPARTY_REUSED.to_owned()
+            } else {
+                format!("{} created successfully.", operation.area)
+            },
+        ),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+fn rename_counterparty(
+    core: &Core,
+    operation: OperationSpec,
+    body: &Value,
+    user_id: Uuid,
+    id: Uuid,
+    timestamp: &str,
+) -> (c_int, String) {
+    let name = match classification::counterparty_name(body) {
+        Ok(name) => name,
+        Err((status, error)) => return failure(status, error),
+    };
+    match core.store.write(user_id, timestamp, |records| {
+        classification::rename_counterparty(records, id, name)
+    }) {
+        Ok(CounterpartyRename::Renamed(record)) => success(
+            FORTUNA_STATUS_OK,
+            project_payload(operation.response_schema, &record),
+            format!("{} updated successfully.", operation.area),
+        ),
+        Ok(outcome) => classification::rename_refusal(&outcome),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+/// The referenced records whose names a transaction or recurring rule answers with, as the HTTP
+/// host's projections: `(id field, name field, resource)`. A deleted reference keeps its name.
+const REFERENCE_NAMES: &[(&str, &str, &str)] = &[
+    ("categoryId", "categoryName", "categories"),
+    ("counterpartyId", "counterpartyName", "counterparties"),
+    ("financialAccountId", "financialAccountName", "accounts"),
+    ("creditCardId", "creditCardName", "credit-cards"),
+];
+
+/// Fills the names of the records each of `records` references and, for a recurring rule, its
+/// next occurrences (#201). Only transactions and recurring rules carry them; the response schema
+/// drops any field it does not list.
+pub(crate) fn with_reference_names(
+    core: &Core,
+    user_id: Uuid,
+    resource: &str,
+    mut records: Vec<Value>,
+) -> Result<Vec<Value>, persistence::StoreError> {
+    if !classification::names_counterparty(resource) || records.is_empty() {
+        return Ok(records);
+    }
+    for (id_field, name_field, referenced) in REFERENCE_NAMES {
+        let names: HashMap<String, Value> = core
+            .store
+            .list_records(user_id, referenced, true)?
+            .into_iter()
+            .filter_map(|record| {
+                Some((
+                    record["id"].as_str()?.to_lowercase(),
+                    record["name"].clone(),
+                ))
+            })
+            .collect();
+        for record in records.iter_mut() {
+            let name = record[*id_field]
+                .as_str()
+                .and_then(|id| names.get(&id.to_lowercase()))
+                .cloned()
+                .unwrap_or(Value::Null);
+            if let Some(object) = record.as_object_mut() {
+                object.insert((*name_field).to_owned(), name);
+            }
+        }
+    }
+    if resource == "transactions" {
+        // As the HTTP host: a transaction is in its holding's currency unless it named one.
+        let mut currencies = HashMap::new();
+        for holding in ["accounts", "credit-cards"] {
+            for record in core.store.list_records(user_id, holding, true)? {
+                if let (Some(id), Some(code)) =
+                    (record["id"].as_str(), record["currencyCode"].as_str())
+                {
+                    currencies.insert(id.to_lowercase(), code.trim().to_ascii_uppercase());
+                }
+            }
+        }
+        for record in records.iter_mut() {
+            let named = record["currencyCode"]
+                .as_str()
+                .map(|code| code.trim().to_ascii_uppercase())
+                .filter(|code| !code.is_empty());
+            let code = named.or_else(|| {
+                ["financialAccountId", "creditCardId"]
+                    .iter()
+                    .find_map(|field| {
+                        record[*field]
+                            .as_str()
+                            .and_then(|id| currencies.get(&id.to_lowercase()).cloned())
+                    })
+            });
+            if let (Some(code), Some(object)) = (code, record.as_object_mut()) {
+                object.insert("currencyCode".to_owned(), Value::String(code));
+            }
+        }
+    }
+    if resource == "recurring-transactions" {
+        let today = Utc::now().date_naive();
+        for record in records.iter_mut() {
+            let next = recurrence::next_occurrences(record, today);
+            if let Some(object) = record.as_object_mut() {
+                object.insert("nextOccurrences".to_owned(), next);
+            }
+        }
+    }
+    Ok(records)
+}
+
+fn named(
+    core: &Core,
+    user_id: Uuid,
+    resource: &str,
+    record: Value,
+) -> Result<Value, persistence::StoreError> {
+    Ok(with_reference_names(core, user_id, resource, vec![record])?
+        .pop()
+        .unwrap_or(Value::Null))
+}
+
+/// Holds a create (`creating`) or update body to the HTTP host's validator for `resource`, answering
+/// 400 with every message it fails.
+fn validate(resource: &str, body: &Value, creating: bool) -> Result<(), (c_int, String)> {
+    let errors = match resource {
+        "transactions" => validation::transaction_errors(body, creating, Utc::now().date_naive()),
+        _ => return Ok(()),
+    };
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err((
+            FORTUNA_STATUS_BAD_REQUEST,
+            serialize(&DataOutput::<Value>::failures(errors)),
+        ))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SoftDeletionStep {
+    Restore,
+    HardDelete,
+}
+
+/// The HTTP host's message for restoring or erasing a record that is not soft-deleted, by
+/// resource (its `*Messages.RestoreRequiresSoftDeletion` and `HardDeleteRequiresSoftDeletion`).
+fn soft_deletion_required(resource: &str, step: SoftDeletionStep) -> &'static str {
+    use SoftDeletionStep::{HardDelete, Restore};
+    match (resource, step) {
+        ("accounts", Restore) => {
+            "Financial account must be soft-deleted before it can be restored."
+        }
+        ("accounts", HardDelete) => {
+            "Financial account must be soft-deleted before permanent deletion."
+        }
+        ("categories", Restore) => "Only a soft-deleted category can be restored.",
+        ("categories", HardDelete) => {
+            "A category must be soft-deleted before it can be permanently deleted."
+        }
+        ("credit-cards", Restore) => "Credit card must be soft-deleted before it can be restored.",
+        ("credit-cards", HardDelete) => {
+            "Credit card must be soft-deleted before permanent deletion."
+        }
+        ("investments", Restore) => "Investment must be soft-deleted before it can be restored.",
+        ("investments", HardDelete) => "Investment must be soft-deleted before permanent deletion.",
+        ("transactions", Restore) => "Transaction must be soft-deleted before it can be restored.",
+        ("transactions", HardDelete) => {
+            "Transaction must be soft-deleted before permanent deletion."
+        }
+        ("attachments", _) => {
+            "The attachment must be soft-deleted before it can be permanently deleted."
+        }
+        (_, Restore) => "The record must be soft-deleted before it can be restored.",
+        (_, HardDelete) => "The record must be soft-deleted before permanent deletion.",
+    }
+}
+
 fn resource_for(path: &str) -> &str {
     path.trim_start_matches("/api/")
         .split('/')
@@ -1393,7 +1803,7 @@ fn decimal_field(body: &Value, name: &str) -> Option<Decimal> {
     body.get(name).and_then(value_decimal)
 }
 
-fn value_decimal(value: &Value) -> Option<Decimal> {
+pub(crate) fn value_decimal(value: &Value) -> Option<Decimal> {
     Decimal::from_str(
         value
             .as_str()
@@ -1402,17 +1812,17 @@ fn value_decimal(value: &Value) -> Option<Decimal> {
     .ok()
 }
 
-fn decimal_number(value: Decimal) -> Number {
+pub(crate) fn decimal_number(value: Decimal) -> Number {
     Number::from_str(&value.normalize().to_string()).expect("decimal is a JSON number")
 }
 
-fn currency_supported(code: &str) -> bool {
+pub(crate) fn currency_supported(code: &str) -> bool {
     supported_currencies()
         .iter()
         .any(|currency| currency["code"].as_str() == Some(code))
 }
 
-fn currency_minor_units(code: &str) -> u32 {
+pub(crate) fn currency_minor_units(code: &str) -> u32 {
     supported_currencies()
         .iter()
         .find(|currency| currency["code"].as_str() == Some(code))
@@ -1553,7 +1963,7 @@ fn page_parameter(request: &OperationRequest, name: &str) -> Option<Option<usize
     Some(parsed.and_then(|number| usize::try_from(number).ok()))
 }
 
-fn paginated<T: Serialize>(
+pub(crate) fn paginated<T: Serialize>(
     data: Vec<T>,
     request: &OperationRequest,
     message: &str,
@@ -1618,36 +2028,11 @@ fn list_result(
             serde_json::json!({"tags": records}),
             message,
         ),
-        "/api/transactions" => {
-            let page = match Page::from_request(request) {
-                Ok(page) => page,
-                Err(error) => return failure(FORTUNA_STATUS_BAD_REQUEST, error),
-            };
-            let total_items = records.len();
-            success(
-                FORTUNA_STATUS_OK,
-                serde_json::json!({
-                    "items": page.slice(records),
-                    "pageNumber": page.number,
-                    "pageSize": page.size,
-                    "totalItems": total_items,
-                    "totalPages": page.total_pages(total_items),
-                    "totals": {
-                        "byCurrency": [],
-                        "displayCurrencyCode": null,
-                        "displayEarning": null,
-                        "displayExpense": null,
-                        "displayNet": null,
-                    },
-                }),
-                message,
-            )
-        }
         _ => paginated(records, request, &message),
     }
 }
 
-fn project_payload(response_schema: &str, value: &Value) -> Value {
+pub(crate) fn project_payload(response_schema: &str, value: &Value) -> Value {
     if response_schema.is_empty() {
         return value.clone();
     }
@@ -1700,6 +2085,15 @@ fn schema_type(schema: &Value) -> (Option<&str>, bool) {
 }
 
 fn project_schema(schema: &Value, value: &Value, schemas: &Value) -> Value {
+    // A null the schema allows stays null, as the HTTP host writes it.
+    if value.is_null()
+        && schema
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .is_some_and(|any_of| any_of.iter().any(is_null_type))
+    {
+        return Value::Null;
+    }
     if let Some(target) = referenced(schema, schemas) {
         return project_schema(target, value, schemas);
     }
@@ -1806,6 +2200,82 @@ pub(crate) fn success<T: Serialize>(
     (status, serialize(&DataOutput::success(data, message)))
 }
 
+/// A refusal that lists every reason, as FluentValidation does over HTTP.
+fn failures(status: c_int, errors: Vec<String>) -> (c_int, String) {
+    (status, serialize(&DataOutput::<Value>::failures(errors)))
+}
+
+/// The HTTP host's `AttachDocumentCommandValidator`, rule by rule and in its order, with its
+/// messages; the record that is kept has the name and type the handler stores and the size of
+/// the file it holds. The allow-list is the server's default.
+fn attachment_upload(body: Value) -> Result<Value, Vec<String>> {
+    let Value::Object(mut fields) = body else {
+        return Err(vec![INVALID_REQUEST.to_owned()]);
+    };
+    let text = |name: &str| {
+        fields
+            .get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut errors = Vec::new();
+
+    let encoded = text("content");
+    let content = STANDARD.decode(&encoded).ok();
+    if !encoded.is_empty() && content.is_none() {
+        return Err(vec![INVALID_REQUEST.to_owned()]);
+    }
+    let content = content.unwrap_or_default();
+    if content.is_empty() {
+        errors.push(ATTACHMENT_FILE_REQUIRED.to_owned());
+    } else if content.len() > ATTACHMENT_MAXIMUM_BYTES {
+        errors.push(format!(
+            "The document exceeds the configured maximum of {ATTACHMENT_MAXIMUM_BYTES} bytes."
+        ));
+    }
+
+    // `Path.GetFileName`, as the controller applies it.
+    let name_text = text("fileName");
+    let name = name_text.rsplit('/').next().unwrap_or_default();
+    if name.trim().is_empty() {
+        errors.push("A document file name is required.".to_owned());
+    } else if name.chars().count() > 300 {
+        errors.push("A document file name cannot exceed 300 characters.".to_owned());
+    }
+
+    let content_type = text("contentType").trim().to_lowercase();
+    if !ATTACHMENT_CONTENT_TYPES.contains(&content_type.as_str()) {
+        errors.push(format!(
+            "The document content type is not allowed. Allowed content types: {}.",
+            ATTACHMENT_CONTENT_TYPES.join(", ")
+        ));
+    }
+    if !content.is_empty() {
+        let signature: Option<&[u8]> = match content_type.as_str() {
+            "application/pdf" => Some(b"%PDF-"),
+            "image/jpeg" | "image/jpg" => Some(&[0xFF, 0xD8, 0xFF]),
+            "image/png" => Some(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+            _ => None,
+        };
+        if signature.is_some_and(|signature| !content.starts_with(signature)) {
+            errors
+                .push("The document content does not match its declared content type.".to_owned());
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    fields.insert("fileName".to_owned(), Value::String(name.trim().to_owned()));
+    fields.insert("contentType".to_owned(), Value::String(content_type));
+    fields.insert(
+        "sizeInBytes".to_owned(),
+        Value::Number(content.len().into()),
+    );
+    Ok(Value::Object(fields))
+}
+
 pub(crate) fn failure(status: c_int, error: impl Into<String>) -> (c_int, String) {
     (status, serialize(&DataOutput::<Value>::failure(error)))
 }
@@ -1861,6 +2331,20 @@ mod tests {
 
         assert_eq!(project_schema(&reference(), &value, &schemas), projected);
         assert_eq!(json!({"amount": "1.50", "currencyCode": null}), projected);
+    }
+
+    #[test]
+    fn given_null_value_when_projecting_a_nullable_reference_then_it_stays_null() {
+        let schemas = schemas();
+
+        assert_eq!(
+            json!(null),
+            project_schema(&nullable_reference(), &json!(null), &schemas)
+        );
+        assert_eq!(
+            json!({"amount": "", "currencyCode": null}),
+            project_schema(&reference(), &json!(null), &schemas)
+        );
     }
 
     #[test]

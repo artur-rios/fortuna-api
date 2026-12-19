@@ -1,0 +1,9 @@
+{
+  "name": "fortuna-core-web-smoke",
+  "private": true,
+  "description": "The web core's browser smoke test (run.mjs), run by ci/native-web.sh smoke in Playwright's image.",
+  "type": "module",
+  "dependencies": {
+    "playwright": "1.66.1"
+  }
+}

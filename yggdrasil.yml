@@ -64,3 +64,30 @@ checks:
       - ".github/workflows/native-core.yml"
       - "ci/native-*.sh"
       - "ci/lib/rust.sh"
+
+  native-android:                        # the native core for Android (arm64-v8a, x86_64), for the Flutter app's jniLibs
+    image: rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
+    run: ci/native-android.sh            # downloads the pinned NDK r27c, verified by checksum
+    paths:                               # the same filter
+      - "native/**"
+      - "docs/openapi/fortuna.json"
+      - "src/Infrastructure/ArturRios.Fortuna.Data/Seeding/iso_4217.json"
+      - ".github/workflows/native-core.yml"
+      - "ci/native-*.sh"
+      - "ci/lib/rust.sh"
+    archive: "native/fortuna-core/target/android/jniLibs/**"   # what the app's Android build packages
+
+  # The image is Playwright's, for its browsers (Chromium, Firefox, WebKit) and Node; ci/native-web.sh installs the
+  # pinned rustup and Rust 1.99.1 (native-build's toolchain), clang, wasm-bindgen-cli and binaryen in it. Its tag is the
+  # Playwright version native/fortuna-core/web/smoke/package-lock.json pins: they move together, so renovate.json keeps
+  # Renovate from moving this tag on its own (digest updates still come).
+  native-web:                            # the core for browsers (wasm32-unknown-unknown + OPFS), smoke-tested in three engines
+    image: mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199
+    run: ci/native-web.sh check          # worker tests, smoke build + browser smoke test, then the shipped build's size
+    paths:                               # the same filter (native/** has the worker and the smoke test)
+      - "native/**"
+      - "docs/openapi/fortuna.json"
+      - "src/Infrastructure/ArturRios.Fortuna.Data/Seeding/iso_4217.json"
+      - ".github/workflows/native-core.yml"
+      - "ci/native-*.sh"
+      - "ci/lib/rust.sh"

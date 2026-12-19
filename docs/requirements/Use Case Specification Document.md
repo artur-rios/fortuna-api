@@ -115,22 +115,26 @@ graph LR
 | UC-03 … UC-07 | HTTP + native. Native local-account creation, authentication, recovery, code regeneration, profile read and currency reference data use the generated offline exports. |
 | UC-08 | HTTP only. Synchronization requires the remote exchange-rate source; native supports manual rates and conversion through UC-09 and UC-10. |
 | UC-09 … UC-19 | HTTP + native. Manual rates, conversion, financial accounts, balances and credit cards retain owner scoping and publish exact decimals as invariant JSON strings in both transports. |
-| UC-20 … UC-23 | HTTP only (native `501`). The native core does not assign charges to billing cycles, so a card's statements, a statement, closing and settlement are not available offline. |
+| UC-20 … UC-23 | HTTP + native. Charges are assigned to billing cycles natively; statements are listed, read, closed and settled with the HTTP rules, messages and statuses. |
 | UC-24 … UC-33 | HTTP + native. Investments and transactions. |
-| UC-34 … UC-36 | HTTP only (native `501`). The native core does not create a transfer's paired legs, conversion and cascade, or split an installment purchase across billing cycles. |
+| UC-34 … UC-35 | HTTP + native, paying a statement with a transfer (UC-34 AF-06) included. |
+| UC-36 | HTTP + native. Installments are split, assigned to billing cycles and deleted or restored with their plan as the HTTP host does. |
 | UC-37, UC-39 | HTTP + native. |
-| UC-38 | HTTP only (native `501`). Recurring occurrences are not materialized natively. |
-| UC-40 | HTTP only (native `501`). Reconciliation needs imported records, which the native core does not create. |
+| UC-38 | HTTP + native. Offline, the run is one store transaction: a store failure records nothing and answers `500` instead of being reported per occurrence (AF-04). |
+| UC-40 | HTTP + native. Natively the discrepancy check uses the HTTP host's default tolerances, a cent and a day. |
 | UC-41 … UC-48 | HTTP + native. Category reassignment (UC-44), counterparty merging and category suggestion (UC-47) apply the HTTP rules, messages and statuses; a transaction or recurring rule naming a counterparty is linked to it as over HTTP. |
-| UC-49 | HTTP only (native `501`). Budgets are defined natively (UC-48), but consumption is not computed. |
+| UC-49 | HTTP + native. |
 | UC-50 | HTTP + native. |
-| UC-51 | HTTP only (native `501`). Goals are defined natively (UC-50), but progress is not computed. |
-| UC-52 … UC-53 | HTTP + native, except deleting and restoring transfers and installment plans (native `501`, see UC-34 … UC-36). |
+| UC-51 | HTTP + native. |
+| UC-52 … UC-53 | HTTP + native. |
 | UC-54 … UC-58 | HTTP only. Pluggy discovery and every connection operation require its remote service and are deliberately absent from the native header. |
-| UC-59, UC-60, UC-62 | HTTP only (native `501`). The native core has no workbook or PDF statement parser, so it queues no import and retries none. |
-| UC-61, UC-63 | HTTP + native reads. Natively they list only the import jobs earlier versions accepted without processing, reported as failed with the reason, and no imported records. |
+| UC-59 | HTTP + native. Natively the workbook travels as base64 in the JSON body's `content`, beside the HTTP form's fields. A text amount with a comma is read the pt-BR way first. |
+| UC-60 | HTTP + native. Natively the invoice travels as base64 in the JSON body's `content`, beside `creditCardId` and `fileName`; the core reads its text layer with its own extractor. |
+| UC-61 … UC-63 | HTTP + native. Natively a job's counts come from the records it stored. An import that earlier versions accepted without processing reads as failed with the reason, and cannot be retried: its file was not kept. |
 | UC-64 … UC-66 | HTTP + native. Attachments. |
-| UC-67 … UC-73 | HTTP only (native `501`). Tables, aggregations, drill-down, net position, projections and data-set exports are not computed natively. |
+| UC-67 … UC-69 | HTTP + native. Natively a drill-down key is signed per process, so a restart expires it. |
+| UC-70 … UC-72 | HTTP + native. Natively the projection horizon's maximum is the HTTP default, 366 days. |
+| UC-73 | HTTP + native. Natively every export is delivered at once, as base64 in the JSON answer, in one of eight locales. |
 | UC-74 | HTTP + native read. Natively it returns only the export jobs earlier versions accepted without rendering, reported as failed with the reason. |
 | UC-75 | HTTP + native through transport-specific health functions: anonymous `GET /healthcheck` identifies `Fortuna API` and its published `v1` contract without probing dependencies; `fortuna_health` reports the in-process native boundary. |
 | UC-76 … UC-77, UC-81, UC-82 | HTTP only. Connected authentication and credential management require Heimdall and have no offline export. |

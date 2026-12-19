@@ -1,5 +1,7 @@
 using ArturRios.Fortuna.Command.Input;
 using ArturRios.Fortuna.Command.Output;
+using ArturRios.Fortuna.Query.Input;
+using ArturRios.Fortuna.Query.Output;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Output;
@@ -39,6 +41,18 @@ public sealed class LocalAccountsController(
         [FromBody] CreateLocalAccountCommand command)
     {
         return await SendAsync<CreateLocalAccountCommand, CreateLocalAccountCommandOutput>(command);
+    }
+
+    /// <summary>
+    ///     Whether this installation has a local account, so a client offers sign-in or creation
+    ///     (UC-07 AF-04). Anonymous, since it is asked before sign-in; it names no account.
+    /// </summary>
+    [HttpGet("status")]
+    [AllowAnonymous]
+    [EnableRateLimiting(AuthController.AnonymousRateLimitPolicy)]
+    public async Task<ActionResult<DataOutput<GetLocalAccountStatusQueryOutput?>>> Status()
+    {
+        return await QueryAsync<GetLocalAccountStatusQuery, GetLocalAccountStatusQueryOutput>(new());
     }
 
     [HttpPost("authenticate")]

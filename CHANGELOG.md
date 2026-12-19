@@ -7,6 +7,138 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.5.0] - 2026-12-19
+
+### Added
+
+- The native core builds for the web: `ci/native-web.sh build` compiles it to WebAssembly (`wasm32-unknown-unknown`,
+  `wasm-bindgen`) with its database in the browser's private file system (OPFS), and writes the three files the web
+  app serves under `core/`: `worker.js`, `fortuna_core.js` and `fortuna_core_bg.wasm` (at most 2.5 MiB gzip).
+  - **Worker:** `worker.js` runs the core in a dedicated worker and answers `{id, symbol, request}` with the core's
+    status and body, the body passed on as the core wrote it.
+  - **One tab at a time:** the worker holds the Web Lock `fortuna-core`; another tab's requests answer
+    `openElsewhere`, and a browser that refuses OPFS answers `storageUnavailable`, instead of hanging.
+  - **Crashes:** a panic answers `crashed` with its message, and a new worker finds every earlier commit. A module
+    that fails to load (a network failure) answers `crashed` too, so the app retries with a new worker.
+  - **`native-web` check:** in Playwright's image, a browser smoke test runs the core in Chromium, Firefox and
+    WebKit (data kept across a reload, a second tab, a panic, an amount of `123456789012345.6789` kept to the last
+    digit), then the build as shipped is held to its size budget. It runs once yggdrasil's catalog lists it.
+- The native core builds for Android (`arm64-v8a` and `x86_64`, API level 24) with `ci/native-android.sh`, run by
+  the new `native-android` check, which archives the libraries as `jniLibs` for the Flutter app to package.
+- `GET /api/local-accounts/status` answers, without a session, whether this installation has its desktop local
+  account (`{"exists": true}`), so a client offers sign-in or creation (FR-ID-57, #308). It names no account, and
+  like every local-account route it answers `404` where local accounts are off. The native core exports it as
+  `fortuna_api_local_accounts_status_get`, which brings its generated route exports to 116.
+- The native core (offline mode) records, reads, deletes and restores transfers between the owner's own
+  accounts, as the HTTP API does (UC-34, UC-35, #200). Its four `/api/transfers` routes no longer answer
+  `501`, and `fortuna_capabilities` lists them under `operations`.
+  - **Recording:** both legs and the transfer are stored together, in the owner's `Transfers` category.
+  - **Currencies:** a transfer between currencies is converted at the latest rate on or before its date.
+    With no rate it is refused with `409`.
+  - **Totals:** the legs move both balances and stay out of the income and expense totals.
+  - **Lifecycle:** deleting, restoring or erasing either leg takes the other leg and the transfer with it.
+  - **Editing a leg:** only its description, category and tags may change.
+  - **Paying a statement:** a transfer to a statement (`destinationStatementId`) settles it, as below.
+- The native core (offline mode) keeps credit-card statements as the HTTP API does (UC-20 … UC-23, #200). Its
+  four statement routes no longer answer `501`.
+  - **Billing cycles:** every card charge belongs to its billing cycle's statement (`statementId`). One
+    dated in a settled cycle goes to the next open statement as `isLateArriving`.
+  - **Routes:** statements can be listed, read, closed and settled.
+  - **Settling:** a settlement carries the unpaid rest to the next statement and freezes the settled one.
+  - **Earlier charges:** card charges stored by earlier versions are assigned to their statements once,
+    when the core starts.
+- The native core (offline mode) records installment purchases as the HTTP API does (UC-36, #200). Its
+  four installment plan routes no longer answer `501`.
+  - **Splitting:** a purchase is split into one card charge per billing cycle that add up to its total,
+    each assigned to its cycle's statement, converted at the purchase date's rate when needed.
+  - **Whole plans:** an installment is deleted, restored or erased only with its plan, and keeps its
+    amount, direction and date.
+- The native core (offline mode) imports Excel workbooks and reads, lists and retries import jobs as
+  the HTTP API does (UC-59, UC-61 … UC-63, #200). `POST /api/imports/excel` and
+  `POST /api/import-jobs/{id}/retry` no longer answer `501`.
+  - **Request:** the workbook comes as base64 in the JSON body's `content`, beside the form's fields.
+  - **Processing:** a worker stores every row as an imported, duplicate or rejected record and
+    creates the imported transactions, on a card in their statements.
+  - **Retry:** the import's file is kept with its job, so a failed import can be retried.
+  - **Text amounts:** a text amount with a comma is read the pt-BR way first (`12,50` is 12.50).
+- The native core (offline mode) reconciles a transaction with an imported record, and undoes it, as the
+  HTTP API does (UC-40, #200). `POST /api/transactions/{id}/reconcile` no longer answers `501`: the core now
+  implements every route it exports, and `fortuna_capabilities` lists none under `notImplemented`.
+- The native core (offline mode) imports Nubank credit card invoice PDFs as the HTTP API does (UC-60,
+  #200): `POST /api/imports/pdf` no longer answers `501`.
+  - **Request:** the invoice comes as base64 in the JSON body's `content`, beside `creditCardId`.
+  - **Processing:** a worker reads the PDF's text layer and puts the lines on the card's statement of
+    the invoice's period, with its summary. Foreign purchases, installments and duplicates are
+    handled as over HTTP, and the payments settle the statement before it.
+  - **Retry:** a failed invoice import can be retried with its kept file.
+- The native core (offline mode) exports a record set as CSV, xlsx or PDF as the HTTP API does (UC-73,
+  #200): `POST /api/exports` no longer answers `501`. The file comes back at once, as base64 in
+  `data.content`, and dates and numbers follow one of eight locales (`pt-BR` by default).
+- The native core (offline mode) queries records as a table as the HTTP API does (UC-67, #200):
+  `POST /api/reports/table` no longer answers `501`.
+- The native core (offline mode) aggregates transactions for charts and drills into their buckets as
+  the HTTP API does (UC-68, UC-69, #200). `GET /api/reports/aggregate` and
+  `GET /api/reports/drill-down` no longer answer `501`.
+- The native core (offline mode) computes the net position, the cash-flow projection and the committed
+  obligations as the HTTP API does (UC-70 … UC-72, #200). `GET /api/reports/net-position`,
+  `GET /api/projections/cash-flow` and `GET /api/projections/commitments` no longer answer `501`.
+- The native core (offline mode) computes budget consumption and goal progress as the HTTP API does
+  (UC-49, UC-51, #200). `GET /api/budgets/{id}/consumption` and `GET /api/goals/{id}/progress` no
+  longer answer `501`.
+  - **Consumption:** covered expenses of the period, converted at each day's rate.
+  - **Progress:** linked balances and investment positions, converted at today's rate.
+- The native core (offline mode) materializes recurring rules as the HTTP API does (UC-38, #200):
+  `POST /api/recurring-transactions/materialize` no longer answers `501`. Each occurrence due through
+  today is recorded once and flagged when an imported twin exists. A rule whose account, card or
+  category is deleted is skipped with the reason.
+
+### Changed
+
+- The native core (offline mode) holds an attachment to the server's own rules, so what it keeps can be
+  replayed to the server: a file of at most 10 MB (`FORTUNA_UPLOAD_MAX_BYTES`'s default) whose content matches
+  its declared type (`application/pdf`, `image/jpeg` or `image/png`) and a name of at most 300 characters are
+  accepted, and a refusal lists every reason with the server's messages, before the transaction is looked up.
+  The record keeps `sizeInBytes`, the file name without its path and the type in lower case, and the list of a
+  transaction's attachments no longer carries each file's `content`: the core reads only that transaction's
+  rows, with the file left out by SQLite, instead of every attachment of the user with its file.
+- The requirements now make local mode, the native core's in-process mode, the default everywhere the core is
+  carried: Windows x64, Linux x64, and Android arm64-v8a and x86_64 (NFR-29, NFR-34, IR-25). The web follows later.
+
+### Fixed
+
+- The native core fails, when it starts, every job a stopped process left pending or running (it was killed or
+  crashed), with the reason `interrupted`, so an import can be retried and no job reads as in progress forever.
+  Finished jobs are left alone.
+- The native core (offline mode) reads a transaction that no import stored as manual (`sourceType` 1), as the
+  HTTP API does, instead of 0. Schema migration 9 marks the transactions stored by earlier versions once. A
+  transaction's source, reconciliation and import figures can no longer be set through its create or update body:
+  the HTTP API binds none of them.
+- The native core (offline mode) answers `null` for an optional nested object that is absent, as the HTTP API
+  does, instead of an object of empty defaults (such as an unreconciled transaction's `reconciliation`).
+- An Excel import reads a text amount with a comma as a decimal comma, as meant: `12,50` is 12.50 and
+  `0,5` is 0.5 (UC-59). In the server's invariant culture they were read as 1250 and 5, and a date
+  typed in the amount column was stored as its Excel serial instead of being rejected. Only number
+  cells are now read as numbers; text goes through the parser's pt-BR, then invariant, reading.
+- The native core (offline mode) now follows the HTTP API in places where it stored or answered whatever it was
+  given (#201):
+  - **Transactions are validated** on create and update, with the HTTP validators' rules, messages and order. A
+    value of the wrong shape, such as `{"amount": "abc"}`, is refused with `400` naming the field.
+  - **Counterparty names are unique:** creating one with a live counterparty's name reuses it (`200`, "The
+    existing counterparty was reused."), and renaming onto another one's name is refused with `409`. Names are
+    required and at most 200 characters.
+  - **Restoring or permanently deleting** a record that isn't soft-deleted is refused with `409` and the HTTP
+    host's message for its kind.
+  - **Transactions and recurring rules name what they reference:** `categoryName`, `counterpartyName`,
+    `financialAccountName` and `creditCardName`.
+  - **Recurring rules answer their next five `nextOccurrences`,** counted from `startsOn` and stopping at
+    `endsOn`.
+  - **`fortuna_shutdown` waits** for the personal-archive workers it started, so none outlives the core.
+  - **Transaction search (`GET /api/transactions`) applies its filters and sorting**, with the HTTP validator's
+    messages. Its totals are summed by currency and converted to the display currency at `FigureDate`, with
+    `missingRates` and the partial-conversion message when a rate is missing. A transaction recorded without a
+    currency answers its account's or card's, and one whose category, account or card is deleted is hidden with
+    it.
+
 ## [4.4.1] - 2026-12-18
 
 ### Fixed
@@ -551,7 +683,8 @@ holders sign in again.
 - A public liveness check that reports the API contract version, an administrator-only detailed health check, and
   Prometheus metrics on a private port.
 
-[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.4.1...HEAD
+[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.5.0...HEAD
+[4.5.0]: https://github.com/artur-rios/fortuna-api/compare/v4.4.1...v4.5.0
 [4.4.1]: https://github.com/artur-rios/fortuna-api/compare/v4.4.0...v4.4.1
 [4.4.0]: https://github.com/artur-rios/fortuna-api/compare/v4.3.0...v4.4.0
 [4.3.0]: https://github.com/artur-rios/fortuna-api/compare/v4.2.0...v4.3.0

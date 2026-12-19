@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(single_connection))]
+use std::thread::JoinHandle;
 
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
@@ -16,10 +18,28 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
+mod aggregation;
 mod classification;
+mod connection;
+mod export;
+mod import;
+mod installment;
+mod invoice;
+mod materialize;
 mod operation;
 mod persistence;
 mod personal_archive;
+mod planning;
+mod projection;
+mod reconcile;
+mod recurrence;
+mod search;
+mod statement;
+mod table;
+mod transfer;
+mod validation;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+mod web;
 
 use operation::{NotImplementedOperation, OperationSpec};
 use persistence::NativeStore;
@@ -58,6 +78,8 @@ const AUTHENTICATED: &str = "Local account authenticated successfully.";
 const LOCAL_AUTH_DISABLED: &str = "Local authentication is not available in this deployment.";
 const NOT_INITIALIZED: &str = "The native core is not initialized.";
 const INTERNAL_ERROR: &str = "The native core could not complete the operation.";
+/// The code that starts the error of a call to a symbol the core does not export.
+const UNKNOWN_SYMBOL: &str = "UNKNOWN_SYMBOL";
 /// Upper bound for `tokenLifetimeSeconds`: 30 days. Anything longer is refused at
 /// initialization so the expiry arithmetic can never overflow.
 const MAXIMUM_TOKEN_LIFETIME_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -71,6 +93,60 @@ struct Core {
     local_auth_enabled: bool,
     token_lifetime_seconds: i64,
     sessions: Mutex<HashMap<[u8; 32], Session>>,
+    /// The background work this core started, joined at shutdown so none outlives it (#201).
+    workers: Workers,
+}
+
+/// A core's background work. In single-connection mode (`cfg(single_connection)`, see build.rs)
+/// there are no threads, as on the web: work runs inline and the job is complete when the call
+/// that queued it returns, so there is nothing to join.
+#[derive(Debug, Default)]
+struct Workers {
+    #[cfg(not(single_connection))]
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Workers {
+    /// Runs `work` on its own thread, kept to be joined.
+    #[cfg(not(single_connection))]
+    fn spawn(&self, work: impl FnOnce() + Send + 'static) {
+        let mut handles = self
+            .handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        handles.retain(|handle| !handle.is_finished());
+        handles.push(std::thread::spawn(work));
+    }
+
+    /// Runs `work` now, on the caller's thread.
+    #[cfg(single_connection)]
+    fn spawn(&self, work: impl FnOnce() + Send + 'static) {
+        work();
+    }
+
+    /// Waits for every worker, including one a call still in flight starts while the earlier
+    /// ones are joined.
+    #[cfg(not(single_connection))]
+    fn join(&self) {
+        loop {
+            let handles: Vec<JoinHandle<()>> = std::mem::take(
+                &mut *self
+                    .handles
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            if handles.is_empty() {
+                return;
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Inline work has finished before it is joined.
+    #[cfg(single_connection)]
+    fn join(&self) {}
 }
 
 #[derive(Clone, Debug)]
@@ -149,10 +225,14 @@ impl<T: Serialize> DataOutput<T> {
     }
 
     pub(crate) fn failure(error: impl Into<String>) -> Self {
+        Self::failures(vec![error.into()])
+    }
+
+    pub(crate) fn failures(errors: Vec<String>) -> Self {
         Self {
             data: None,
             messages: Vec::new(),
-            errors: vec![error.into()],
+            errors,
             timestamp: wire_timestamp(Utc::now()),
             success: false,
         }
@@ -160,6 +240,17 @@ impl<T: Serialize> DataOutput<T> {
 }
 
 impl Core {
+    /// Runs `work` in the background (inline in single-connection mode), kept to be joined at
+    /// shutdown.
+    fn spawn_worker(&self, work: impl FnOnce() + Send + 'static) {
+        self.workers.spawn(work);
+    }
+
+    /// Waits for every worker this core started.
+    fn join_workers(&self) {
+        self.workers.join();
+    }
+
     fn authenticate(
         &self,
         request: &mut AuthenticateRequest,
@@ -307,6 +398,7 @@ fn initialize_core(config: InitializeRequest) -> Result<(), c_int> {
         local_auth_enabled: config.local_auth_enabled,
         token_lifetime_seconds: config.token_lifetime_seconds,
         sessions: Mutex::new(HashMap::new()),
+        workers: Workers::default(),
     }));
     Ok(())
 }
@@ -390,7 +482,9 @@ fn operation_call(
 }
 
 /// Answer an export the native core does not implement. Neither initialization nor the request
-/// matter: the route never does work, so it never reports success.
+/// matter: the route never does work, so it never reports success. The generated exports call it
+/// for the routes build.rs lists as not implemented, none today.
+#[cfg_attr(not(test), allow(dead_code))]
 fn not_implemented_call(
     operation: NotImplementedOperation,
     response_json: *mut *mut c_char,
@@ -411,6 +505,66 @@ pub extern "C" fn fortuna_capabilities(
 }
 
 include!(concat!(env!("OUT_DIR"), "/generated_operations.rs"));
+
+/// A request export of the C ABI: request JSON in, a library-owned response JSON out.
+type RequestExport = extern "C" fn(*const c_char, *mut *mut c_char) -> c_int;
+
+include!(concat!(env!("OUT_DIR"), "/web_dispatch.rs"));
+
+/// Panics: the browser smoke test's way to crash the web core on purpose (web/smoke, scenario
+/// "panic"). Only in a build with the `smoke-panic` feature, which `ci/native-web.sh check` turns
+/// on for its smoke build and no release build does. It is reached only through `dispatch_symbol`:
+/// it is not a C export (no `no_mangle`), so the C header never has it.
+#[cfg(feature = "smoke-panic")]
+extern "C" fn fortuna_smoke_panic(
+    _request_json: *const c_char,
+    _response_json: *mut *mut c_char,
+) -> c_int {
+    panic!("smoke panic");
+}
+
+/// Calls the C export named `symbol` with `request_json` and returns its status and response
+/// JSON, freeing the response string. The web core has no C ABI to link against, so its `call`
+/// (src/web.rs) names each route by the symbol a native caller links. Every request export is
+/// reachable: the hand-written ones and one per route (build.rs generates the lookup). A symbol
+/// the core does not export answers 404 with an `UNKNOWN_SYMBOL` failure envelope.
+#[cfg_attr(
+    not(any(test, all(target_family = "wasm", target_os = "unknown"))),
+    allow(dead_code)
+)]
+pub(crate) fn dispatch_symbol(symbol: &str, request_json: &str) -> (i32, String) {
+    let Some(export) = export_by_symbol(symbol) else {
+        return (
+            FORTUNA_STATUS_NOT_FOUND,
+            serialize(&DataOutput::<Value>::failure(format!(
+                "{UNKNOWN_SYMBOL}: the native core has no export '{symbol}'."
+            ))),
+        );
+    };
+    let Ok(request) = CString::new(request_json) else {
+        return (
+            FORTUNA_STATUS_BAD_REQUEST,
+            serialize(&DataOutput::<Value>::failure(INVALID_JSON)),
+        );
+    };
+    // The request can hold a secret: its copy is wiped once the export has read it.
+    let request = Zeroizing::new(request.into_bytes_with_nul());
+    let mut response = ptr::null_mut();
+    let status = export(request.as_ptr().cast::<c_char>(), &mut response);
+    if response.is_null() {
+        return (
+            FORTUNA_STATUS_INTERNAL_ERROR,
+            serialize(&DataOutput::<Value>::failure(INTERNAL_ERROR)),
+        );
+    }
+    // SAFETY: a non-NULL response is a live NUL-terminated string this library returned.
+    let body = unsafe { CStr::from_ptr(response) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: released once, by the library that returned it.
+    unsafe { fortuna_string_free(response) };
+    (status, body)
+}
 
 /// Initialize the native core from a UTF-8 JSON object.
 ///
@@ -475,15 +629,19 @@ pub extern "C" fn fortuna_shutdown(
                 serialize(&DataOutput::<Value>::failure(INVALID_JSON)),
             );
         }
-        let mut slot = core_slot()
+        let core = core_slot()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.take().is_none() {
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        // The slot is released before waiting, so a call that arrives meanwhile is answered
+        // "not initialized" at once rather than queued behind the workers.
+        let Some(core) = core else {
             return (
                 FORTUNA_STATUS_NOT_INITIALIZED,
                 serialize(&DataOutput::<Value>::failure(NOT_INITIALIZED)),
             );
-        }
+        };
+        core.join_workers();
         (
             FORTUNA_STATUS_OK,
             serialize(&DataOutput::success(
@@ -658,6 +816,7 @@ pub unsafe extern "C" fn fortuna_string_free(response_json: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
     use std::ffi::CString;
     use std::io::{Cursor, Read};
     use std::path::Path;
@@ -1149,18 +1308,18 @@ mod tests {
         let body: Value = serde_json::from_str(&response.body).unwrap();
         let operations = body["data"]["operations"].as_array().unwrap();
         let not_implemented = body["data"]["notImplemented"].as_array().unwrap();
-        // Every eligible route is exported; the ones the core does not implement are reported
-        // as such instead of as available operations.
-        assert_eq!(115, operations.len() + not_implemented.len());
-        assert_eq!(89, operations.len());
-        assert!(!operations.iter().any(|operation| {
-            operation["method"] == "POST" && operation["path"] == "/api/imports/excel"
-        }));
-        assert!(not_implemented.iter().any(|operation| {
+        // Every eligible route is exported and implemented: none is reported as not implemented.
+        assert_eq!(116, operations.len());
+        assert!(not_implemented.is_empty());
+        assert!(operations.iter().any(|operation| {
             operation["method"] == "POST"
-                && operation["path"] == "/api/imports/excel"
-                && operation["symbol"] == "fortuna_api_imports_excel_post"
+                && operation["path"] == "/api/imports/pdf"
                 && operation["longRunning"] == true
+        }));
+        assert!(operations.iter().any(|operation| {
+            operation["method"] == "POST"
+                && operation["path"] == "/api/transactions/{id}/reconcile"
+                && operation["symbol"] == "fortuna_api_transactions_by_id_reconcile_post"
         }));
         assert!(operations.iter().any(|operation| {
             operation["method"] == "GET" && operation["path"] == "/api/recurring-transactions"
@@ -1201,7 +1360,7 @@ mod tests {
         let _guard = test_guard();
         stop();
         assert_eq!(
-            115,
+            116,
             NATIVE_OPERATION_FUNCTIONS.len() + NOT_IMPLEMENTED_OPERATION_FUNCTIONS.len()
         );
         for (functions, status) in [
@@ -1221,6 +1380,120 @@ mod tests {
             }
         }
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+    }
+
+    /// `dispatch_symbol`, the web core's way in: `cargo test dispatch_symbol` runs these.
+    mod dispatch_symbol {
+        use super::*;
+
+        /// The C exports written by hand in this file; every other export is generated per route.
+        const HAND_WRITTEN_EXPORTS: [&str; 7] = [
+            "fortuna_capabilities",
+            "fortuna_initialize",
+            "fortuna_shutdown",
+            "fortuna_version",
+            "fortuna_health",
+            "fortuna_api_local_accounts_authenticate",
+            "fortuna_api_accounts_get_by_id",
+        ];
+
+        /// Asserts that `symbol` reached an export: the answer is the core's own JSON envelope,
+        /// and not the 404 of an unknown symbol (no export answers 404 before initialization).
+        fn assert_dispatched(symbol: &str) {
+            let (status, body) = dispatch_symbol(symbol, "{}");
+            assert_ne!(FORTUNA_STATUS_NOT_FOUND, status, "{symbol}: {body}");
+            let envelope: Value = serde_json::from_str(&body).unwrap_or_else(|error| {
+                panic!("{symbol} answered something that is not JSON ({error}): {body}")
+            });
+            assert!(envelope["success"].is_boolean(), "{symbol}: {body}");
+        }
+
+        #[test]
+        fn given_every_exported_symbol_when_dispatched_then_it_reaches_its_operation() {
+            let _guard = test_guard();
+            stop();
+            let symbols: Vec<&str> = NATIVE_OPERATIONS
+                .iter()
+                .map(|operation| operation.symbol)
+                .chain(
+                    NOT_IMPLEMENTED_OPERATIONS
+                        .iter()
+                        .map(|not_implemented| not_implemented.operation.symbol),
+                )
+                .chain(HAND_WRITTEN_EXPORTS)
+                .collect();
+            assert_eq!(123, symbols.len());
+            for symbol in symbols {
+                assert_dispatched(symbol);
+            }
+            // `fortuna_initialize` was dispatched with an empty configuration: refused, not started.
+            assert!(current_core().is_none());
+            assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn given_every_export_in_the_c_header_when_dispatched_then_none_is_unknown() {
+            let _guard = test_guard();
+            stop();
+            let header = include_str!("../include/fortuna_core.h");
+            let symbols: Vec<&str> = header
+                .lines()
+                .filter_map(|line| line.strip_prefix("int "))
+                .filter_map(|line| {
+                    line.split_once("(const char *request_json, char **response_json);")
+                        .map(|(symbol, _)| symbol)
+                })
+                .collect();
+            assert_eq!(123, symbols.len());
+            for symbol in symbols {
+                assert_dispatched(symbol);
+            }
+            assert!(current_core().is_none());
+            assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn given_an_unknown_symbol_when_dispatched_then_it_is_a_404_unknown_symbol() {
+            let _guard = test_guard();
+            // `fortuna_string_free` is exported, but it is not a request: it is never dispatched.
+            for symbol in ["fortuna_api_nothing_get", "fortuna_string_free", ""] {
+                let (status, body) = dispatch_symbol(symbol, "{}");
+                assert_eq!(FORTUNA_STATUS_NOT_FOUND, status, "{symbol:?}: {body}");
+                let envelope: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(Value::Bool(false), envelope["success"]);
+                assert_eq!(Value::Null, envelope["data"]);
+                let error = envelope["errors"][0].as_str().unwrap();
+                assert!(error.starts_with("UNKNOWN_SYMBOL: "), "{error}");
+                assert!(error.contains(&format!("'{symbol}'")), "{error}");
+            }
+            assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+        }
+
+        /// The smoke test's panic (feature `smoke-panic`) is never in a build without that feature.
+        #[cfg(not(feature = "smoke-panic"))]
+        #[test]
+        fn given_a_build_without_smoke_panic_when_fortuna_smoke_panic_is_dispatched_then_it_is_unknown()
+         {
+            let _guard = test_guard();
+            let (status, body) = dispatch_symbol("fortuna_smoke_panic", "{}");
+            assert_eq!(FORTUNA_STATUS_NOT_FOUND, status, "{body}");
+            assert!(body.contains("UNKNOWN_SYMBOL: "), "{body}");
+            assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn given_a_request_with_a_nul_byte_when_dispatched_then_it_is_a_400_invalid_json() {
+            let _guard = test_guard();
+            let (status, body) = dispatch_symbol("fortuna_version", "{}\0");
+            assert_eq!(FORTUNA_STATUS_BAD_REQUEST, status, "{body}");
+            let envelope: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(Value::Bool(false), envelope["success"]);
+            assert_eq!(
+                Value::String(INVALID_JSON.to_owned()),
+                envelope["errors"][0]
+            );
+            assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+        }
     }
 
     #[test]
@@ -1457,12 +1730,14 @@ mod tests {
             .unwrap()
             .to_owned();
 
+        let category_id = test_category(&token);
         let transaction = call(
             fortuna_api_transactions_post,
             &serde_json::json!({
                 "token": token,
                 "body": {"financialAccountId":account_id,"direction":2,"amount":19.90,
-                    "description":"Offline purchase","occurredAt":"2026-09-09T12:00:00Z"}
+                    "description":"Offline purchase","occurredOn":"2026-09-09",
+                    "categoryId":category_id}
             })
             .to_string(),
         );
@@ -1488,7 +1763,7 @@ mod tests {
             fortuna_api_transactions_by_id_attachments_post,
             &serde_json::json!({
                 "token":token,"route":{"id":transaction_id},
-                "body":{"fileName":"receipt.txt","contentType":"text/plain","content":"cmVjZWlwdA=="}
+                "body":{"fileName":"receipt.pdf","contentType":"application/pdf","content":"JVBERi0xLjQ="}
             })
             .to_string(),
         );
@@ -1522,22 +1797,6 @@ mod tests {
                 >= 5
         );
 
-        let import = call(
-            fortuna_api_imports_excel_post,
-            &serde_json::json!({"token":token,"body":{"fileName":"records.xlsx","content":"AA=="}})
-                .to_string(),
-        );
-        // Imports and reports are not implemented offline and say so rather than pretending.
-        assert_eq!(
-            FORTUNA_STATUS_NOT_IMPLEMENTED, import.status,
-            "{}",
-            import.body
-        );
-        let report = call(
-            fortuna_api_reports_table_post,
-            &serde_json::json!({"token":token,"body":{"dataSet":1}}).to_string(),
-        );
-        assert_eq!(FORTUNA_STATUS_NOT_IMPLEMENTED, report.status);
         stop();
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
     }
@@ -1561,12 +1820,14 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        let category_id = test_category(&token);
         let transaction = call(
             fortuna_api_transactions_post,
             &serde_json::json!({
                 "token": token,
                 "body": {"financialAccountId":account_id,"direction":2,"amount":0.0001,
-                    "description":"Portable","occurredAt":"2026-09-10T01:00:00Z"}
+                    "description":"Portable","occurredOn":"2026-09-10",
+                    "categoryId":category_id}
             })
             .to_string(),
         );
@@ -1579,8 +1840,8 @@ mod tests {
             fortuna_api_transactions_by_id_attachments_post,
             &serde_json::json!({
                 "token":token,"route":{"id":transaction_id},
-                "body":{"fileName":"receipt.txt","contentType":"text/plain",
-                    "content":STANDARD.encode("native attachment")}
+                "body":{"fileName":"receipt.pdf","contentType":"application/pdf",
+                    "content":STANDARD.encode("%PDF-native attachment")}
             })
             .to_string(),
         );
@@ -1675,7 +1936,7 @@ mod tests {
             .unwrap()
             .read_to_end(&mut attachment_bytes)
             .unwrap();
-        assert_eq!(b"native attachment", attachment_bytes.as_slice());
+        assert_eq!(b"%PDF-native attachment", attachment_bytes.as_slice());
 
         stop();
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
@@ -1837,6 +2098,7 @@ mod tests {
             local_auth_enabled: true,
             token_lifetime_seconds: i64::MAX,
             sessions: Mutex::new(HashMap::new()),
+            workers: Workers::default(),
         });
         *core_slot().lock().unwrap() = Some(broken);
         let failed = call(fortuna_api_local_accounts_recover_post, &recover);
@@ -1967,13 +2229,15 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        let category_id = test_category(&token);
         for amount in [1, 2, 3] {
             let transaction = call(
                 fortuna_api_transactions_post,
                 &serde_json::json!({
                     "token": token,
                     "body": {"financialAccountId":account_id,"direction":2,"amount":amount,
-                        "description":"Offline purchase","occurredAt":"2026-09-09T12:00:00Z"}
+                        "description":"Offline purchase","occurredOn":"2026-09-09",
+                        "categoryId":category_id}
                 })
                 .to_string(),
             );
@@ -2024,12 +2288,14 @@ mod tests {
             FORTUNA_STATUS_OK,
             call(fortuna_api_accounts_by_id_delete, &route).status
         );
+        let category_id = test_category(&token);
         let record = |description: &str| {
             create_owned(
                 fortuna_api_transactions_post,
                 &token,
                 serde_json::json!({"financialAccountId": live, "direction": 2, "amount": 1,
-                    "description": description, "occurredAt": "2026-09-09T12:00:00Z"}),
+                    "description": description, "occurredOn": "2026-09-09",
+                    "categoryId": category_id}),
             )
         };
         record("Kept");
@@ -2170,6 +2436,41 @@ mod tests {
             "{}",
             authenticated.body
         );
+        stop();
+        assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn given_local_accounts_when_status_is_asked_then_it_says_whether_one_exists_and_nothing_else()
+    {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+
+        let before = call(fortuna_api_local_accounts_status_get, "{}");
+        assert_eq!(FORTUNA_STATUS_OK, before.status, "{}", before.body);
+        let before: Value = serde_json::from_str(&before.body).unwrap();
+        assert_eq!(Value::Bool(false), before["data"]["exists"]);
+        assert_eq!("Local account status retrieved.", before["messages"][0]);
+
+        let created = call(
+            fortuna_api_local_accounts_post,
+            r#"{"body":{"displayName":"Local User","secret":"initial-secret"}}"#,
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, created.status, "{}", created.body);
+
+        let after = call(fortuna_api_local_accounts_status_get, "{}");
+        assert_eq!(FORTUNA_STATUS_OK, after.status, "{}", after.body);
+        assert!(!after.body.contains("Local User"), "{}", after.body);
+        let after: Value = serde_json::from_str(&after.body).unwrap();
+        assert_eq!(Value::Bool(true), after["data"]["exists"]);
+        stop();
+
+        let disabled_path = temp_database();
+        assert_eq!(FORTUNA_STATUS_OK, initialize(&disabled_path, false).status);
+        let hidden = call(fortuna_api_local_accounts_status_get, "{}");
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, hidden.status, "{}", hidden.body);
         stop();
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
     }
@@ -2316,7 +2617,7 @@ mod tests {
     }
 
     #[test]
-    fn given_jobs_of_each_kind_when_read_through_job_routes_then_kinds_stay_apart_and_retry_is_not_implemented()
+    fn given_jobs_of_each_kind_when_read_through_job_routes_then_kinds_stay_apart_and_retry_needs_the_file()
      {
         let _guard = test_guard();
         stop();
@@ -2373,12 +2674,12 @@ mod tests {
             body_of(&listed)["data"][0]["failureReason"]
         );
 
-        // Nothing would process a requeued import, so retrying is refused, not faked.
+        // An import failed before files were kept has nothing to process again.
         let retried = call(fortuna_api_import_jobs_by_id_retry_post, &import_route);
+        assert_eq!(FORTUNA_STATUS_CONFLICT, retried.status, "{}", retried.body);
         assert_eq!(
-            FORTUNA_STATUS_NOT_IMPLEMENTED, retried.status,
-            "{}",
-            retried.body
+            "The source file is no longer retained. Upload the file again to create a new import job.",
+            body_of(&retried)["errors"][0]
         );
         let status: i64 = connection
             .query_row(
@@ -2476,11 +2777,13 @@ mod tests {
             &token,
             serde_json::json!({"instrument": "Fund", "investmentType": 1, "currencyCode": "BRL"}),
         );
+        let category_id = test_category(&token);
         let transaction_id = create_owned(
             fortuna_api_transactions_post,
             &token,
             serde_json::json!({"financialAccountId": account_id, "direction": 1,
-                "amount": "10", "occurredOn": "2026-03-01", "currencyCode": "BRL"}),
+                "amount": "10", "occurredOn": "2026-03-01", "currencyCode": "BRL",
+                "categoryId": category_id}),
         );
         let rule_id = create_owned(
             fortuna_api_recurring_transactions_post,
@@ -2543,7 +2846,7 @@ mod tests {
                 "transactions",
                 &transaction_id,
                 serde_json::json!({"occurredOn": "2026-03-02", "amount": "11", "direction": 1,
-                    "description": "Renamed"}),
+                    "categoryId": category_id, "description": "Renamed"}),
                 &[
                     (
                         "financialAccountId",
@@ -2646,7 +2949,7 @@ mod tests {
             &serde_json::json!({
                 "token": token,
                 "body": {"financialAccountId": account_id, "direction": 1, "amount": "1.00",
-                    "occurredOn": "2026-09-09"}
+                    "occurredOn": "2026-09-09", "categoryId": test_category(&token)}
             })
             .to_string(),
         );
@@ -2694,17 +2997,20 @@ mod tests {
         let path = temp_database();
         let token = create_local_user(&path);
         let account_id = create_account(&token, "100.00");
+        let category_id = test_category(&token);
+        // The latest a movement may be dated, as the HTTP host allows: tomorrow.
+        let tomorrow = (Utc::now().date_naive() + Duration::days(1)).to_string();
         for (direction, amount, occurred_on) in [
             (2, "50.00", "2026-01-10"),
             (1, "20.00", "2026-02-10"),
-            (2, "1000.00", "2099-01-01"),
+            (2, "1000.00", tomorrow.as_str()),
         ] {
             let transaction = call(
                 fortuna_api_transactions_post,
                 &serde_json::json!({
                     "token": token,
                     "body": {"financialAccountId": account_id.to_uppercase(), "direction": direction,
-                        "amount": amount, "occurredOn": occurred_on}
+                        "amount": amount, "occurredOn": occurred_on, "categoryId": category_id}
                 })
                 .to_string(),
             );
@@ -2741,106 +3047,13 @@ mod tests {
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
     }
 
-    /// Every export the native core does not implement. Listed by hand, so the test states the
-    /// availability contract instead of re-deriving it from the generator under test.
-    fn unimplemented_exports() -> Vec<(&'static str, NativeOperationFunction)> {
-        vec![
-            (
-                "fortuna_api_imports_excel_post",
-                fortuna_api_imports_excel_post,
-            ),
-            ("fortuna_api_imports_pdf_post", fortuna_api_imports_pdf_post),
-            (
-                "fortuna_api_import_jobs_by_id_retry_post",
-                fortuna_api_import_jobs_by_id_retry_post,
-            ),
-            ("fortuna_api_exports_post", fortuna_api_exports_post),
-            (
-                "fortuna_api_reports_aggregate_get",
-                fortuna_api_reports_aggregate_get,
-            ),
-            (
-                "fortuna_api_reports_drill_down_get",
-                fortuna_api_reports_drill_down_get,
-            ),
-            (
-                "fortuna_api_reports_net_position_get",
-                fortuna_api_reports_net_position_get,
-            ),
-            (
-                "fortuna_api_reports_table_post",
-                fortuna_api_reports_table_post,
-            ),
-            (
-                "fortuna_api_projections_cash_flow_get",
-                fortuna_api_projections_cash_flow_get,
-            ),
-            (
-                "fortuna_api_projections_commitments_get",
-                fortuna_api_projections_commitments_get,
-            ),
-            ("fortuna_api_transfers_post", fortuna_api_transfers_post),
-            (
-                "fortuna_api_transfers_by_id_get",
-                fortuna_api_transfers_by_id_get,
-            ),
-            (
-                "fortuna_api_transfers_by_id_delete",
-                fortuna_api_transfers_by_id_delete,
-            ),
-            (
-                "fortuna_api_transfers_by_id_restore_post",
-                fortuna_api_transfers_by_id_restore_post,
-            ),
-            (
-                "fortuna_api_installment_plans_post",
-                fortuna_api_installment_plans_post,
-            ),
-            (
-                "fortuna_api_installment_plans_by_id_get",
-                fortuna_api_installment_plans_by_id_get,
-            ),
-            (
-                "fortuna_api_installment_plans_by_id_delete",
-                fortuna_api_installment_plans_by_id_delete,
-            ),
-            (
-                "fortuna_api_installment_plans_by_id_restore_post",
-                fortuna_api_installment_plans_by_id_restore_post,
-            ),
-            (
-                "fortuna_api_recurring_transactions_materialize_post",
-                fortuna_api_recurring_transactions_materialize_post,
-            ),
-            (
-                "fortuna_api_statements_by_id_get",
-                fortuna_api_statements_by_id_get,
-            ),
-            (
-                "fortuna_api_statements_by_id_close_post",
-                fortuna_api_statements_by_id_close_post,
-            ),
-            (
-                "fortuna_api_statements_by_id_settle_post",
-                fortuna_api_statements_by_id_settle_post,
-            ),
-            (
-                "fortuna_api_credit_cards_by_id_statements_get",
-                fortuna_api_credit_cards_by_id_statements_get,
-            ),
-            (
-                "fortuna_api_budgets_by_id_consumption_get",
-                fortuna_api_budgets_by_id_consumption_get,
-            ),
-            (
-                "fortuna_api_goals_by_id_progress_get",
-                fortuna_api_goals_by_id_progress_get,
-            ),
-            (
-                "fortuna_api_transactions_by_id_reconcile_post",
-                fortuna_api_transactions_by_id_reconcile_post,
-            ),
-        ]
+    /// A category to file test transactions under: the HTTP host requires one (#201).
+    fn test_category(token: &str) -> String {
+        create_owned(
+            fortuna_api_categories_post,
+            token,
+            serde_json::json!({"name": "Everyday"}),
+        )
     }
 
     fn create_owned(function: NativeOperationFunction, token: &str, body: Value) -> String {
@@ -2853,124 +3066,41 @@ mod tests {
     }
 
     #[test]
-    fn given_unimplemented_operation_when_called_then_501_is_returned_no_work_is_recorded_and_capabilities_omit_it()
-     {
+    fn given_a_route_listed_as_not_implemented_when_called_then_501_names_it_without_any_work() {
         let _guard = test_guard();
         stop();
-        let unimplemented = unimplemented_exports();
-
-        let capabilities = body_of(&call(fortuna_capabilities, "{}"));
-        let operations = capabilities["data"]["operations"].as_array().unwrap();
-        let not_implemented = capabilities["data"]["notImplemented"].as_array().unwrap();
-        assert_eq!(115 - unimplemented.len(), operations.len());
-        assert_eq!(unimplemented.len(), not_implemented.len());
-        for (symbol, _) in &unimplemented {
-            assert!(
-                !operations
-                    .iter()
-                    .any(|operation| operation["symbol"] == *symbol),
-                "{symbol} is reported as available"
-            );
-            let entry = not_implemented
+        // No route is listed today; the answer a listed one gets is still the contract.
+        assert!(NOT_IMPLEMENTED_OPERATION_FUNCTIONS.is_empty());
+        let listed = operation::NotImplementedOperation {
+            operation: NATIVE_OPERATIONS
                 .iter()
-                .find(|operation| operation["symbol"] == *symbol)
-                .unwrap_or_else(|| panic!("{symbol} is not reported as not implemented"));
-            assert!(entry["method"].is_string() && entry["path"].is_string());
-            assert!(
-                entry["reason"]
-                    .as_str()
-                    .is_some_and(|reason| !reason.is_empty())
-            );
-        }
+                .find(|operation| operation.path == "/api/imports/pdf")
+                .copied()
+                .unwrap(),
+            reason: "The example reason.",
+        };
 
-        // The answer does not depend on initialization or on the request.
-        for (symbol, function) in &unimplemented {
-            let response = call(*function, "{}");
-            assert_eq!(
-                FORTUNA_STATUS_NOT_IMPLEMENTED, response.status,
-                "{symbol}: {}",
-                response.body
-            );
-            assert_eq!(Value::Bool(false), body_of(&response)["success"]);
-        }
+        let mut output = ptr::null_mut();
+        let status = not_implemented_call(listed, &mut output);
 
-        let path = temp_database();
-        let token = create_local_user(&path);
-        let account_id = create_account(&token, "10");
-        let card_id = create_owned(
-            fortuna_api_credit_cards_post,
-            &token,
-            serde_json::json!({"name": "Card", "currencyCode": "BRL", "creditLimit": "1000",
-                "closingDay": 5, "dueDay": 15}),
-        );
-        let transaction_id = create_owned(
-            fortuna_api_transactions_post,
-            &token,
-            serde_json::json!({"financialAccountId": account_id, "direction": 1,
-                "amount": "10", "occurredOn": "2026-03-01"}),
-        );
-        for (symbol, function) in &unimplemented {
-            let id = if symbol.contains("credit_cards") {
-                card_id.clone()
-            } else if symbol.contains("transactions_by_id") {
-                transaction_id.clone()
-            } else {
-                Uuid::new_v4().to_string()
-            };
-            let response = call(
-                *function,
-                &serde_json::json!({
-                    "token": token,
-                    "route": {"id": id},
-                    "query": {},
-                    "body": {"originFinancialAccountId": account_id, "amount": "abc",
-                        "fileName": "records.xlsx", "content": "AA==", "dataSet": 1}
-                })
-                .to_string(),
-            );
-            assert_eq!(
-                FORTUNA_STATUS_NOT_IMPLEMENTED, response.status,
-                "{symbol}: {}",
-                response.body
-            );
-            let body = body_of(&response);
-            assert_eq!(Value::Bool(false), body["success"]);
-            assert_eq!(Value::Null, body["data"]);
-            assert!(
-                body["errors"][0]
-                    .as_str()
-                    .is_some_and(|error| error.contains("not available offline")),
-                "{symbol}: {}",
-                response.body
-            );
-        }
-
-        // Nothing was queued, stored or marked as done on the caller's behalf.
-        let connection = Connection::open(&path).unwrap();
-        let jobs: i64 = connection
-            .query_row("SELECT count(*) FROM native_operation_job", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(0, jobs);
-        let records: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM native_offline_record
-                 WHERE resource NOT IN ('accounts', 'credit-cards', 'transactions')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(0, records);
-        let transaction = call(
-            fortuna_api_transactions_by_id_get,
-            &serde_json::json!({"token": token, "route": {"id": transaction_id}}).to_string(),
-        );
+        // SAFETY: The call returned a live NUL-terminated response pointer.
+        let body = unsafe { CStr::from_ptr(output) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        // SAFETY: `output` came from this library and is released once here.
+        unsafe { fortuna_string_free(output) };
+        let response = Response { status, body };
+        assert_eq!(FORTUNA_STATUS_NOT_IMPLEMENTED, response.status);
         assert_eq!(
-            Value::Bool(false),
-            body_of(&transaction)["data"]["isReconciled"]
+            serde_json::json!({"data": null, "messages": [], "success": false,
+                "errors": ["POST /api/imports/pdf is not available offline. The example reason."]}),
+            {
+                let mut body = body_of(&response);
+                body.as_object_mut().unwrap().remove("timestamp");
+                body
+            }
         );
-        stop();
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
     }
 
@@ -3445,7 +3575,8 @@ mod tests {
         let updated = call(
             fortuna_api_transactions_by_id_put,
             &serde_json::json!({"token": token, "route": {"id": first_market},
-                "body": {"counterparty": "Feira"}})
+                "body": {"direction": 1, "amount": "1", "occurredOn": "2026-03-01",
+                    "categoryId": food, "counterparty": "Feira"}})
             .to_string(),
         );
         assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
@@ -3454,7 +3585,8 @@ mod tests {
         let cleared = call(
             fortuna_api_transactions_by_id_put,
             &serde_json::json!({"token": token, "route": {"id": first_market},
-                "body": {"counterparty": " "}})
+                "body": {"direction": 1, "amount": "1", "occurredOn": "2026-03-01",
+                    "categoryId": food, "counterparty": " "}})
             .to_string(),
         );
         assert_eq!(FORTUNA_STATUS_OK, cleared.status, "{}", cleared.body);
@@ -3565,5 +3697,7280 @@ mod tests {
             );
         }
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+    }
+    #[test]
+    fn given_live_records_when_restoring_or_hard_deleting_then_409_says_they_must_be_soft_deleted()
+    {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account_id = create_account(&token, "0");
+        let category_id = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Food"}),
+        );
+        let transaction_id = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": account_id, "direction": 1,
+                "amount": "1", "occurredOn": "2026-03-01", "categoryId": category_id}),
+        );
+        let route = |id: &str| serde_json::json!({"token": token, "route": {"id": id}}).to_string();
+        let refused = |response: Response, message: &str| {
+            assert_eq!(
+                FORTUNA_STATUS_CONFLICT, response.status,
+                "{}",
+                response.body
+            );
+            assert_eq!(message, body_of(&response)["errors"][0]);
+        };
+
+        // As the HTTP host answers: only a soft-deleted record is restored or erased.
+        refused(
+            call(fortuna_api_accounts_by_id_restore_post, &route(&account_id)),
+            "Financial account must be soft-deleted before it can be restored.",
+        );
+        refused(
+            call(fortuna_api_accounts_by_id_hard_delete, &route(&account_id)),
+            "Financial account must be soft-deleted before permanent deletion.",
+        );
+        refused(
+            call(
+                fortuna_api_categories_by_id_restore_post,
+                &route(&category_id),
+            ),
+            "Only a soft-deleted category can be restored.",
+        );
+        refused(
+            call(
+                fortuna_api_categories_by_id_hard_delete,
+                &route(&category_id),
+            ),
+            "A category must be soft-deleted before it can be permanently deleted.",
+        );
+        refused(
+            call(
+                fortuna_api_transactions_by_id_restore_post,
+                &route(&transaction_id),
+            ),
+            "Transaction must be soft-deleted before it can be restored.",
+        );
+        refused(
+            call(
+                fortuna_api_transactions_by_id_hard_delete,
+                &route(&transaction_id),
+            ),
+            "Transaction must be soft-deleted before permanent deletion.",
+        );
+        // Nothing was changed by a refusal, and a missing record is still not found.
+        assert_eq!(
+            false,
+            transaction_field(&token, &transaction_id, "isDeleted")
+        );
+        assert_eq!(
+            FORTUNA_STATUS_NOT_FOUND,
+            call(
+                fortuna_api_transactions_by_id_restore_post,
+                &route(&Uuid::new_v4().to_string())
+            )
+            .status
+        );
+
+        // Once soft-deleted, both succeed as before.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &route(&transaction_id)
+            )
+            .status
+        );
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_restore_post,
+                &route(&transaction_id)
+            )
+            .status
+        );
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &route(&transaction_id)
+            )
+            .status
+        );
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_hard_delete,
+                &route(&transaction_id)
+            )
+            .status
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn given_invalid_transactions_when_recorded_or_updated_then_400_lists_the_http_validation_errors()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account_id = create_account(&token, "0");
+        let category_id = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Food"}),
+        );
+        let valid = serde_json::json!({"financialAccountId": account_id, "direction": 1,
+            "amount": "1", "occurredOn": "2026-03-01", "categoryId": category_id});
+        let record = |changes: Value| {
+            let mut body = valid.clone();
+            for (name, value) in changes.as_object().unwrap() {
+                // A null leaves the field out: the host binds it to its default.
+                if value.is_null() {
+                    body.as_object_mut().unwrap().remove(name);
+                } else {
+                    body[name] = value.clone();
+                }
+            }
+            call(
+                fortuna_api_transactions_post,
+                &serde_json::json!({"token": token, "body": body}).to_string(),
+            )
+        };
+        let errors = |response: &Response| -> Vec<String> {
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, response.status,
+                "{}",
+                response.body
+            );
+            serde_json::from_value(body_of(response)["errors"].clone()).unwrap()
+        };
+
+        // A value of the wrong shape is refused before any rule, naming the field (#201).
+        for malformed in [
+            serde_json::json!({"amount": "abc"}),
+            serde_json::json!({"amount": true}),
+            serde_json::json!({"occurredOn": "yesterday"}),
+            serde_json::json!({"direction": "out"}),
+            serde_json::json!({"categoryId": "not-a-uuid"}),
+            serde_json::json!({"tags": "food"}),
+        ] {
+            let field = malformed
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            assert_eq!(
+                vec![format!("{field}: The request is invalid.")],
+                errors(&record(malformed))
+            );
+        }
+
+        // Every failing rule is listed, in the HTTP validator's words and order.
+        let tomorrow_but_one = (Utc::now().date_naive() + Duration::days(2)).to_string();
+        assert_eq!(
+            vec![
+                "OccurredOn cannot be more than one day in the future.",
+                "Amount must be greater than zero.",
+                "Direction must be Expense or Earning.",
+                "Exactly one of FinancialAccountId or CreditCardId is required.",
+                "CategoryId is required.",
+                "CurrencyCode must contain three characters.",
+                "Description cannot exceed 500 characters.",
+                "Counterparty cannot exceed 200 characters.",
+                "Tag names cannot be empty.",
+                "OwnerId cannot be supplied; ownership is fixed.",
+            ],
+            errors(&record(serde_json::json!({
+                "occurredOn": tomorrow_but_one, "amount": "-1", "direction": 3,
+                "creditCardId": Uuid::new_v4(), "categoryId": null, "currencyCode": "EURO",
+                "description": "d".repeat(501), "counterparty": format!(" {} ", "c".repeat(201)),
+                "tags": ["  "], "ownerId": Uuid::new_v4()})))
+        );
+        assert_eq!(
+            vec![
+                "OccurredOn is required.",
+                "Amount must contain at most 15 whole and 4 decimal digits."
+            ],
+            errors(&record(
+                serde_json::json!({"occurredOn": null, "amount": "1.00001"})
+            ))
+        );
+        let tags: Vec<String> = (0..51).map(|index| format!("tag {index}")).collect();
+        assert_eq!(
+            vec![
+                "The configured maximum number of tags per transaction was exceeded.",
+                "A transaction can have at most 50 tags.",
+            ],
+            errors(&record(serde_json::json!({"tags": tags})))
+        );
+        assert_eq!(
+            vec!["Amount must contain at most 15 whole and 4 decimal digits."],
+            errors(&record(serde_json::json!({"amount": "1000000000000000"})))
+        );
+        // Tomorrow is still accepted, and the boundary cases record as before.
+        let tomorrow = (Utc::now().date_naive() + Duration::days(1)).to_string();
+        let recorded = record(
+            serde_json::json!({"occurredOn": tomorrow, "amount": "999999999999999.9999",
+            "counterparty": format!(" {} ", "c".repeat(200)), "currencyCode": " brl "}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, recorded.status, "{}", recorded.body);
+        let id = body_of(&recorded)["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // An update is held to the same rules, and nothing it refuses is stored.
+        let update = |body: Value| {
+            call(
+                fortuna_api_transactions_by_id_put,
+                &serde_json::json!({"token": token, "route": {"id": id}, "body": body}).to_string(),
+            )
+        };
+        assert_eq!(
+            vec![
+                "Amount must be greater than zero.",
+                "CategoryId is required."
+            ],
+            errors(&update(serde_json::json!({"direction": 2, "amount": "0",
+                "occurredOn": "2026-03-02"})))
+        );
+        assert_eq!(
+            vec!["amount: The request is invalid."],
+            errors(&update(serde_json::json!({"direction": 2, "amount": "abc",
+                "occurredOn": "2026-03-02", "categoryId": category_id})))
+        );
+        assert_eq!(
+            serde_json::json!("999999999999999.9999"),
+            transaction_field(&token, &id, "amount")
+        );
+        let updated = update(serde_json::json!({"direction": 2, "amount": "2",
+            "occurredOn": "2026-03-02", "categoryId": category_id}));
+        assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn given_counterparty_names_when_creating_or_renaming_then_duplicates_are_reused_or_refused_as_in_http()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let create = |name: Value| {
+            call(
+                fortuna_api_counterparties_post,
+                &serde_json::json!({"token": token, "body": {"name": name}}).to_string(),
+            )
+        };
+        let rename = |id: &str, name: Value| {
+            call(
+                fortuna_api_counterparties_by_id_put,
+                &serde_json::json!({"token": token, "route": {"id": id}, "body": {"name": name}})
+                    .to_string(),
+            )
+        };
+
+        let created = create(serde_json::json!("  Mercado Central "));
+        assert_eq!(FORTUNA_STATUS_CREATED, created.status, "{}", created.body);
+        assert_eq!("Mercado Central", body_of(&created)["data"]["name"]);
+        let market = body_of(&created)["data"]["id"].as_str().unwrap().to_owned();
+
+        // The same name, whatever its case and padding, reuses the live counterparty (#201).
+        let reused = create(serde_json::json!("MERCADO central"));
+        assert_eq!(FORTUNA_STATUS_OK, reused.status, "{}", reused.body);
+        assert_eq!(
+            "The existing counterparty was reused.",
+            body_of(&reused)["messages"][0]
+        );
+        assert_eq!(market, body_of(&reused)["data"]["id"]);
+        assert_eq!("Mercado Central", body_of(&reused)["data"]["name"]);
+
+        // Renaming onto another live counterparty's name is refused; its own name is not.
+        let bakery = create_owned(
+            fortuna_api_counterparties_post,
+            &token,
+            serde_json::json!({"name": "Padaria"}),
+        );
+        let refused = rename(&bakery, serde_json::json!(" mercado CENTRAL"));
+        assert_eq!(FORTUNA_STATUS_CONFLICT, refused.status, "{}", refused.body);
+        assert_eq!(
+            "A live counterparty already uses this name.",
+            body_of(&refused)["errors"][0]
+        );
+        let recased = rename(&market, serde_json::json!("mercado central "));
+        assert_eq!(FORTUNA_STATUS_OK, recased.status, "{}", recased.body);
+        assert_eq!("mercado central", body_of(&recased)["data"]["name"]);
+
+        // Names are required and bounded, as the HTTP validators say.
+        for (name, error) in [
+            (Value::Null, "Name is required."),
+            (serde_json::json!("   "), "Name is required."),
+            (
+                serde_json::json!(format!(" {} ", "n".repeat(201))),
+                "Name must not exceed 200 characters.",
+            ),
+        ] {
+            for response in [create(name.clone()), rename(&bakery, name.clone())] {
+                assert_eq!(
+                    FORTUNA_STATUS_BAD_REQUEST, response.status,
+                    "{}",
+                    response.body
+                );
+                assert_eq!(
+                    vec![error],
+                    body_of(&response)["errors"].as_array().unwrap().clone()
+                );
+            }
+        }
+
+        // A deleted counterparty's name is free again.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_counterparties_by_id_delete,
+                &serde_json::json!({"token": token, "route": {"id": bakery}}).to_string(),
+            )
+            .status
+        );
+        let again = create(serde_json::json!("padaria"));
+        assert_eq!(FORTUNA_STATUS_CREATED, again.status, "{}", again.body);
+        assert_ne!(bakery, body_of(&again)["data"]["id"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn given_named_references_when_transactions_and_rules_are_answered_then_their_names_are_filled()
+    {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account_id = create_account(&token, "0");
+        let card_id = create_owned(
+            fortuna_api_credit_cards_post,
+            &token,
+            serde_json::json!({"name": "Gold card", "currencyCode": "BRL", "creditLimit": "1000",
+                "closingDay": 5, "dueDay": 15}),
+        );
+        let category_id = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Groceries"}),
+        );
+        let names = |data: &Value| {
+            (
+                data["categoryName"].clone(),
+                data["counterpartyName"].clone(),
+                data["financialAccountName"].clone(),
+                data["creditCardName"].clone(),
+            )
+        };
+        let expected = |account: Option<&str>, card: Option<&str>, counterparty: Option<&str>| {
+            (
+                serde_json::json!("Groceries"),
+                serde_json::json!(counterparty),
+                serde_json::json!(account),
+                serde_json::json!(card),
+            )
+        };
+
+        // Recorded: the response names the category and counterparty (#201).
+        let recorded = call(
+            fortuna_api_transactions_post,
+            &serde_json::json!({"token": token, "body": {"financialAccountId": account_id,
+                "direction": 1, "amount": "5", "occurredOn": "2026-03-01",
+                "categoryId": category_id, "counterparty": "Mercado"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, recorded.status, "{}", recorded.body);
+        let data = body_of(&recorded)["data"].clone();
+        assert_eq!(serde_json::json!("Groceries"), data["categoryName"]);
+        assert_eq!(serde_json::json!("Mercado"), data["counterpartyName"]);
+        let on_account = data["id"].as_str().unwrap().to_owned();
+        let on_card = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"creditCardId": card_id, "direction": 1, "amount": "7",
+                "occurredOn": "2026-03-02", "categoryId": category_id}),
+        );
+
+        // Read one by one and listed, each names everything it references.
+        let read = |id: &str| {
+            let response = call(
+                fortuna_api_transactions_by_id_get,
+                &serde_json::json!({"token": token, "route": {"id": id}}).to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+            body_of(&response)["data"].clone()
+        };
+        assert_eq!(
+            expected(Some("Wallet"), None, Some("Mercado")),
+            names(&read(&on_account))
+        );
+        assert_eq!(
+            expected(None, Some("Gold card"), None),
+            names(&read(&on_card))
+        );
+        let listed = call(
+            fortuna_api_transactions_get,
+            &serde_json::json!({"token": token}).to_string(),
+        );
+        let items = body_of(&listed)["data"]["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(2, items.len(), "{}", listed.body);
+        for item in &items {
+            let id = item["id"].as_str().unwrap();
+            assert_eq!(names(&read(id)), names(item));
+        }
+
+        // Updated: the answer carries the names too, and a deleted category keeps its name.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_categories_by_id_delete,
+                &serde_json::json!({"token": token, "route": {"id": category_id}}).to_string(),
+            )
+            .status
+        );
+        let updated = call(
+            fortuna_api_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": on_account}, "body": {
+                "direction": 1, "amount": "6", "occurredOn": "2026-03-01",
+                "categoryId": category_id, "counterparty": "Feira"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
+        assert_eq!(
+            expected(Some("Wallet"), None, Some("Feira")),
+            names(&body_of(&updated)["data"])
+        );
+
+        // A recurring rule names its counterparty when defined, read and listed.
+        let defined = call(
+            fortuna_api_recurring_transactions_post,
+            &serde_json::json!({"token": token, "body": {"financialAccountId": account_id,
+                "direction": 1, "amount": "5", "categoryId": category_id,
+                "counterparty": "Padaria", "frequency": 3, "startsOn": "2026-03-01"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, defined.status, "{}", defined.body);
+        assert_eq!("Padaria", body_of(&defined)["data"]["counterpartyName"]);
+        let rule_id = body_of(&defined)["data"]["id"].as_str().unwrap().to_owned();
+        let rule = call(
+            fortuna_api_recurring_transactions_by_id_get,
+            &serde_json::json!({"token": token, "route": {"id": rule_id}}).to_string(),
+        );
+        assert_eq!("Padaria", body_of(&rule)["data"]["counterpartyName"]);
+        let rules = call(
+            fortuna_api_recurring_transactions_get,
+            &serde_json::json!({"token": token}).to_string(),
+        );
+        assert_eq!(
+            "Padaria",
+            body_of(&rules)["data"][0]["counterpartyName"],
+            "{}",
+            rules.body
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn given_recurring_rules_when_answered_then_next_occurrences_follow_the_http_schedule() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account_id = create_account(&token, "0");
+        let category_id = test_category(&token);
+        let define = |frequency: i64, starts_on: &str, ends_on: Option<&str>| {
+            let defined = call(
+                fortuna_api_recurring_transactions_post,
+                &serde_json::json!({"token": token, "body": {"financialAccountId": account_id,
+                    "direction": 1, "amount": "5", "categoryId": category_id,
+                    "frequency": frequency, "startsOn": starts_on, "endsOn": ends_on}})
+                .to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, defined.status, "{}", defined.body);
+            body_of(&defined)["data"].clone()
+        };
+        let dates = |rule: &Value| -> Vec<String> {
+            serde_json::from_value(rule["nextOccurrences"].clone()).unwrap()
+        };
+
+        // Monthly from the 31st: each date counts from the start, clamped to the month's end,
+        // and none falls after the end (#201).
+        let monthly = define(2, "2030-01-31", Some("2030-04-30"));
+        assert_eq!(
+            vec!["2030-01-31", "2030-02-28", "2030-03-31", "2030-04-30"],
+            dates(&monthly)
+        );
+        assert_eq!(
+            vec![
+                "2030-01-31",
+                "2031-01-31",
+                "2032-01-31",
+                "2033-01-31",
+                "2034-01-31"
+            ],
+            dates(&define(4, "2030-01-31", None))
+        );
+        assert_eq!(
+            vec!["2030-01-31", "2030-04-30", "2030-07-31"],
+            dates(&define(3, "2030-01-31", Some("2030-08-01")))
+        );
+
+        // Started in the past: five dates from today on, a week apart and on the schedule.
+        let weekly = define(1, "2026-01-01", None);
+        let today = Utc::now().date_naive();
+        let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let next: Vec<NaiveDate> = dates(&weekly)
+            .iter()
+            .map(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap())
+            .collect();
+        assert_eq!(5, next.len());
+        assert!(next[0] >= today && next[0] < today + Duration::days(7));
+        for date in &next {
+            assert_eq!(0, (*date - start).num_days() % 7);
+        }
+        assert!(
+            next.windows(2)
+                .all(|pair| (pair[1] - pair[0]).num_days() == 7)
+        );
+
+        // Ended in the past: nothing is due.
+        assert!(dates(&define(2, "2026-01-01", Some("2026-02-01"))).is_empty());
+
+        // Read, listed and updated, a rule answers the same dates.
+        let id = monthly["id"].as_str().unwrap().to_owned();
+        let read = call(
+            fortuna_api_recurring_transactions_by_id_get,
+            &serde_json::json!({"token": token, "route": {"id": id}}).to_string(),
+        );
+        assert_eq!(dates(&monthly), dates(&body_of(&read)["data"]));
+        let listed = call(
+            fortuna_api_recurring_transactions_get,
+            &serde_json::json!({"token": token}).to_string(),
+        );
+        let listed_monthly = body_of(&listed)["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["id"] == monthly["id"])
+            .cloned()
+            .unwrap();
+        assert_eq!(dates(&monthly), dates(&listed_monthly));
+        let updated = call(
+            fortuna_api_recurring_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": id}, "body": {
+                "direction": 1, "amount": "6", "categoryId": category_id, "frequency": 2,
+                "startsOn": "2030-01-31", "endsOn": "2030-02-28"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
+        assert_eq!(
+            vec!["2030-01-31", "2030-02-28"],
+            dates(&body_of(&updated)["data"])
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn given_personal_archives_in_progress_when_shutting_down_then_shutdown_waits_for_them() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let category_id = test_category(&token);
+        let account_id = create_account(&token, "0");
+        for day in 1..=28 {
+            create_owned(
+                fortuna_api_transactions_post,
+                &token,
+                serde_json::json!({"financialAccountId": account_id, "direction": 1,
+                    "amount": "1", "occurredOn": format!("2026-02-{day:02}"),
+                    "categoryId": category_id, "description": "x".repeat(500)}),
+            );
+        }
+        for _ in 0..4 {
+            let queued = call(
+                fortuna_api_me_data_export_post,
+                &serde_json::json!({"token": token}).to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_ACCEPTED, queued.status, "{}", queued.body);
+        }
+
+        // Shutdown returns only once every archive it started is written (#201).
+        assert_eq!(FORTUNA_STATUS_OK, call(fortuna_shutdown, "{}").status);
+        let connection = Connection::open(&path).unwrap();
+        let unfinished: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM native_operation_job WHERE status NOT IN (3, 4)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(0, unfinished);
+        drop(connection);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(single_connection)]
+    #[test]
+    fn given_single_connection_mode_when_a_personal_archive_is_queued_then_it_is_complete_when_first_polled()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+
+        let queued = call(
+            fortuna_api_me_data_export_post,
+            &serde_json::json!({"token": token}).to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_ACCEPTED, queued.status, "{}", queued.body);
+        let job_id = body_of(&queued)["data"]["jobId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let polled = call(
+            fortuna_api_me_data_export_by_job_id_get,
+            &serde_json::json!({"token": token, "route": {"jobId": job_id}}).to_string(),
+        );
+
+        // The job ran inline, on the one connection, before the request returned.
+        assert_eq!(3, body_of(&polled)["data"]["status"], "{}", polled.body);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_transactions_when_searched_then_filters_sorting_and_totals_follow_http() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let wallet = create_account(&token, "0");
+        let dollars = create_owned(
+            fortuna_api_accounts_post,
+            &token,
+            serde_json::json!({"name": "Dollars", "accountType": 1, "currencyCode": "USD",
+                "openingBalance": "0"}),
+        );
+        let food = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Food"}),
+        );
+        let fun = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Fun"}),
+        );
+        let record = |account: &str,
+                      direction: i64,
+                      amount: &str,
+                      on: &str,
+                      category: &str,
+                      description: &str,
+                      counterparty: Option<&str>| {
+            create_owned(
+                fortuna_api_transactions_post,
+                &token,
+                serde_json::json!({"financialAccountId": account, "direction": direction,
+                    "amount": amount, "occurredOn": on, "categoryId": category,
+                    "description": description, "counterparty": counterparty}),
+            )
+        };
+        let market = record(
+            &wallet,
+            1,
+            "10.00",
+            "2026-03-01",
+            &food,
+            "Weekly MARKET",
+            Some("Mercado"),
+        );
+        let salary = record(&wallet, 2, "100", "2026-03-05", &fun, "Salary", None);
+        let coffee = record(&dollars, 1, "5", "2026-03-03", &food, "Coffee", None);
+        let removed = record(&wallet, 1, "1", "2026-02-01", &food, "Removed", None);
+        let route = |id: &str| serde_json::json!({"token": token, "route": {"id": id}}).to_string();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_transactions_by_id_delete, &route(&removed)).status
+        );
+        let tag = create_owned(
+            fortuna_api_tags_post,
+            &token,
+            serde_json::json!({"name": "Weekly"}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_tags_by_tag_id_post,
+                &serde_json::json!({"token": token, "route": {"id": market, "tagId": tag}})
+                    .to_string(),
+            )
+            .status
+        );
+        let mercado = transaction_field(&token, &market, "counterpartyId");
+
+        let search = |query: Value| {
+            call(
+                fortuna_api_transactions_get,
+                &serde_json::json!({"token": token, "query": query}).to_string(),
+            )
+        };
+        let ids = |response: &Response| -> Vec<String> {
+            assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+            body_of(response)["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        // No filter: the live transactions, latest first (#201).
+        let all = search(serde_json::json!({}));
+        assert_eq!(
+            vec![&salary, &coffee, &market],
+            ids(&all).iter().collect::<Vec<_>>()
+        );
+        assert_eq!(3, body_of(&all)["data"]["totalItems"]);
+        // Each filter narrows as the HTTP store's does.
+        for (query, expected) in [
+            (
+                serde_json::json!({"From": "2026-03-02", "To": "2026-03-04"}),
+                vec![&coffee],
+            ),
+            (
+                serde_json::json!({"FinancialAccountId": dollars}),
+                vec![&coffee],
+            ),
+            (serde_json::json!({"CategoryId": fun}), vec![&salary]),
+            (serde_json::json!({"TagId": tag}), vec![&market]),
+            (
+                serde_json::json!({"CounterpartyId": mercado}),
+                vec![&market],
+            ),
+            (serde_json::json!({"Direction": 2}), vec![&salary]),
+            (
+                serde_json::json!({"MinimumAmount": "5", "MaximumAmount": "10"}),
+                vec![&coffee, &market],
+            ),
+            (serde_json::json!({"Text": "  market "}), vec![&market]),
+            (serde_json::json!({"DeletedOnly": "true"}), vec![&removed]),
+            (
+                serde_json::json!({"IncludeDeleted": true}),
+                vec![&salary, &coffee, &market, &removed],
+            ),
+            (
+                serde_json::json!({"SortBy": "amount", "Descending": "false"}),
+                vec![&coffee, &market, &salary],
+            ),
+            (
+                serde_json::json!({"SortBy": "Category", "Descending": false}),
+                vec![&coffee, &market, &salary],
+            ),
+            (
+                serde_json::json!({"PageSize": 2, "PageNumber": 2}),
+                vec![&market],
+            ),
+        ] {
+            let response = search(query.clone());
+            let found = ids(&response);
+            let mut found: Vec<&String> = found.iter().collect();
+            let mut expected = expected;
+            if query.get("SortBy") == Some(&serde_json::json!("Category")) {
+                // Food holds two: only the category order is the HTTP host's to keep.
+                found[..2].sort();
+                expected[..2].sort();
+            }
+            assert_eq!(expected, found, "{query}");
+        }
+
+        // Totals: each currency's live expenses and earnings, and the display figure only once
+        // every currency converts.
+        let totals = body_of(&all)["data"]["totals"].clone();
+        assert_eq!("BRL", totals["displayCurrencyCode"]);
+        assert_eq!(false, totals["isFullyConverted"]);
+        assert_eq!(
+            serde_json::json!([{"baseCurrencyCode": "USD", "quoteCurrencyCode": "BRL"}]),
+            totals["missingRates"]
+        );
+        assert_eq!(Value::Null, totals["displayExpense"]);
+        let brl = &totals["byCurrency"][0];
+        assert_eq!(
+            ("BRL", "10", "100", "90", "10", "100", "90"),
+            (
+                brl["currencyCode"].as_str().unwrap(),
+                brl["expense"].as_str().unwrap(),
+                brl["earning"].as_str().unwrap(),
+                brl["net"].as_str().unwrap(),
+                brl["displayExpense"].as_str().unwrap(),
+                brl["displayEarning"].as_str().unwrap(),
+                brl["displayNet"].as_str().unwrap(),
+            )
+        );
+        let usd = &totals["byCurrency"][1];
+        assert_eq!("USD", usd["currencyCode"]);
+        assert_eq!("5", usd["expense"]);
+        assert_eq!(Value::Null, usd["displayExpense"]);
+        assert_eq!(
+            "No exchange rate has ever been stored for this currency pair.",
+            usd["unconvertedReason"]
+        );
+        assert_eq!(
+            vec![
+                "Transactions retrieved successfully.",
+                "Figure returned with unconverted currency groups."
+            ],
+            body_of(&all)["messages"].as_array().unwrap().clone()
+        );
+
+        let rate = call(
+            fortuna_api_exchange_rates_post,
+            &serde_json::json!({"token": token, "body": {"baseCurrencyCode": "USD",
+                "quoteCurrencyCode": "BRL", "rate": "5.12345", "rateDate": "2026-03-01"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, rate.status, "{}", rate.body);
+        let converted = search(serde_json::json!({"FigureDate": "2026-03-10"}));
+        let totals = body_of(&converted)["data"]["totals"].clone();
+        assert_eq!(true, totals["isFullyConverted"], "{}", converted.body);
+        assert_eq!(serde_json::json!([]), totals["missingRates"]);
+        // 5 USD at 5.12345 is 25.61725, rounded to BRL's cents only in the totals.
+        assert_eq!("35.62", totals["displayExpense"]);
+        assert_eq!("100", totals["displayEarning"]);
+        assert_eq!("64.38", totals["displayNet"]);
+        assert_eq!("25.62", totals["byCurrency"][1]["displayExpense"]);
+        assert_eq!("5.12345", totals["byCurrency"][1]["appliedRate"]);
+        assert_eq!("2026-03-01", totals["byCurrency"][1]["rateDate"]);
+        assert_eq!(
+            vec!["Transactions retrieved successfully."],
+            body_of(&converted)["messages"].as_array().unwrap().clone()
+        );
+        // Before the rate's date nothing converts; in the display currency USD everything does.
+        let early = search(serde_json::json!({"FigureDate": "2026-02-28"}));
+        assert_eq!(false, body_of(&early)["data"]["totals"]["isFullyConverted"]);
+        let in_dollars = search(serde_json::json!({"DisplayCurrencyCode": " usd ",
+            "FinancialAccountId": dollars}));
+        assert_eq!(
+            "USD",
+            body_of(&in_dollars)["data"]["totals"]["displayCurrencyCode"]
+        );
+        assert_eq!(
+            "5",
+            body_of(&in_dollars)["data"]["totals"]["displayExpense"]
+        );
+
+        // A transaction whose category is deleted is hidden with it, and left out of totals.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_categories_by_id_delete, &route(&fun)).status
+        );
+        let without_fun = search(serde_json::json!({}));
+        assert_eq!(
+            vec![&coffee, &market],
+            ids(&without_fun).iter().collect::<Vec<_>>()
+        );
+        let with_deleted = search(serde_json::json!({"IncludeDeleted": true}));
+        assert_eq!(4, ids(&with_deleted).len());
+        assert_eq!(
+            "0",
+            body_of(&with_deleted)["data"]["totals"]["byCurrency"][0]["earning"]
+        );
+
+        // Invalid searches are refused with the HTTP validator's messages, in its order.
+        for (query, errors) in [
+            (
+                serde_json::json!({"From": "2026-03-02", "To": "2026-03-01", "SortBy": "Nope"}),
+                vec!["From cannot be later than To.", "SortBy is not supported."],
+            ),
+            (
+                serde_json::json!({"MinimumAmount": "-1", "MaximumAmount": "-2"}),
+                vec![
+                    "MinimumAmount cannot be negative.",
+                    "MaximumAmount cannot be negative.",
+                    "MinimumAmount cannot be greater than MaximumAmount.",
+                ],
+            ),
+            (
+                serde_json::json!({"MinimumAmount": "1.00001", "CategoryId": Uuid::nil()}),
+                vec![
+                    "CategoryId cannot be empty.",
+                    "Amount must contain at most 15 whole and 4 decimal digits.",
+                ],
+            ),
+            (
+                serde_json::json!({"Text": "t".repeat(501), "DisplayCurrencyCode": "EURO",
+                    "Direction": 3, "PageNumber": 0}),
+                vec![
+                    "PageNumber must be at least 1.",
+                    "Direction must be Expense or Earning.",
+                    "Text cannot exceed 500 characters.",
+                    "DisplayCurrencyCode must contain three characters.",
+                ],
+            ),
+            (
+                serde_json::json!({"From": "yesterday"}),
+                vec!["From: The request is invalid."],
+            ),
+            (
+                serde_json::json!({"DisplayCurrencyCode": "XYZ"}),
+                vec!["CurrencyCode is not supported."],
+            ),
+        ] {
+            let response = search(query.clone());
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, response.status,
+                "{query}: {}",
+                response.body
+            );
+            assert_eq!(
+                errors,
+                body_of(&response)["errors"].as_array().unwrap().clone(),
+                "{query}"
+            );
+        }
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Transfers (UC-34, UC-35, #200).
+
+    fn routed(token: &str, id: &str) -> String {
+        serde_json::json!({"token": token, "route": {"id": id}}).to_string()
+    }
+
+    fn record_transfer(token: &str, body: Value) -> Response {
+        call(
+            fortuna_api_transfers_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        )
+    }
+
+    fn balance_of(token: &str, account: &str) -> String {
+        let response = call(
+            fortuna_api_accounts_by_id_balance_get,
+            &serde_json::json!({"token": token, "route": {"id": account},
+                "query": {"asOf": "2026-12-31"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        body_of(&response)["data"]["balance"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn transfer_of(token: &str, id: &str, include_deleted: bool) -> Response {
+        call(
+            fortuna_api_transfers_by_id_get,
+            &serde_json::json!({"token": token, "route": {"id": id},
+                "query": {"includeDeleted": include_deleted}})
+            .to_string(),
+        )
+    }
+
+    fn transaction_of(token: &str, id: &str) -> Value {
+        let response = call(
+            fortuna_api_transactions_by_id_get,
+            &serde_json::json!({"token": token, "route": {"id": id},
+                "query": {"includeDeleted": true}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        body_of(&response)["data"].clone()
+    }
+
+    #[test]
+    fn given_two_accounts_when_a_transfer_is_recorded_then_both_legs_move_the_balances_and_stay_out_of_totals()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let origin = create_account(&token, "100");
+        let destination = create_account(&token, "5");
+        let groceries = test_category(&token);
+        create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": origin, "direction": 1, "amount": "10",
+                "occurredOn": "2026-03-01", "categoryId": groceries}),
+        );
+
+        let recorded = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": origin,
+                "destinationFinancialAccountId": destination, "amount": "30.50",
+                "occurredOn": "2026-03-02"}),
+        );
+
+        assert_eq!(FORTUNA_STATUS_CREATED, recorded.status, "{}", recorded.body);
+        let body = body_of(&recorded);
+        assert_eq!("Transfer recorded successfully.", body["messages"][0]);
+        let data = &body["data"];
+        assert_eq!(origin, data["originFinancialAccountId"]);
+        assert_eq!(destination, data["destinationFinancialAccountId"]);
+        assert_eq!(Value::Null, data["destinationStatementId"]);
+        // Exact decimals, published normalized as the core publishes every amount.
+        assert_eq!("30.5", data["outboundAmount"]);
+        assert_eq!("30.5", data["inboundAmount"]);
+        assert_eq!("BRL", data["outboundCurrencyCode"]);
+        assert_eq!("BRL", data["inboundCurrencyCode"]);
+        assert_eq!(Value::Null, data["appliedRate"]);
+        assert_eq!("2026-03-02", data["occurredOn"]);
+
+        let outbound = transaction_of(&token, data["outboundTransactionId"].as_str().unwrap());
+        assert_eq!(1, outbound["direction"]);
+        assert_eq!(Value::Bool(true), outbound["isTransfer"]);
+        assert_eq!("Transfers", outbound["categoryName"]);
+        assert_eq!(origin, outbound["financialAccountId"]);
+        let inbound = transaction_of(&token, data["inboundTransactionId"].as_str().unwrap());
+        assert_eq!(2, inbound["direction"]);
+        assert_eq!(Value::Bool(true), inbound["isTransfer"]);
+        assert_eq!(destination, inbound["financialAccountId"]);
+        assert_eq!(outbound["categoryId"], inbound["categoryId"]);
+
+        // Both balances move (UC-35 step 3 in reverse) ...
+        assert_eq!("59.5", balance_of(&token, &origin));
+        assert_eq!("35.5", balance_of(&token, &destination));
+        // ... but a transfer is neither income nor expense (UC-34 step 4).
+        let search = call(
+            fortuna_api_transactions_get,
+            &serde_json::json!({"token": token, "query": {}}).to_string(),
+        );
+        let totals = &body_of(&search)["data"]["totals"]["byCurrency"][0];
+        assert_eq!("10", totals["expense"]);
+        assert_eq!("0", totals["earning"]);
+
+        let read = transfer_of(&token, data["id"].as_str().unwrap(), false);
+        assert_eq!(FORTUNA_STATUS_OK, read.status, "{}", read.body);
+        let read = body_of(&read);
+        assert_eq!("Transfer retrieved successfully.", read["messages"][0]);
+        assert_eq!(
+            data["outboundTransactionId"],
+            read["data"]["outboundTransactionId"]
+        );
+        assert_eq!(
+            data["inboundTransactionId"],
+            read["data"]["inboundTransactionId"]
+        );
+        assert_eq!(destination, read["data"]["destinationFinancialAccountId"]);
+        assert_eq!(Value::Bool(false), read["data"]["isDeleted"]);
+        assert_eq!(Value::Bool(false), read["data"]["inboundIsDeleted"]);
+
+        // A second transfer reuses the Transfers category instead of making another.
+        let again = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": destination,
+                "destinationFinancialAccountId": origin, "amount": "1",
+                "occurredOn": "2026-03-03"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, again.status, "{}", again.body);
+        let transfers_categories: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM native_offline_record
+                 WHERE resource = 'categories' AND json_extract(body_json, '$.name') = 'Transfers'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(1, transfers_categories);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_accounts_in_different_currencies_when_transferring_then_the_applicable_rate_converts_the_inbound_leg()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let reais = create_account(&token, "0");
+        let dollars = create_owned(
+            fortuna_api_accounts_post,
+            &token,
+            serde_json::json!({"name": "Dollars", "accountType": 1, "currencyCode": "USD",
+                "openingBalance": "0"}),
+        );
+        let body = serde_json::json!({"originFinancialAccountId": reais,
+            "destinationFinancialAccountId": dollars, "amount": "100",
+            "occurredOn": "2026-03-10"});
+
+        // UC-34 AF-04: no rate, no transfer.
+        let refused = record_transfer(&token, body.clone());
+        assert_eq!(FORTUNA_STATUS_CONFLICT, refused.status, "{}", refused.body);
+        assert_eq!(
+            "No exchange rate is available for the transfer date.",
+            body_of(&refused)["errors"][0]
+        );
+        let connection = Connection::open(&path).unwrap();
+        let stored = |resource: &str| -> i64 {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM native_offline_record WHERE resource = ?1",
+                    [resource],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(0, stored("transfers"));
+        assert_eq!(0, stored("transactions"));
+
+        for (rate, date) in [
+            ("0.1", "2026-03-01"),
+            ("0.19", "2026-03-09"),
+            ("0.5", "2026-03-11"),
+        ] {
+            let response = call(
+                fortuna_api_exchange_rates_post,
+                &serde_json::json!({"token": token, "body": {"baseCurrencyCode": "BRL",
+                    "quoteCurrencyCode": "USD", "rate": rate, "rateDate": date}})
+                .to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, response.status, "{}", response.body);
+        }
+
+        // UC-34 AF-03: the latest rate on or before the date, rounded to the destination's cents.
+        let recorded = record_transfer(&token, body);
+        assert_eq!(FORTUNA_STATUS_CREATED, recorded.status, "{}", recorded.body);
+        let data = &body_of(&recorded)["data"];
+        assert_eq!("100", data["outboundAmount"]);
+        assert_eq!("BRL", data["outboundCurrencyCode"]);
+        assert_eq!("19", data["inboundAmount"]);
+        assert_eq!("USD", data["inboundCurrencyCode"]);
+        assert_eq!("0.19", data["appliedRate"]);
+        assert_eq!("2026-03-09", data["rateDate"]);
+        let inbound = transaction_of(&token, data["inboundTransactionId"].as_str().unwrap());
+        assert_eq!("USD", inbound["currencyCode"]);
+        assert_eq!("100", inbound["originalAmount"]);
+        assert_eq!("BRL", inbound["originalCurrencyCode"]);
+        assert_eq!("0.19", inbound["appliedRate"]);
+        assert_eq!("2026-03-09", inbound["rateDate"]);
+
+        // A conversion that rounds to nothing is refused.
+        let tiny = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": reais,
+                "destinationFinancialAccountId": dollars, "amount": "0.01",
+                "occurredOn": "2026-03-01"}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, tiny.status, "{}", tiny.body);
+        assert_eq!(
+            "The converted amount is too small for the destination currency.",
+            body_of(&tiny)["errors"][0]
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_an_invalid_transfer_when_recorded_then_the_http_validation_messages_and_statuses_apply()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = create_account(&token, "0");
+        let other = create_account(&token, "0");
+
+        let empty = record_transfer(&token, serde_json::json!({}));
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, empty.status, "{}", empty.body);
+        assert_eq!(
+            serde_json::json!([
+                "OriginFinancialAccountId is required.",
+                "Exactly one of DestinationFinancialAccountId or DestinationStatementId is required.",
+                "Amount must be greater than zero.",
+                "OccurredOn is required."
+            ]),
+            body_of(&empty)["errors"]
+        );
+
+        let invalid = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": account,
+                "destinationFinancialAccountId": account, "amount": "1.00001",
+                "occurredOn": "2099-01-01", "ownerId": Uuid::new_v4()}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, invalid.status,
+            "{}",
+            invalid.body
+        );
+        assert_eq!(
+            serde_json::json!([
+                "Origin and destination financial accounts must be different.",
+                "Amount must contain at most 15 whole and 4 decimal digits.",
+                "OccurredOn cannot be more than one day in the future.",
+                "OwnerId cannot be supplied; ownership is fixed."
+            ]),
+            body_of(&invalid)["errors"]
+        );
+
+        let malformed = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": "nope",
+                "destinationFinancialAccountId": other, "amount": "abc",
+                "occurredOn": "2026-03-01"}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, malformed.status,
+            "{}",
+            malformed.body
+        );
+
+        let both = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": account,
+                "destinationFinancialAccountId": other,
+                "destinationStatementId": Uuid::new_v4(), "amount": "1",
+                "occurredOn": "2026-03-01"}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, both.status, "{}", both.body);
+
+        // UC-34 AF-02: an account that is not the owner's, or is deleted, is not found.
+        let unknown = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": account,
+                "destinationFinancialAccountId": Uuid::new_v4(), "amount": "1",
+                "occurredOn": "2026-03-01"}),
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status, "{}", unknown.body);
+        assert_eq!(
+            "Destination financial account not found.",
+            body_of(&unknown)["errors"][0]
+        );
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_accounts_by_id_delete, &routed(&token, &other)).status
+        );
+        let deleted_origin = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": other,
+                "destinationFinancialAccountId": account, "amount": "1",
+                "occurredOn": "2026-03-01"}),
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, deleted_origin.status);
+        assert_eq!(
+            "Origin financial account not found.",
+            body_of(&deleted_origin)["errors"][0]
+        );
+
+        // A statement that is not the owner's is not found either.
+        let statement = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": account,
+                "destinationStatementId": Uuid::new_v4(), "amount": "1",
+                "occurredOn": "2026-03-01"}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_NOT_FOUND, statement.status,
+            "{}",
+            statement.body
+        );
+        assert_eq!(
+            "Credit card statement not found.",
+            body_of(&statement)["errors"][0]
+        );
+
+        let connection = Connection::open(&path).unwrap();
+        let transfers: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM native_offline_record WHERE resource IN ('transfers', 'transactions')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(0, transfers);
+        assert_eq!(
+            FORTUNA_STATUS_NOT_FOUND,
+            transfer_of(&token, &Uuid::new_v4().to_string(), true).status
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_transfer_when_deleted_and_restored_then_both_legs_follow_together() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let origin = create_account(&token, "100");
+        let destination = create_account(&token, "0");
+        let recorded = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": origin,
+                "destinationFinancialAccountId": destination, "amount": "40",
+                "occurredOn": "2026-03-02"}),
+        );
+        let data = body_of(&recorded)["data"].clone();
+        let id = data["id"].as_str().unwrap();
+        let outbound = data["outboundTransactionId"].as_str().unwrap();
+        let inbound = data["inboundTransactionId"].as_str().unwrap();
+
+        let restore_live = call(
+            fortuna_api_transfers_by_id_restore_post,
+            &routed(&token, id),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_CONFLICT, restore_live.status,
+            "{}",
+            restore_live.body
+        );
+        assert_eq!(
+            "Transfer must be soft-deleted before it can be restored.",
+            body_of(&restore_live)["errors"][0]
+        );
+
+        let deleted = call(fortuna_api_transfers_by_id_delete, &routed(&token, id));
+        assert_eq!(FORTUNA_STATUS_OK, deleted.status, "{}", deleted.body);
+        let deleted = body_of(&deleted);
+        assert_eq!("Transfer deleted successfully.", deleted["messages"][0]);
+        assert_eq!(serde_json::json!({"id": id}), deleted["data"]);
+        assert_eq!(
+            FORTUNA_STATUS_NOT_FOUND,
+            transfer_of(&token, id, false).status
+        );
+        let read = body_of(&transfer_of(&token, id, true));
+        assert_eq!(Value::Bool(true), read["data"]["isDeleted"]);
+        assert_eq!(Value::Bool(true), read["data"]["outboundIsDeleted"]);
+        assert_eq!(Value::Bool(true), read["data"]["inboundIsDeleted"]);
+        assert_eq!(
+            Value::Bool(true),
+            transaction_of(&token, outbound)["isDeleted"]
+        );
+        assert_eq!(
+            Value::Bool(true),
+            transaction_of(&token, inbound)["isDeleted"]
+        );
+        assert_eq!("100", balance_of(&token, &origin));
+        assert_eq!("0", balance_of(&token, &destination));
+
+        let restored = call(
+            fortuna_api_transfers_by_id_restore_post,
+            &routed(&token, id),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, restored.status, "{}", restored.body);
+        assert_eq!(
+            "Transfer restored successfully.",
+            body_of(&restored)["messages"][0]
+        );
+        let read = body_of(&transfer_of(&token, id, false));
+        assert_eq!(Value::Bool(false), read["data"]["isDeleted"]);
+        assert_eq!(
+            Value::Bool(false),
+            transaction_of(&token, outbound)["isDeleted"]
+        );
+        assert_eq!(
+            Value::Bool(false),
+            transaction_of(&token, inbound)["isDeleted"]
+        );
+        assert_eq!("60", balance_of(&token, &origin));
+
+        let missing = call(
+            fortuna_api_transfers_by_id_delete,
+            &routed(&token, &Uuid::new_v4().to_string()),
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, missing.status);
+        assert_eq!("Transfer not found.", body_of(&missing)["errors"][0]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_transfer_leg_when_changed_or_deleted_directly_then_the_whole_transfer_follows_http()
+    {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let origin = create_account(&token, "100");
+        let destination = create_account(&token, "0");
+        let recorded = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": origin,
+                "destinationFinancialAccountId": destination, "amount": "40",
+                "occurredOn": "2026-03-02"}),
+        );
+        let data = body_of(&recorded)["data"].clone();
+        let id = data["id"].as_str().unwrap();
+        let outbound = data["outboundTransactionId"].as_str().unwrap();
+        let inbound = data["inboundTransactionId"].as_str().unwrap();
+        let leg = transaction_of(&token, inbound);
+        let update = |changes: Value| {
+            let mut body = serde_json::json!({"amount": leg["amount"], "direction": 2,
+                "occurredOn": "2026-03-02", "categoryId": leg["categoryId"],
+                "description": null, "counterparty": null, "tags": []});
+            for (key, value) in changes.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            call(
+                fortuna_api_transactions_by_id_put,
+                &serde_json::json!({"token": token, "route": {"id": inbound}, "body": body})
+                    .to_string(),
+            )
+        };
+
+        // Only the description, category and tags of a leg may change.
+        for change in [
+            serde_json::json!({"amount": "41"}),
+            serde_json::json!({"direction": 1}),
+            serde_json::json!({"occurredOn": "2026-03-03"}),
+            serde_json::json!({"counterparty": "Someone"}),
+        ] {
+            let refused = update(change.clone());
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                "{change}: {}",
+                refused.body
+            );
+            assert_eq!(
+                "A transfer leg permits changes only to Description, CategoryId, and Tags.",
+                body_of(&refused)["errors"][0]
+            );
+        }
+        let described = update(serde_json::json!({"amount": "40.00", "description": "Savings"}));
+        assert_eq!(FORTUNA_STATUS_OK, described.status, "{}", described.body);
+        assert_eq!("Savings", body_of(&described)["data"]["description"]);
+        assert_eq!(Value::Bool(true), body_of(&described)["data"]["isTransfer"]);
+
+        // UC-35 AF-01: deleting one leg deletes the other and the transfer.
+        let hard_live = call(
+            fortuna_api_transactions_by_id_hard_delete,
+            &routed(&token, outbound),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_CONFLICT, hard_live.status,
+            "{}",
+            hard_live.body
+        );
+        let deleted = call(
+            fortuna_api_transactions_by_id_delete,
+            &routed(&token, inbound),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, deleted.status, "{}", deleted.body);
+        assert_eq!(
+            Value::Bool(true),
+            transaction_of(&token, outbound)["isDeleted"]
+        );
+        assert_eq!(
+            Value::Bool(true),
+            body_of(&transfer_of(&token, id, true))["data"]["isDeleted"]
+        );
+
+        // Restoring one leg restores both, and the transfer.
+        let restored = call(
+            fortuna_api_transactions_by_id_restore_post,
+            &routed(&token, outbound),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, restored.status, "{}", restored.body);
+        assert_eq!(
+            Value::Bool(false),
+            transaction_of(&token, inbound)["isDeleted"]
+        );
+        assert_eq!(FORTUNA_STATUS_OK, transfer_of(&token, id, false).status);
+
+        // UC-35 AF-03: a transfer left half-deleted by an earlier version is deleted whole.
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "UPDATE native_offline_record SET is_deleted = 1,
+                     body_json = json_set(body_json, '$.isDeleted', json('true'))
+                 WHERE public_id = ?1",
+                [inbound],
+            )
+            .unwrap();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_transfers_by_id_delete, &routed(&token, id)).status
+        );
+        assert_eq!(
+            Value::Bool(true),
+            transaction_of(&token, outbound)["isDeleted"]
+        );
+
+        // Erasing a leg for good erases the transfer and both legs.
+        let erased = call(
+            fortuna_api_transactions_by_id_hard_delete,
+            &routed(&token, outbound),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, erased.status, "{}", erased.body);
+        let remaining: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM native_offline_record WHERE resource IN ('transfers', 'transactions')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(0, remaining);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Credit-card statements (UC-20 … UC-23, #200).
+
+    fn create_card(token: &str, currency: &str) -> String {
+        create_owned(
+            fortuna_api_credit_cards_post,
+            token,
+            serde_json::json!({"name": format!("Card {currency}"), "currencyCode": currency,
+                "creditLimit": "5000", "closingDay": 5, "dueDay": 15}),
+        )
+    }
+
+    fn charge(
+        token: &str,
+        card: &str,
+        category: &str,
+        direction: i64,
+        amount: &str,
+        on: &str,
+    ) -> String {
+        create_owned(
+            fortuna_api_transactions_post,
+            token,
+            serde_json::json!({"creditCardId": card, "direction": direction, "amount": amount,
+                "occurredOn": on, "categoryId": category}),
+        )
+    }
+
+    fn statements_of(token: &str, card: &str, query: Value) -> Response {
+        call(
+            fortuna_api_credit_cards_by_id_statements_get,
+            &serde_json::json!({"token": token, "route": {"id": card}, "query": query}).to_string(),
+        )
+    }
+
+    fn statement_of(token: &str, id: &str) -> Value {
+        let response = call(fortuna_api_statements_by_id_get, &routed(token, id));
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        body_of(&response)["data"].clone()
+    }
+
+    fn settle(token: &str, statement: &str, body: Value) -> Response {
+        call(
+            fortuna_api_statements_by_id_settle_post,
+            &serde_json::json!({"token": token, "route": {"id": statement}, "body": body})
+                .to_string(),
+        )
+    }
+
+    #[test]
+    fn given_card_charges_when_recorded_then_each_belongs_to_its_billing_cycle_statement() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let early = charge(&token, &card, &category, 1, "100", "2026-03-01");
+        let refund = charge(&token, &card, &category, 2, "20", "2026-03-02");
+        let later = charge(&token, &card, &category, 1, "7.5", "2026-03-06");
+
+        let early_record = transaction_of(&token, &early);
+        let statement = early_record["statementId"].as_str().unwrap().to_owned();
+        assert_eq!(Value::Bool(false), early_record["isLateArriving"]);
+        assert_eq!(statement, transaction_of(&token, &refund)["statementId"]);
+        let next = transaction_of(&token, &later)["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(statement, next);
+
+        // Newest period first, by default.
+        let listed = statements_of(&token, &card, serde_json::json!({}));
+        assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+        let listed = body_of(&listed);
+        assert_eq!(
+            "Credit card statements listed successfully.",
+            listed["messages"][0]
+        );
+        assert_eq!(2, listed["totalItems"]);
+        assert_eq!(next, listed["data"][0]["id"]);
+        let first = &listed["data"][1];
+        assert_eq!(statement, first["id"]);
+        assert_eq!(card, first["creditCardId"]);
+        assert_eq!("BRL", first["currencyCode"]);
+        assert_eq!("2026-02-06", first["periodStart"]);
+        assert_eq!("2026-03-05", first["periodEnd"]);
+        assert_eq!("2026-03-05", first["closingDate"]);
+        assert_eq!("2026-03-15", first["dueDate"]);
+        assert_eq!("Open", first["status"]);
+        assert_eq!("80", first["purchaseTotal"]);
+        assert_eq!("80", first["amountDue"]);
+        assert_eq!("0", first["previousBalance"]);
+        assert_eq!(Value::Null, first["settlementTransactionId"]);
+        assert_eq!("Expense", first["transactions"][0]["direction"]);
+        assert_eq!("Earning", first["transactions"][1]["direction"]);
+        assert_eq!(refund, first["transactions"][1]["id"]);
+
+        let read = call(
+            fortuna_api_statements_by_id_get,
+            &routed(&token, &statement),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, read.status, "{}", read.body);
+        assert_eq!(
+            "Credit card statement retrieved successfully.",
+            body_of(&read)["messages"][0]
+        );
+
+        // Filtering and sorting as the HTTP list does.
+        let ascending = body_of(&statements_of(
+            &token,
+            &card,
+            serde_json::json!({"SortBy": "periodEnd", "Descending": false}),
+        ));
+        assert_eq!(statement, ascending["data"][0]["id"]);
+        let overlapping = body_of(&statements_of(
+            &token,
+            &card,
+            serde_json::json!({"From": "2026-03-10", "To": "2026-03-31", "Status": "Open"}),
+        ));
+        assert_eq!(1, overlapping["totalItems"]);
+        assert_eq!(next, overlapping["data"][0]["id"]);
+        let invalid = statements_of(
+            &token,
+            &card,
+            serde_json::json!({"PageNumber": 0, "Status": 9, "From": "2026-04-01",
+                "To": "2026-03-01", "SortBy": "nope"}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, invalid.status,
+            "{}",
+            invalid.body
+        );
+        assert_eq!(
+            serde_json::json!([
+                "PageNumber must be at least 1.",
+                "Status must be Open, Closed or Settled.",
+                "From must be on or before To.",
+                "SortBy is not supported."
+            ]),
+            body_of(&invalid)["errors"]
+        );
+        let unknown_card =
+            statements_of(&token, &Uuid::new_v4().to_string(), serde_json::json!({}));
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown_card.status);
+        assert_eq!(
+            "Credit card not found.",
+            body_of(&unknown_card)["errors"][0]
+        );
+        let unknown = call(
+            fortuna_api_statements_by_id_get,
+            &routed(&token, &Uuid::new_v4().to_string()),
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status);
+        assert_eq!(
+            "Credit card statement not found.",
+            body_of(&unknown)["errors"][0]
+        );
+
+        // Moving a charge to another cycle moves it to that cycle's statement.
+        let moved = call(
+            fortuna_api_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": early}, "body": {
+                "amount": "100", "direction": 1, "occurredOn": "2026-03-10",
+                "categoryId": category, "tags": []}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, moved.status, "{}", moved.body);
+        assert_eq!(next, body_of(&moved)["data"]["statementId"]);
+        assert_eq!("-20", statement_of(&token, &statement)["purchaseTotal"]);
+        assert_eq!("107.5", statement_of(&token, &next)["purchaseTotal"]);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(&token, &later)
+            )
+            .status
+        );
+        assert_eq!("100", statement_of(&token, &next)["purchaseTotal"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_closed_statement_when_settled_then_the_rest_carries_over_and_it_is_frozen() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = create_account(&token, "500");
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let purchase = charge(&token, &card, &category, 1, "80", "2026-03-01");
+        charge(&token, &card, &category, 1, "10", "2026-03-06");
+        let statement = transaction_of(&token, &purchase)["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let payment = serde_json::json!({"financialAccountId": account, "amount": "50",
+            "paymentDate": "2026-03-12"});
+
+        let open = settle(&token, &statement, payment.clone());
+        assert_eq!(FORTUNA_STATUS_CONFLICT, open.status, "{}", open.body);
+        assert_eq!(
+            "An open credit card statement must be closed before it can be settled.",
+            body_of(&open)["errors"][0]
+        );
+
+        let closed = call(
+            fortuna_api_statements_by_id_close_post,
+            &routed(&token, &statement),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, closed.status, "{}", closed.body);
+        let closed = body_of(&closed);
+        assert_eq!(
+            "Credit card statement closed successfully.",
+            closed["messages"][0]
+        );
+        assert_eq!("Closed", closed["data"]["status"]);
+        assert_eq!("80", closed["data"]["purchaseTotal"]);
+        assert_eq!("80", closed["data"]["amountDue"]);
+        assert_eq!("2026-03-15", closed["data"]["dueDate"]);
+
+        let invalid = settle(&token, &statement, serde_json::json!({}));
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, invalid.status,
+            "{}",
+            invalid.body
+        );
+        assert_eq!(
+            serde_json::json!([
+                "FinancialAccountId is required.",
+                "Amount must be greater than zero.",
+                "PaymentDate is required."
+            ]),
+            body_of(&invalid)["errors"]
+        );
+
+        let settled = settle(&token, &statement, payment.clone());
+        assert_eq!(FORTUNA_STATUS_OK, settled.status, "{}", settled.body);
+        let settled = body_of(&settled);
+        assert_eq!(
+            "Credit card statement settled successfully.",
+            settled["messages"][0]
+        );
+        let data = &settled["data"];
+        assert_eq!(statement, data["id"]);
+        assert_eq!("Settled", data["status"]);
+        assert_eq!(account, data["financialAccountId"]);
+        assert_eq!("50", data["paymentAmount"]);
+        assert_eq!("BRL", data["paymentCurrencyCode"]);
+        assert_eq!("50", data["appliedAmount"]);
+        assert_eq!("BRL", data["creditCardCurrencyCode"]);
+        assert_eq!("80", data["statementAmountDue"]);
+        assert_eq!("30", data["remainingBalance"]);
+        assert_eq!("0", data["creditAmount"]);
+        assert_eq!("2026-03-12", data["paymentDate"]);
+        let carry = data["carryStatementId"].as_str().unwrap().to_owned();
+
+        // The unpaid rest is the next statement's previous balance.
+        let next = statement_of(&token, &carry);
+        assert_eq!("2026-03-06", next["periodStart"]);
+        assert_eq!("30", next["previousBalance"]);
+        assert_eq!("40", next["amountDue"]);
+        let read = statement_of(&token, &statement);
+        assert_eq!("Settled", read["status"]);
+        assert_eq!(
+            data["inboundTransactionId"],
+            read["settlementTransactionId"]
+        );
+        assert_eq!("450", balance_of(&token, &account));
+        let inbound = transaction_of(&token, data["inboundTransactionId"].as_str().unwrap());
+        assert_eq!(card, inbound["creditCardId"]);
+        assert_eq!(Value::Bool(true), inbound["isTransfer"]);
+        assert_eq!(Value::Null, inbound["statementId"]);
+        let transfer = body_of(&transfer_of(
+            &token,
+            data["transferId"].as_str().unwrap(),
+            false,
+        ));
+        assert_eq!(statement, transfer["data"]["destinationStatementId"]);
+        assert_eq!(card, transfer["data"]["destinationCreditCardId"]);
+        assert_eq!(
+            Value::Null,
+            transfer["data"]["destinationFinancialAccountId"]
+        );
+
+        let again = settle(&token, &statement, payment);
+        assert_eq!(FORTUNA_STATUS_CONFLICT, again.status);
+        assert_eq!(
+            "The credit card statement is already settled.",
+            body_of(&again)["errors"][0]
+        );
+        let reclosed = call(
+            fortuna_api_statements_by_id_close_post,
+            &routed(&token, &statement),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, reclosed.status);
+        assert_eq!(
+            "A settled credit card statement is frozen and cannot be recomputed.",
+            body_of(&reclosed)["errors"][0]
+        );
+
+        // A settled statement's composition is frozen.
+        let frozen = "The transaction belongs to a settled statement whose composition is frozen.";
+        let deleted = call(
+            fortuna_api_transactions_by_id_delete,
+            &routed(&token, &purchase),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, deleted.status, "{}", deleted.body);
+        assert_eq!(frozen, body_of(&deleted)["errors"][0]);
+        let update = |amount: &str, description: &str| {
+            call(
+                fortuna_api_transactions_by_id_put,
+                &serde_json::json!({"token": token, "route": {"id": purchase}, "body": {
+                    "amount": amount, "direction": 1, "occurredOn": "2026-03-01",
+                    "categoryId": category, "description": description, "tags": []}})
+                .to_string(),
+            )
+        };
+        let repriced = update("81", "Groceries");
+        assert_eq!(
+            FORTUNA_STATUS_CONFLICT, repriced.status,
+            "{}",
+            repriced.body
+        );
+        assert_eq!(frozen, body_of(&repriced)["errors"][0]);
+        assert_eq!(FORTUNA_STATUS_OK, update("80", "Groceries").status);
+
+        // A charge that arrives for a settled cycle goes to the next open statement.
+        let late = charge(&token, &card, &category, 1, "5", "2026-03-04");
+        let late = transaction_of(&token, &late);
+        assert_eq!(carry, late["statementId"]);
+        assert_eq!(Value::Bool(true), late["isLateArriving"]);
+
+        // UC-35 AF-02: the payment cannot be deleted while the statement stays settled.
+        let transfer_id = data["transferId"].as_str().unwrap();
+        let refused = call(
+            fortuna_api_transfers_by_id_delete,
+            &routed(&token, transfer_id),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, refused.status, "{}", refused.body);
+        assert_eq!(
+            "The transfer settled a statement whose composition is frozen.",
+            body_of(&refused)["errors"][0]
+        );
+        let leg = call(
+            fortuna_api_transactions_by_id_delete,
+            &routed(&token, data["outboundTransactionId"].as_str().unwrap()),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, leg.status);
+        assert_eq!(frozen, body_of(&leg)["errors"][0]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_transfer_to_a_statement_when_recorded_then_it_pays_the_statement_as_settling_does() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = create_account(&token, "500");
+        let dollars = create_owned(
+            fortuna_api_accounts_post,
+            &token,
+            serde_json::json!({"name": "Dollars", "accountType": 1, "currencyCode": "USD",
+                "openingBalance": "100"}),
+        );
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let purchase = charge(&token, &card, &category, 1, "80", "2026-03-01");
+        let statement = transaction_of(&token, &purchase)["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let pay = |from: &str, amount: &str, to: &str| {
+            record_transfer(
+                &token,
+                serde_json::json!({"originFinancialAccountId": from,
+                    "destinationStatementId": to, "amount": amount,
+                    "occurredOn": "2026-03-12"}),
+            )
+        };
+
+        let open = pay(&account, "80", &statement);
+        assert_eq!(FORTUNA_STATUS_CONFLICT, open.status, "{}", open.body);
+        assert_eq!(
+            "An open credit card statement must be closed before it can be settled.",
+            body_of(&open)["errors"][0]
+        );
+        let unknown = pay(&account, "80", &Uuid::new_v4().to_string());
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status);
+        assert_eq!(
+            "Credit card statement not found.",
+            body_of(&unknown)["errors"][0]
+        );
+
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_statements_by_id_close_post,
+                &routed(&token, &statement)
+            )
+            .status
+        );
+        let no_rate = pay(&dollars, "20", &statement);
+        assert_eq!(FORTUNA_STATUS_CONFLICT, no_rate.status, "{}", no_rate.body);
+        assert_eq!(
+            "No exchange rate is available for the statement payment date.",
+            body_of(&no_rate)["errors"][0]
+        );
+
+        // Paying more than is due leaves a credit and carries nothing.
+        let paid = pay(&account, "100", &statement);
+        assert_eq!(FORTUNA_STATUS_CREATED, paid.status, "{}", paid.body);
+        let paid = body_of(&paid);
+        assert_eq!("Transfer recorded successfully.", paid["messages"][0]);
+        assert_eq!(statement, paid["data"]["destinationStatementId"]);
+        assert_eq!(Value::Null, paid["data"]["destinationFinancialAccountId"]);
+        assert_eq!(account, paid["data"]["originFinancialAccountId"]);
+        assert_eq!("100", paid["data"]["outboundAmount"]);
+        assert_eq!("100", paid["data"]["inboundAmount"]);
+        let read = statement_of(&token, &statement);
+        assert_eq!("Settled", read["status"]);
+        assert_eq!(
+            paid["data"]["inboundTransactionId"],
+            read["settlementTransactionId"]
+        );
+        assert_eq!(
+            1,
+            body_of(&statements_of(&token, &card, serde_json::json!({})))["totalItems"]
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_card_charges_stored_by_an_earlier_version_when_initialized_then_they_are_assigned_once()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let purchase = charge(&token, &card, &category, 1, "12", "2026-03-01");
+        stop();
+        // What earlier versions stored: a card charge with no statement, and no statements.
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "DELETE FROM native_offline_record WHERE resource = 'statements';
+                 UPDATE native_offline_record
+                    SET body_json = json_remove(body_json, '$.statementId', '$.isLateArriving')
+                  WHERE resource = 'transactions';
+                 DELETE FROM native_schema_migration WHERE version = 7;",
+            )
+            .unwrap();
+
+        assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+        let token = token_from(&call(
+            fortuna_api_local_accounts_authenticate_post,
+            r#"{"name":"Local User","secret":"correct-horse-battery-staple"}"#,
+        ));
+        let assigned = transaction_of(&token, &purchase);
+        let statement = assigned["statementId"].as_str().unwrap();
+        assert_eq!("12", statement_of(&token, statement)["purchaseTotal"]);
+        let migrated: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = 7)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(migrated);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Installment plans (UC-36, #200).
+
+    fn record_plan(token: &str, body: Value) -> Response {
+        call(
+            fortuna_api_installment_plans_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        )
+    }
+
+    fn plan_of(token: &str, id: &str, include_deleted: bool) -> Response {
+        call(
+            fortuna_api_installment_plans_by_id_get,
+            &serde_json::json!({"token": token, "route": {"id": id},
+                "query": {"includeDeleted": include_deleted}})
+            .to_string(),
+        )
+    }
+
+    #[test]
+    fn given_a_purchase_when_split_into_installments_then_each_goes_to_the_next_billing_cycle() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+
+        let recorded = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "100", "installmentCount": 3, "purchasedOn": "2026-01-31",
+                "counterparty": "Appliance store"}),
+        );
+
+        assert_eq!(FORTUNA_STATUS_CREATED, recorded.status, "{}", recorded.body);
+        let body = body_of(&recorded);
+        assert_eq!(
+            "Installment plan recorded successfully.",
+            body["messages"][0]
+        );
+        let data = &body["data"];
+        assert_eq!(card, data["creditCardId"]);
+        assert_eq!("100", data["totalAmount"]);
+        assert_eq!(3, data["installmentCount"]);
+        assert_eq!("BRL", data["currencyCode"]);
+        assert_eq!("2026-01-31", data["purchasedOn"]);
+        assert_eq!(Value::Null, data["originalTotalAmount"]);
+        let installments = data["installments"].as_array().unwrap();
+        // The first installment takes the rounding remainder.
+        let amounts: Vec<&str> = installments
+            .iter()
+            .map(|installment| installment["amount"].as_str().unwrap())
+            .collect();
+        assert_eq!(vec!["33.34", "33.33", "33.33"], amounts);
+        let dates: Vec<&str> = installments
+            .iter()
+            .map(|installment| installment["occurredOn"].as_str().unwrap())
+            .collect();
+        // Each one month on, clamped to a short month.
+        assert_eq!(vec!["2026-01-31", "2026-02-28", "2026-03-31"], dates);
+        let statements: std::collections::HashSet<&str> = installments
+            .iter()
+            .map(|installment| installment["statementId"].as_str().unwrap())
+            .collect();
+        assert_eq!(3, statements.len());
+        assert_eq!(1, installments[0]["number"]);
+        assert_eq!(Value::Bool(false), installments[0]["isLateArriving"]);
+
+        let first = transaction_of(&token, installments[0]["transactionId"].as_str().unwrap());
+        assert_eq!(data["id"], first["installmentPlanId"]);
+        assert_eq!(1, first["installmentNumber"]);
+        assert_eq!("Appliance store", first["counterpartyName"]);
+        assert_eq!(1, first["direction"]);
+        assert_eq!(
+            "33.34",
+            statement_of(&token, installments[0]["statementId"].as_str().unwrap())["purchaseTotal"]
+        );
+
+        let read = plan_of(&token, data["id"].as_str().unwrap(), false);
+        assert_eq!(FORTUNA_STATUS_OK, read.status, "{}", read.body);
+        let read = body_of(&read);
+        assert_eq!(
+            "Installment plan retrieved successfully.",
+            read["messages"][0]
+        );
+        assert_eq!(Value::Bool(false), read["data"]["isDeleted"]);
+        assert_eq!(
+            Value::Bool(false),
+            read["data"]["installments"][2]["isDeleted"]
+        );
+
+        // A purchase late in a cycle whose next month is short stays one cycle on: closing on
+        // the 28th, the 30 January purchase closes on 28 February, so the next installment
+        // falls on 1 March rather than 28 February.
+        let late_closing = create_owned(
+            fortuna_api_credit_cards_post,
+            &token,
+            serde_json::json!({"name": "Late closing", "currencyCode": "BRL",
+                "creditLimit": "5000", "closingDay": 28, "dueDay": 10}),
+        );
+        let clamped = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": late_closing, "categoryId": category,
+                "totalAmount": "20", "installmentCount": 2, "purchasedOn": "2026-01-30"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, clamped.status, "{}", clamped.body);
+        assert_eq!(
+            "2026-03-01",
+            body_of(&clamped)["data"]["installments"][1]["occurredOn"]
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_an_installment_plan_request_when_refused_then_the_http_messages_and_statuses_apply() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let plan = |changes: Value| {
+            let mut body = serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "10", "installmentCount": 3, "purchasedOn": "2026-01-10"});
+            for (key, value) in changes.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            record_plan(&token, body)
+        };
+
+        let empty = record_plan(&token, serde_json::json!({}));
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, empty.status, "{}", empty.body);
+        assert_eq!(
+            serde_json::json!([
+                "CreditCardId is required.",
+                "CategoryId is required.",
+                "TotalAmount must be greater than zero.",
+                "InstallmentCount must be at least two.",
+                "PurchasedOn is required."
+            ]),
+            body_of(&empty)["errors"]
+        );
+        let invalid = plan(serde_json::json!({"totalAmount": "1.00001",
+            "purchasedOn": "2099-01-01", "currencyCode": "US",
+            "counterparty": "x".repeat(201), "ownerId": Uuid::new_v4()}));
+        assert_eq!(
+            serde_json::json!([
+                "TotalAmount must contain at most 15 whole and 4 decimal digits.",
+                "PurchasedOn cannot be more than one day in the future.",
+                "CurrencyCode must contain three letters.",
+                "Counterparty cannot exceed 200 characters.",
+                "OwnerId cannot be supplied; ownership is fixed."
+            ]),
+            body_of(&invalid)["errors"]
+        );
+
+        let refusals = [
+            (
+                serde_json::json!({"creditCardId": Uuid::new_v4()}),
+                FORTUNA_STATUS_NOT_FOUND,
+                "Credit card not found.",
+            ),
+            (
+                serde_json::json!({"categoryId": Uuid::new_v4()}),
+                FORTUNA_STATUS_NOT_FOUND,
+                "Category not found.",
+            ),
+            (
+                serde_json::json!({"currencyCode": "XYZ"}),
+                FORTUNA_STATUS_BAD_REQUEST,
+                "Currency is not supported.",
+            ),
+            (
+                serde_json::json!({"currencyCode": "usd"}),
+                FORTUNA_STATUS_CONFLICT,
+                "No exchange rate is available for the purchase date.",
+            ),
+            (
+                serde_json::json!({"totalAmount": "0.02"}),
+                FORTUNA_STATUS_BAD_REQUEST,
+                "The total is too small to create positive installments.",
+            ),
+        ];
+        for (changes, status, error) in refusals {
+            let refused = plan(changes.clone());
+            assert_eq!(status, refused.status, "{changes}: {}", refused.body);
+            assert_eq!(error, body_of(&refused)["errors"][0], "{changes}");
+        }
+        let connection = Connection::open(&path).unwrap();
+        let stored: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM native_offline_record
+                 WHERE resource IN ('installment-plans', 'transactions')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(0, stored);
+
+        // In another currency each installment is converted at the purchase date's rate.
+        let rate = call(
+            fortuna_api_exchange_rates_post,
+            &serde_json::json!({"token": token, "body": {"baseCurrencyCode": "USD",
+                "quoteCurrencyCode": "BRL", "rate": "5", "rateDate": "2026-01-01"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, rate.status, "{}", rate.body);
+        let converted = plan(serde_json::json!({"currencyCode": "USD"}));
+        assert_eq!(
+            FORTUNA_STATUS_CREATED, converted.status,
+            "{}",
+            converted.body
+        );
+        let data = &body_of(&converted)["data"];
+        assert_eq!("50", data["totalAmount"]);
+        assert_eq!("BRL", data["currencyCode"]);
+        assert_eq!("10", data["originalTotalAmount"]);
+        assert_eq!("USD", data["originalCurrencyCode"]);
+        assert_eq!("5", data["appliedRate"]);
+        assert_eq!("2026-01-01", data["rateDate"]);
+        assert_eq!("16.68", data["installments"][0]["amount"]);
+        assert_eq!("3.34", data["installments"][0]["originalAmount"]);
+        assert_eq!("3.33", data["installments"][2]["originalAmount"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_an_installment_plan_when_deleted_or_changed_then_its_installments_follow_together() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = create_account(&token, "1000");
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let recorded = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "90", "installmentCount": 3, "purchasedOn": "2026-01-10"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, recorded.status, "{}", recorded.body);
+        let data = body_of(&recorded)["data"].clone();
+        let id = data["id"].as_str().unwrap();
+        let installment = |index: usize| {
+            data["installments"][index]["transactionId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let first_statement = data["installments"][0]["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let restore_live = call(
+            fortuna_api_installment_plans_by_id_restore_post,
+            &routed(&token, id),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_CONFLICT, restore_live.status,
+            "{}",
+            restore_live.body
+        );
+        assert_eq!(
+            "Installment plan must be soft-deleted before it can be restored.",
+            body_of(&restore_live)["errors"][0]
+        );
+
+        let deleted = call(
+            fortuna_api_installment_plans_by_id_delete,
+            &routed(&token, id),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, deleted.status, "{}", deleted.body);
+        let deleted = body_of(&deleted);
+        assert_eq!(
+            "Installment plan deleted successfully.",
+            deleted["messages"][0]
+        );
+        assert_eq!(serde_json::json!({"id": id}), deleted["data"]);
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, plan_of(&token, id, false).status);
+        let read = body_of(&plan_of(&token, id, true));
+        assert_eq!(Value::Bool(true), read["data"]["isDeleted"]);
+        assert_eq!(
+            Value::Bool(true),
+            read["data"]["installments"][1]["isDeleted"]
+        );
+        assert_eq!("0", statement_of(&token, &first_statement)["purchaseTotal"]);
+
+        let restored = call(
+            fortuna_api_installment_plans_by_id_restore_post,
+            &routed(&token, id),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, restored.status, "{}", restored.body);
+        assert_eq!(
+            "Installment plan restored successfully.",
+            body_of(&restored)["messages"][0]
+        );
+        assert_eq!(
+            Value::Bool(false),
+            transaction_of(&token, &installment(2))["isDeleted"]
+        );
+
+        // An installment keeps its amount, direction and date.
+        let update = |changes: Value| {
+            let mut body = serde_json::json!({"amount": "30", "direction": 1,
+                "occurredOn": data["installments"][1]["occurredOn"], "categoryId": category,
+                "tags": []});
+            for (key, value) in changes.as_object().unwrap() {
+                body[key] = value.clone();
+            }
+            call(
+                fortuna_api_transactions_by_id_put,
+                &serde_json::json!({"token": token, "route": {"id": installment(1)},
+                    "body": body})
+                .to_string(),
+            )
+        };
+        let repriced = update(serde_json::json!({"amount": "31"}));
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, repriced.status,
+            "{}",
+            repriced.body
+        );
+        assert_eq!(
+            "An installment permits changes only to Description, CategoryId, Counterparty, and Tags.",
+            body_of(&repriced)["errors"][0]
+        );
+        for change in [
+            serde_json::json!({"direction": 2}),
+            serde_json::json!({"occurredOn": "2026-02-01"}),
+        ] {
+            let refused = update(change.clone());
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                "{change}: {}",
+                refused.body
+            );
+        }
+        let renamed = update(serde_json::json!({"counterparty": "Store", "description": "TV"}));
+        assert_eq!(FORTUNA_STATUS_OK, renamed.status, "{}", renamed.body);
+        assert_eq!("TV", body_of(&renamed)["data"]["description"]);
+        let kept = transaction_of(&token, &installment(1));
+        assert_eq!(id, kept["installmentPlanId"]);
+        assert_eq!(2, kept["installmentNumber"]);
+
+        // Deleting one installment deletes the plan with all of them.
+        let one = call(
+            fortuna_api_transactions_by_id_delete,
+            &routed(&token, &installment(1)),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, one.status, "{}", one.body);
+        assert_eq!(
+            Value::Bool(true),
+            transaction_of(&token, &installment(0))["isDeleted"]
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, plan_of(&token, id, false).status);
+        let back = call(
+            fortuna_api_transactions_by_id_restore_post,
+            &routed(&token, &installment(2)),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, back.status, "{}", back.body);
+        assert_eq!(FORTUNA_STATUS_OK, plan_of(&token, id, false).status);
+
+        // Once a statement holding an installment is settled, the plan is frozen.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_statements_by_id_close_post,
+                &routed(&token, &first_statement)
+            )
+            .status
+        );
+        let settled = settle(
+            &token,
+            &first_statement,
+            serde_json::json!({"financialAccountId": account, "amount": "30",
+                "paymentDate": "2026-02-10"}),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, settled.status, "{}", settled.body);
+        let frozen = call(
+            fortuna_api_installment_plans_by_id_delete,
+            &routed(&token, id),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, frozen.status, "{}", frozen.body);
+        assert_eq!(
+            "An installment belongs to a settled statement whose composition is frozen.",
+            body_of(&frozen)["errors"][0]
+        );
+        let frozen_leg = call(
+            fortuna_api_transactions_by_id_delete,
+            &routed(&token, &installment(2)),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, frozen_leg.status);
+        assert_eq!(
+            "The transaction belongs to a settled statement whose composition is frozen.",
+            body_of(&frozen_leg)["errors"][0]
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_deleted_installment_plan_when_an_installment_is_erased_then_the_plan_goes_with_it() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let recorded = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "10", "installmentCount": 2, "purchasedOn": "2026-01-10"}),
+        );
+        let data = body_of(&recorded)["data"].clone();
+        let id = data["id"].as_str().unwrap();
+        let installment = data["installments"][1]["transactionId"].as_str().unwrap();
+
+        let live = call(
+            fortuna_api_transactions_by_id_hard_delete,
+            &routed(&token, installment),
+        );
+        assert_eq!(FORTUNA_STATUS_CONFLICT, live.status, "{}", live.body);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_installment_plans_by_id_delete,
+                &routed(&token, id)
+            )
+            .status
+        );
+        let erased = call(
+            fortuna_api_transactions_by_id_hard_delete,
+            &routed(&token, installment),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, erased.status, "{}", erased.body);
+        let remaining: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM native_offline_record
+                 WHERE resource IN ('installment-plans', 'transactions')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(0, remaining);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Recurring materialization (UC-38, #200).
+
+    fn materialize(token: &str, body: Value) -> Response {
+        call(
+            fortuna_api_recurring_transactions_materialize_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        )
+    }
+
+    fn rule_result<'a>(run: &'a Value, rule: &str) -> &'a Value {
+        run["data"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|result| result["ruleId"] == rule)
+            .unwrap()
+    }
+
+    #[test]
+    fn given_due_recurring_rules_when_materialized_then_each_occurrence_is_recorded_once() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let today = chrono::Utc::now().date_naive();
+        let day = |offset: i64| (today + chrono::Duration::days(offset)).to_string();
+        let account = create_account(&token, "1000");
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let rule = |body: Value| {
+            let mut rule = serde_json::json!({"categoryId": category, "direction": 1,
+                "amount": "50", "frequency": 1});
+            for (key, value) in body.as_object().unwrap() {
+                rule[key] = value.clone();
+            }
+            create_owned(fortuna_api_recurring_transactions_post, &token, rule)
+        };
+        let weekly = rule(
+            serde_json::json!({"financialAccountId": account, "startsOn": day(-14),
+            "description": "Membership", "counterparty": "Gym"}),
+        );
+        let once = rule(
+            serde_json::json!({"creditCardId": card, "startsOn": day(-7),
+            "endsOn": day(-7)}),
+        );
+        let future = rule(serde_json::json!({"financialAccountId": account,
+            "startsOn": day(10)}));
+        let other_account = create_account(&token, "0");
+        let orphaned = rule(serde_json::json!({"financialAccountId": other_account,
+            "startsOn": day(-7)}));
+        let deleted = call(
+            fortuna_api_accounts_by_id_delete,
+            &routed(&token, &other_account),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, deleted.status, "{}", deleted.body);
+
+        let owned = materialize(&token, serde_json::json!({"ownerId": Uuid::new_v4()}));
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, owned.status, "{}", owned.body);
+        assert_eq!(
+            "OwnerId cannot be supplied; ownership is fixed.",
+            body_of(&owned)["errors"][0]
+        );
+
+        let run = materialize(&token, serde_json::json!({}));
+        assert_eq!(FORTUNA_STATUS_OK, run.status, "{}", run.body);
+        let run = body_of(&run);
+        assert_eq!(
+            "Recurring transactions materialized successfully.",
+            run["messages"][0]
+        );
+        assert_eq!(today.to_string(), run["data"]["materializedThrough"]);
+        assert_eq!(4, run["data"]["createdCount"]);
+        assert_eq!(0, run["data"]["possibleDuplicateCount"]);
+        // A rule that has not started yet is not part of the run.
+        assert_eq!(3, run["data"]["rules"].as_array().unwrap().len());
+        assert!(
+            run["data"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|result| result["ruleId"] != future.as_str())
+        );
+
+        let weekly_result = rule_result(&run, &weekly);
+        assert_eq!(3, weekly_result["createdCount"]);
+        assert_eq!(Value::Bool(false), weekly_result["isComplete"]);
+        assert_eq!(Value::Null, weekly_result["skipReason"]);
+        let dates: Vec<&str> = weekly_result["occurrences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|occurrence| occurrence["occurredOn"].as_str().unwrap())
+            .collect();
+        assert_eq!(vec![day(-14), day(-7), day(0)], dates);
+        let first = &weekly_result["occurrences"][0];
+        assert_eq!(Value::Bool(false), first["isPossibleDuplicate"]);
+        assert_eq!(Value::Null, first["error"]);
+        let transaction = transaction_of(&token, first["transactionId"].as_str().unwrap());
+        assert_eq!(weekly, transaction["recurringTransactionId"]);
+        assert_eq!("50", transaction["amount"]);
+        assert_eq!("BRL", transaction["currencyCode"]);
+        assert_eq!("Membership", transaction["description"]);
+        assert_eq!("Gym", transaction["counterpartyName"]);
+        assert_eq!(category, transaction["categoryId"]);
+        assert_eq!(account, transaction["financialAccountId"]);
+        assert_eq!(Value::Bool(false), transaction["isPossibleDuplicate"]);
+
+        let once_result = rule_result(&run, &once);
+        assert_eq!(1, once_result["createdCount"]);
+        assert_eq!(Value::Bool(true), once_result["isComplete"]);
+        let card_charge = transaction_of(
+            &token,
+            once_result["occurrences"][0]["transactionId"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(card_charge["statementId"].is_string(), "{card_charge}");
+
+        let orphaned_result = rule_result(&run, &orphaned);
+        assert_eq!("FinancialAccountDeleted", orphaned_result["skipReason"]);
+        assert_eq!(0, orphaned_result["createdCount"]);
+        assert_eq!(serde_json::json!([]), orphaned_result["occurrences"]);
+
+        let read = call(
+            fortuna_api_recurring_transactions_by_id_get,
+            &routed(&token, &weekly),
+        );
+        let read = body_of(&read);
+        assert_eq!(today.to_string(), read["data"]["lastMaterializedOn"]);
+        assert_eq!(day(7), read["data"]["nextOccurrences"][0]);
+
+        // A deleted occurrence is not recreated, and a second run records nothing new.
+        let removed = call(
+            fortuna_api_transactions_by_id_delete,
+            &routed(&token, first["transactionId"].as_str().unwrap()),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, removed.status, "{}", removed.body);
+        let again = body_of(&materialize(&token, serde_json::json!({})));
+        assert_eq!(0, again["data"]["createdCount"]);
+        assert_eq!(
+            serde_json::json!([]),
+            rule_result(&again, &weekly)["occurrences"]
+        );
+
+        // Clients cannot set what only materialization sets.
+        let forged = call(
+            fortuna_api_recurring_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": weekly},
+                "body": {"financialAccountId": account, "categoryId": category,
+                    "direction": 1, "amount": "50", "frequency": 1, "startsOn": day(-14),
+                    "lastMaterializedOn": day(-14)}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, forged.status, "{}", forged.body);
+        assert_eq!(
+            today.to_string(),
+            body_of(&forged)["data"]["lastMaterializedOn"]
+        );
+        let manual = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": account, "direction": 1, "amount": "1",
+                "occurredOn": day(0), "currencyCode": "BRL", "categoryId": category,
+                "recurringTransactionId": weekly, "isPossibleDuplicate": true}),
+        );
+        let manual = transaction_of(&token, &manual);
+        assert_eq!(Value::Null, manual["recurringTransactionId"]);
+        assert_eq!(Value::Bool(false), manual["isPossibleDuplicate"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_an_imported_twin_when_an_occurrence_is_materialized_then_it_is_flagged_as_a_possible_duplicate()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let today = chrono::Utc::now().date_naive().to_string();
+        let account = create_account(&token, "1000");
+        let category = test_category(&token);
+        let twin = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": account, "direction": 1, "amount": "50",
+                "occurredOn": today, "currencyCode": "BRL", "categoryId": category}),
+        );
+        // The native core imports nothing yet: the twin is marked as imported from a workbook.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE native_offline_record SET body_json = json_set(body_json, '$.sourceType', 3)
+                 WHERE public_id = ?1",
+                [&twin],
+            )
+            .unwrap();
+        let rule = create_owned(
+            fortuna_api_recurring_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": account, "categoryId": category,
+                "direction": 1, "amount": "50", "frequency": 2, "startsOn": today}),
+        );
+
+        // A manual twin is not a duplicate; this rule also has occurrences left before it ends.
+        let in_month = chrono::Utc::now().date_naive() + chrono::Duration::days(40);
+        let manual = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": account, "direction": 1, "amount": "60",
+                "occurredOn": today, "currencyCode": "BRL", "categoryId": category}),
+        );
+        // Marked manual explicitly, as the HTTP host stores one.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE native_offline_record SET body_json = json_set(body_json, '$.sourceType', 1)
+                 WHERE public_id = ?1",
+                [&manual],
+            )
+            .unwrap();
+        let ending = create_owned(
+            fortuna_api_recurring_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": account, "categoryId": category,
+                "direction": 1, "amount": "60", "frequency": 2, "startsOn": today,
+                "endsOn": in_month.to_string()}),
+        );
+
+        let run = body_of(&materialize(&token, serde_json::json!({})));
+
+        assert_eq!(1, run["data"]["possibleDuplicateCount"]);
+        let ending_result = rule_result(&run, &ending);
+        assert_eq!(Value::Bool(false), ending_result["isComplete"]);
+        assert_eq!(
+            Value::Bool(false),
+            ending_result["occurrences"][0]["isPossibleDuplicate"]
+        );
+        let occurrence = &rule_result(&run, &rule)["occurrences"][0];
+        assert_eq!(Value::Bool(true), occurrence["isPossibleDuplicate"]);
+        assert_eq!(
+            Value::Bool(true),
+            transaction_of(&token, occurrence["transactionId"].as_str().unwrap())["isPossibleDuplicate"]
+        );
+
+        // A run stopped before its marker moved does not record an occurrence twice.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE native_offline_record
+                 SET body_json = json_remove(body_json, '$.lastMaterializedOn')
+                 WHERE public_id = ?1",
+                [&rule],
+            )
+            .unwrap();
+        let rerun = body_of(&materialize(&token, serde_json::json!({})));
+        assert_eq!(0, rerun["data"]["createdCount"]);
+        assert_eq!(
+            serde_json::json!([]),
+            rule_result(&rerun, &rule)["occurrences"]
+        );
+        let read = call(
+            fortuna_api_recurring_transactions_by_id_get,
+            &routed(&token, &rule),
+        );
+        assert_eq!(today, body_of(&read)["data"]["lastMaterializedOn"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+    // Budget consumption and goal progress (UC-49, UC-51, #200).
+
+    fn consumption(token: &str, budget: &str, period_start: Option<&str>) -> Response {
+        let mut request = serde_json::json!({"token": token, "route": {"id": budget}});
+        if let Some(period_start) = period_start {
+            request["query"] = serde_json::json!({"periodStart": period_start});
+        }
+        call(
+            fortuna_api_budgets_by_id_consumption_get,
+            &request.to_string(),
+        )
+    }
+
+    fn expense(token: &str, account: &str, category: &str, amount: &str, on: &str) -> String {
+        create_owned(
+            fortuna_api_transactions_post,
+            token,
+            serde_json::json!({"financialAccountId": account, "direction": 1, "amount": amount,
+                "occurredOn": on, "categoryId": category, "tags": []}),
+        )
+    }
+
+    fn account_in(token: &str, name: &str, currency: &str, opening: &str) -> String {
+        create_owned(
+            fortuna_api_accounts_post,
+            token,
+            serde_json::json!({"name": name, "accountType": 1, "currencyCode": currency,
+                "openingBalance": opening}),
+        )
+    }
+
+    fn rate(token: &str, base: &str, quote: &str, rate: &str, on: &str) {
+        let stored = call(
+            fortuna_api_exchange_rates_post,
+            &serde_json::json!({"token": token, "body": {"baseCurrencyCode": base,
+                "quoteCurrencyCode": quote, "rate": rate, "rateDate": on}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, stored.status, "{}", stored.body);
+    }
+
+    #[test]
+    fn given_a_budget_when_its_consumption_is_asked_then_covered_expenses_of_the_period_are_converted_and_summed()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let wallet = account_in(&token, "Wallet", "BRL", "1000");
+        let dollars = account_in(&token, "Dollars", "USD", "1000");
+        let food = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Food"}),
+        );
+        let groceries = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Groceries", "parentId": food}),
+        );
+        let other = test_category(&token);
+        rate(&token, "USD", "BRL", "5", "2026-02-01");
+        let budget = create_owned(
+            fortuna_api_budgets_post,
+            &token,
+            serde_json::json!({"amount": "100", "currencyCode": "BRL", "periodType": 1,
+                "periodStart": "2026-01-31", "includeDescendants": true,
+                "categoryIds": [food]}),
+        );
+        // The period containing 10 March counts from the anchor: 28 February to 30 March.
+        expense(&token, &wallet, &groceries, "30", "2026-03-05");
+        expense(&token, &wallet, &food, "50", "2026-02-28");
+        expense(&token, &dollars, &food, "10", "2026-03-01");
+        expense(&token, &wallet, &food, "1000", "2026-03-31");
+        expense(&token, &wallet, &food, "1000", "2026-02-27");
+        expense(&token, &wallet, &other, "1000", "2026-03-05");
+        create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": wallet, "direction": 2, "amount": "1000",
+                "occurredOn": "2026-03-05", "categoryId": food, "tags": []}),
+        );
+        let deleted = expense(&token, &wallet, &food, "1000", "2026-03-05");
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(&token, &deleted)
+            )
+            .status
+        );
+        // A transfer leg moved to a covered category is still no expense.
+        let transfer = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": wallet,
+                "destinationFinancialAccountId": account_in(&token, "Savings", "BRL", "0"),
+                "amount": "1000", "occurredOn": "2026-03-05"}),
+        );
+        let leg = body_of(&transfer)["data"]["outboundTransactionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let moved = call(
+            fortuna_api_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": leg}, "body": {"amount": "1000",
+                "direction": 1, "occurredOn": "2026-03-05", "categoryId": food, "tags": []}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, moved.status, "{}", moved.body);
+
+        let answered = consumption(&token, &budget, Some("2026-03-10"));
+
+        assert_eq!(FORTUNA_STATUS_OK, answered.status, "{}", answered.body);
+        let answered = body_of(&answered);
+        assert_eq!(
+            serde_json::json!(["Budget consumption retrieved successfully."]),
+            answered["messages"]
+        );
+        let data = &answered["data"];
+        assert_eq!(budget, data["budgetId"]);
+        assert_eq!("100", data["budgetAmount"]);
+        assert_eq!("BRL", data["currencyCode"]);
+        assert_eq!("2026-03-10", data["requestedDate"]);
+        assert_eq!("2026-02-28", data["periodStart"]);
+        assert_eq!("2026-03-30", data["periodEnd"]);
+        assert_eq!("130", data["spent"]);
+        assert_eq!("0", data["remaining"]);
+        assert_eq!(Value::Bool(true), data["isExceeded"]);
+        assert_eq!("30", data["overage"]);
+        assert_eq!(Value::Bool(true), data["isCovered"]);
+        assert_eq!(Value::Bool(true), data["isFullyConverted"]);
+        assert_eq!(Value::Null, data["reason"]);
+        assert_eq!(
+            serde_json::json!([
+                {"sourceCurrencyCode": "BRL", "sourceAmount": "80", "convertedAmount": "80",
+                    "appliedRate": null, "rateDate": null, "rateSource": null,
+                    "unconvertedReason": null},
+                {"sourceCurrencyCode": "USD", "sourceAmount": "10", "convertedAmount": "50",
+                    "appliedRate": "5", "rateDate": "2026-02-01", "rateSource": 2,
+                    "unconvertedReason": null}
+            ]),
+            data["conversions"]
+        );
+
+        // Without descendants only the budget's own categories count.
+        let own = create_owned(
+            fortuna_api_budgets_post,
+            &token,
+            serde_json::json!({"amount": "500", "currencyCode": "BRL", "periodType": 2,
+                "periodStart": "2026-01-01", "includeDescendants": false,
+                "categoryIds": [food]}),
+        );
+        let quarter = body_of(&consumption(&token, &own, Some("2026-03-10")));
+        assert_eq!("2026-01-01", quarter["data"]["periodStart"]);
+        assert_eq!("2026-03-31", quarter["data"]["periodEnd"]);
+        assert_eq!("2100", quarter["data"]["spent"]);
+        assert_eq!("0", quarter["data"]["remaining"]);
+        assert_eq!("1600", quarter["data"]["overage"]);
+
+        let early = consumption(&token, &budget, Some("2026-01-30"));
+        assert_eq!(FORTUNA_STATUS_OK, early.status, "{}", early.body);
+        let early = body_of(&early);
+        assert_eq!(
+            serde_json::json!(["The requested period precedes the budget's start."]),
+            early["messages"]
+        );
+        assert_eq!(Value::Bool(false), early["data"]["isCovered"]);
+        assert_eq!(Value::Bool(true), early["data"]["isFullyConverted"]);
+        assert_eq!(
+            "The requested period precedes the budget's start.",
+            early["data"]["reason"]
+        );
+        assert_eq!(Value::Null, early["data"]["periodStart"]);
+        assert_eq!(Value::Null, early["data"]["spent"]);
+        assert_eq!(serde_json::json!([]), early["data"]["conversions"]);
+
+        // Without a period it is today's; with no rate the figure is left unconverted.
+        let euros = account_in(&token, "Euros", "EUR", "0");
+        let today = chrono::Utc::now().date_naive().to_string();
+        expense(&token, &euros, &other, "7", &today);
+        let travel = create_owned(
+            fortuna_api_budgets_post,
+            &token,
+            serde_json::json!({"amount": "100", "currencyCode": "BRL", "periodType": 3,
+                "periodStart": "2026-01-01", "includeDescendants": false,
+                "categoryIds": [other]}),
+        );
+        let partial = body_of(&consumption(&token, &travel, None));
+        assert_eq!(
+            serde_json::json!([
+                "Budget consumption retrieved successfully.",
+                "Figure returned with unconverted currency groups."
+            ]),
+            partial["messages"]
+        );
+        assert_eq!(today, partial["data"]["requestedDate"]);
+        assert_eq!(Value::Null, partial["data"]["spent"]);
+        assert_eq!(Value::Null, partial["data"]["isExceeded"]);
+        assert_eq!(Value::Bool(false), partial["data"]["isFullyConverted"]);
+        let unconverted = partial["data"]["conversions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["sourceCurrencyCode"] == "EUR")
+            .unwrap();
+        assert_eq!(Value::Null, unconverted["convertedAmount"]);
+        assert_eq!(
+            "No exchange rate has ever been stored for this currency pair.",
+            unconverted["unconvertedReason"]
+        );
+
+        let invalid = consumption(&token, &budget, Some("March"));
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, invalid.status,
+            "{}",
+            invalid.body
+        );
+        let unknown = consumption(&token, &Uuid::new_v4().to_string(), None);
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status);
+        assert_eq!("Budget not found.", body_of(&unknown)["errors"][0]);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_budgets_by_id_delete, &routed(&token, &budget)).status
+        );
+        assert_eq!(
+            FORTUNA_STATUS_NOT_FOUND,
+            consumption(&token, &budget, None).status
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_goal_when_its_progress_is_asked_then_linked_balances_and_positions_are_converted_and_summed()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let today = chrono::Utc::now().date_naive();
+        let day = |offset: i64| (today + chrono::Duration::days(offset)).to_string();
+        let category = test_category(&token);
+        let alpha = account_in(&token, "Alpha", "BRL", "300");
+        create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": alpha, "direction": 2, "amount": "100",
+                "occurredOn": day(-1), "categoryId": category, "tags": []}),
+        );
+        expense(&token, &alpha, &category, "999", &day(1));
+        let beta = account_in(&token, "Beta", "USD", "50");
+        rate(&token, "USD", "BRL", "5", "2026-01-01");
+        let closed = account_in(&token, "Closed", "BRL", "5000");
+        let fund = create_owned(
+            fortuna_api_investments_post,
+            &token,
+            serde_json::json!({"instrument": "Fund", "investmentType": 1, "currencyCode": "BRL"}),
+        );
+        let child = |kind: &str, body: Value| {
+            let function = if kind == "valuations" {
+                fortuna_api_investments_by_id_valuations_post
+            } else {
+                fortuna_api_investments_by_id_movements_post
+            };
+            let stored = call(
+                function,
+                &serde_json::json!({"token": token, "route": {"id": fund}, "body": body})
+                    .to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, stored.status, "{}", stored.body);
+        };
+        // The latest valuation, then the movements after it up to today.
+        child(
+            "movements",
+            serde_json::json!({"movementType": 1, "amount": "999",
+            "occurredOn": day(-20)}),
+        );
+        child(
+            "valuations",
+            serde_json::json!({"value": "100", "valuedOn": day(-15)}),
+        );
+        child(
+            "valuations",
+            serde_json::json!({"value": "200", "valuedOn": day(-10)}),
+        );
+        child(
+            "movements",
+            serde_json::json!({"movementType": 1, "amount": "50",
+            "occurredOn": day(-5)}),
+        );
+        child(
+            "movements",
+            serde_json::json!({"movementType": 2, "amount": "20",
+            "occurredOn": day(-3)}),
+        );
+        child(
+            "movements",
+            serde_json::json!({"movementType": 3, "amount": "4",
+            "occurredOn": day(-2)}),
+        );
+        child(
+            "movements",
+            serde_json::json!({"movementType": 4, "amount": "2",
+            "occurredOn": day(-1)}),
+        );
+        child(
+            "movements",
+            serde_json::json!({"movementType": 1, "amount": "999",
+            "occurredOn": day(1)}),
+        );
+        let goal = create_owned(
+            fortuna_api_goals_post,
+            &token,
+            serde_json::json!({"name": "House", "targetAmount": "1000", "currencyCode": "BRL",
+                "targetDate": day(10), "accountIds": [beta, closed, alpha],
+                "investmentIds": [fund]}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_accounts_by_id_delete, &routed(&token, &closed)).status
+        );
+
+        let progress = call(fortuna_api_goals_by_id_progress_get, &routed(&token, &goal));
+
+        assert_eq!(FORTUNA_STATUS_OK, progress.status, "{}", progress.body);
+        let progress = body_of(&progress);
+        assert_eq!(
+            serde_json::json!(["Goal progress retrieved successfully."]),
+            progress["messages"]
+        );
+        let data = &progress["data"];
+        assert_eq!(goal, data["goalId"]);
+        assert_eq!("1000", data["targetAmount"]);
+        assert_eq!("BRL", data["currencyCode"]);
+        assert_eq!(day(10), data["targetDate"]);
+        assert_eq!(today.to_string(), data["asOf"]);
+        // 400 + 50 USD at 5 + (200 + 50 - 20 + 4 - 2).
+        assert_eq!("882", data["currentAmount"]);
+        assert_eq!("118", data["shortfall"]);
+        assert_eq!("0.882", data["proportionReached"]);
+        assert_eq!(Value::Bool(false), data["isReached"]);
+        assert_eq!(10, data["daysRemaining"]);
+        assert_eq!(Value::Bool(false), data["isPastDue"]);
+        assert_eq!(Value::Bool(true), data["isFullyConverted"]);
+        let resources = data["resources"].as_array().unwrap();
+        let names: Vec<&str> = resources
+            .iter()
+            .map(|resource| resource["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(vec!["Alpha", "Beta", "Closed", "Fund"], names);
+        assert_eq!(
+            serde_json::json!({"id": alpha, "name": "Alpha", "resourceType": 1,
+                "sourceCurrencyCode": "BRL", "sourceAmount": "400", "convertedAmount": "400",
+                "appliedRate": null, "rateDate": null, "rateSource": null, "isIncluded": true,
+                "exclusionReason": null, "unconvertedReason": null}),
+            resources[0]
+        );
+        assert_eq!("250", resources[1]["convertedAmount"]);
+        assert_eq!("5", resources[1]["appliedRate"]);
+        assert_eq!("2026-01-01", resources[1]["rateDate"]);
+        assert_eq!(2, resources[1]["rateSource"]);
+        assert_eq!(Value::Bool(false), resources[2]["isIncluded"]);
+        assert_eq!(
+            "The linked resource is soft-deleted.",
+            resources[2]["exclusionReason"]
+        );
+        assert_eq!(Value::Null, resources[2]["sourceAmount"]);
+        assert_eq!(2, resources[3]["resourceType"]);
+        assert_eq!("232", resources[3]["sourceAmount"]);
+
+        // A past goal not reached is past due; an unconverted resource leaves no total.
+        let euros = account_in(&token, "Euros", "EUR", "10");
+        let late = create_owned(
+            fortuna_api_goals_post,
+            &token,
+            serde_json::json!({"name": "Late", "targetAmount": "100", "currencyCode": "BRL",
+                "targetDate": day(-1), "accountIds": [alpha], "investmentIds": []}),
+        );
+        let late = body_of(&call(
+            fortuna_api_goals_by_id_progress_get,
+            &routed(&token, &late),
+        ));
+        assert_eq!(-1, late["data"]["daysRemaining"]);
+        assert_eq!(Value::Bool(true), late["data"]["isReached"]);
+        assert_eq!(Value::Bool(false), late["data"]["isPastDue"]);
+        assert_eq!("4", late["data"]["proportionReached"]);
+        let unconverted = create_owned(
+            fortuna_api_goals_post,
+            &token,
+            serde_json::json!({"name": "Trip", "targetAmount": "100000", "currencyCode": "BRL",
+                "targetDate": day(-1), "accountIds": [euros, alpha], "investmentIds": []}),
+        );
+        let partial = body_of(&call(
+            fortuna_api_goals_by_id_progress_get,
+            &routed(&token, &unconverted),
+        ));
+        assert_eq!(
+            serde_json::json!([
+                "Goal progress retrieved successfully.",
+                "Figure returned with unconverted currency groups."
+            ]),
+            partial["messages"]
+        );
+        assert_eq!(Value::Null, partial["data"]["currentAmount"]);
+        assert_eq!(Value::Null, partial["data"]["isPastDue"]);
+        assert_eq!(Value::Bool(false), partial["data"]["isFullyConverted"]);
+        assert_eq!(
+            "No exchange rate has ever been stored for this currency pair.",
+            partial["data"]["resources"][1]["unconvertedReason"]
+        );
+        let behind = create_owned(
+            fortuna_api_goals_post,
+            &token,
+            serde_json::json!({"name": "Behind", "targetAmount": "100000", "currencyCode": "BRL",
+                "targetDate": day(-1), "accountIds": [alpha], "investmentIds": []}),
+        );
+        let behind = body_of(&call(
+            fortuna_api_goals_by_id_progress_get,
+            &routed(&token, &behind),
+        ));
+        assert_eq!(Value::Bool(true), behind["data"]["isPastDue"]);
+        assert_eq!("0.004", behind["data"]["proportionReached"]);
+
+        let unknown = call(
+            fortuna_api_goals_by_id_progress_get,
+            &routed(&token, &Uuid::new_v4().to_string()),
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status);
+        assert_eq!("Goal not found.", body_of(&unknown)["errors"][0]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Aggregation and drill-down (UC-68, UC-69, #200)
+
+    /// Food > Groceries and Rent; a BRL wallet and a USD account; four live expenses, plus a
+    /// deleted one and a transfer that no aggregation counts, from January to February 2026.
+    struct Ledger {
+        food: String,
+        wallet: String,
+        groceries_at_market: String,
+        food_in_january: String,
+        rent: String,
+        food_in_dollars: String,
+    }
+
+    fn aggregation_ledger(token: &str) -> Ledger {
+        let food = create_owned(
+            fortuna_api_categories_post,
+            token,
+            serde_json::json!({"name": "Food"}),
+        );
+        let groceries = create_owned(
+            fortuna_api_categories_post,
+            token,
+            serde_json::json!({"name": "Groceries", "parentId": food}),
+        );
+        let rent_category = create_owned(
+            fortuna_api_categories_post,
+            token,
+            serde_json::json!({"name": "Rent"}),
+        );
+        let wallet = account_in(token, "Wallet", "BRL", "0");
+        let dollars = account_in(token, "Dollars", "USD", "0");
+        let savings = account_in(token, "Savings", "BRL", "0");
+        rate(token, "USD", "BRL", "5", "2026-01-01");
+        let spend = |account: &str, category: &str, amount: &str, on: &str, extra: Value| {
+            let mut body = serde_json::json!({"financialAccountId": account, "direction": 1,
+                "amount": amount, "occurredOn": on, "categoryId": category, "tags": []});
+            for (field, value) in extra.as_object().unwrap() {
+                body[field] = value.clone();
+            }
+            create_owned(fortuna_api_transactions_post, token, body)
+        };
+        let groceries_at_market = spend(
+            &wallet,
+            &groceries,
+            "100",
+            "2026-01-10",
+            serde_json::json!({"counterparty": "Market"}),
+        );
+        let rent = spend(
+            &wallet,
+            &rent_category,
+            "300",
+            "2026-02-05",
+            serde_json::json!({}),
+        );
+        let fixed = create_owned(
+            fortuna_api_tags_post,
+            token,
+            serde_json::json!({"name": "Fixed"}),
+        );
+        for tagged in [&groceries_at_market, &rent] {
+            assert_eq!(
+                FORTUNA_STATUS_OK,
+                call(
+                    fortuna_api_transactions_by_id_tags_by_tag_id_post,
+                    &serde_json::json!({"token": token, "route": {"id": tagged, "tagId": fixed}})
+                        .to_string(),
+                )
+                .status
+            );
+        }
+        // Recorded before the older expense, so date order and creation order differ.
+        let food_in_dollars = spend(&dollars, &food, "10", "2026-02-10", serde_json::json!({}));
+        let food_in_january = spend(&wallet, &food, "50", "2026-01-20", serde_json::json!({}));
+        let deleted = spend(&wallet, &food, "999", "2026-01-15", serde_json::json!({}));
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(token, &deleted)
+            )
+            .status
+        );
+        let moved = record_transfer(
+            token,
+            serde_json::json!({"originFinancialAccountId": wallet,
+                "destinationFinancialAccountId": savings, "amount": "7",
+                "occurredOn": "2026-01-12"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, moved.status, "{}", moved.body);
+        Ledger {
+            food,
+            wallet,
+            groceries_at_market,
+            food_in_january,
+            rent,
+            food_in_dollars,
+        }
+    }
+
+    fn aggregate(token: &str, query: Value) -> Value {
+        let response = queried(fortuna_api_reports_aggregate_get, token, query);
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        body_of(&response)
+    }
+
+    fn bucket_figures(aggregation: &Value) -> Vec<(String, Value)> {
+        aggregation["data"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|bucket| {
+                (
+                    bucket["label"].as_str().unwrap().to_owned(),
+                    bucket["total"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn figures(pairs: &[(&str, &str)]) -> Vec<(String, Value)> {
+        pairs
+            .iter()
+            .map(|(label, total)| ((*label).to_owned(), Value::from(*total)))
+            .collect()
+    }
+
+    fn key_of(aggregation: &Value, label: &str) -> String {
+        aggregation["data"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|bucket| bucket["label"] == label)
+            .unwrap()["drillDownKey"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn drill(token: &str, query: Value) -> Response {
+        queried(fortuna_api_reports_drill_down_get, token, query)
+    }
+
+    fn drilled(token: &str, query: Value) -> Value {
+        let response = drill(token, query);
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        body_of(&response)
+    }
+
+    #[test]
+    fn given_live_expenses_when_aggregated_by_each_dimension_then_buckets_sum_convert_and_share() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        aggregation_ledger(&token);
+        let range = |dimension: &str, extra: Value| {
+            let mut query = serde_json::json!({"dimension": dimension, "from": "2026-01-01",
+                "to": "2026-03-31"});
+            for (field, value) in extra.as_object().unwrap() {
+                query[field] = value.clone();
+            }
+            aggregate(&token, query)
+        };
+
+        // By month: every month in the range, the empty one included, converted at each
+        // figure's date; shares of the absolute totals.
+        let months = range("period", serde_json::json!({"granularity": "Month"}));
+        assert_eq!(
+            "The transaction aggregation was retrieved successfully.",
+            months["messages"][0]
+        );
+        let data = &months["data"];
+        assert_eq!(
+            ("period", "month", "2026-01-01", "2026-03-31", "BRL", true),
+            (
+                data["dimension"].as_str().unwrap(),
+                data["granularity"].as_str().unwrap(),
+                data["from"].as_str().unwrap(),
+                data["to"].as_str().unwrap(),
+                data["displayCurrencyCode"].as_str().unwrap(),
+                data["isFullyConverted"].as_bool().unwrap()
+            )
+        );
+        assert_eq!(serde_json::json!([]), data["missingRates"]);
+        assert_eq!(
+            figures(&[("2026-01", "-150"), ("2026-02", "-350"), ("2026-03", "0")]),
+            bucket_figures(&months)
+        );
+        let buckets = data["buckets"].as_array().unwrap();
+        assert_eq!(
+            vec!["0.3", "0.7", "0"],
+            buckets
+                .iter()
+                .map(|bucket| bucket["share"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ("2026-02-01", "2026-02-28"),
+            (
+                buckets[1]["periodStart"].as_str().unwrap(),
+                buckets[1]["periodEnd"].as_str().unwrap()
+            )
+        );
+        let february = &buckets[1]["conversions"];
+        assert_eq!(2, february.as_array().unwrap().len());
+        assert_eq!(
+            ("BRL", "-300", "2026-02-05", "-300"),
+            (
+                february[0]["sourceCurrencyCode"].as_str().unwrap(),
+                february[0]["sourceAmount"].as_str().unwrap(),
+                february[0]["figureDate"].as_str().unwrap(),
+                february[0]["displayAmount"].as_str().unwrap()
+            )
+        );
+        assert_eq!(
+            ("USD", "-10", "2026-02-10", "-50", "5", "2026-01-01"),
+            (
+                february[1]["sourceCurrencyCode"].as_str().unwrap(),
+                february[1]["sourceAmount"].as_str().unwrap(),
+                february[1]["figureDate"].as_str().unwrap(),
+                february[1]["displayAmount"].as_str().unwrap(),
+                february[1]["appliedRate"].as_str().unwrap(),
+                february[1]["rateDate"].as_str().unwrap()
+            )
+        );
+        assert_eq!(serde_json::json!([]), buckets[2]["conversions"]);
+        assert!(buckets[2]["drillDownKey"].is_string());
+
+        // Weeks start on Monday, the first and last cut at the range.
+        let weeks = aggregate(
+            &token,
+            serde_json::json!({"dimension": "period", "granularity": "week",
+                "from": "2026-01-15", "to": "2026-02-07"}),
+        );
+        assert_eq!(
+            figures(&[
+                ("2026-01-12 - 2026-01-18", "0"),
+                ("2026-01-19 - 2026-01-25", "-50"),
+                ("2026-01-26 - 2026-02-01", "0"),
+                ("2026-02-02 - 2026-02-08", "-300"),
+            ]),
+            bucket_figures(&weeks)
+        );
+        let weeks = weeks["data"]["buckets"].as_array().unwrap();
+        assert_eq!("2026-01-15", weeks[0]["periodStart"]);
+        assert_eq!("2026-02-07", weeks[3]["periodEnd"]);
+        let quarters = aggregate(
+            &token,
+            serde_json::json!({"dimension": "period", "granularity": "quarter",
+                "from": "2025-12-01", "to": "2026-03-31"}),
+        );
+        assert_eq!(
+            figures(&[("2025-Q4", "0"), ("2026-Q1", "-500")]),
+            bucket_figures(&quarters)
+        );
+
+        // Categories, rolled up to their root or not; accounts; counterparties; tags.
+        assert_eq!(
+            figures(&[("Food", "-200"), ("Rent", "-300")]),
+            bucket_figures(&range(
+                "category",
+                serde_json::json!({"rollupCategories": true})
+            ))
+        );
+        assert_eq!(
+            figures(&[("Food", "-100"), ("Groceries", "-100"), ("Rent", "-300")]),
+            bucket_figures(&range("category", serde_json::json!({})))
+        );
+        assert_eq!(
+            figures(&[("Dollars", "-50"), ("Wallet", "-450")]),
+            bucket_figures(&range("account", serde_json::json!({})))
+        );
+        assert_eq!(
+            figures(&[("Market", "-100"), ("No counterparty", "-400")]),
+            bucket_figures(&range("counterparty", serde_json::json!({})))
+        );
+        assert_eq!(
+            figures(&[("Fixed", "-400")]),
+            bucket_figures(&range("tag", serde_json::json!({})))
+        );
+        assert_eq!(
+            Vec::<(String, Value)>::new(),
+            bucket_figures(&range("card", serde_json::json!({})))
+        );
+
+        // Filters narrow the figures first.
+        assert_eq!(
+            figures(&[("Groceries", "-100"), ("Rent", "-300")]),
+            bucket_figures(&range(
+                "category",
+                serde_json::json!({"minimumAmount": "60"})
+            ))
+        );
+        assert_eq!(
+            Vec::<(String, Value)>::new(),
+            bucket_figures(&range("category", serde_json::json!({"direction": 2})))
+        );
+
+        // Without a rate to the display currency, totals and shares stay empty.
+        let euros = range(
+            "period",
+            serde_json::json!({"granularity": "month", "displayCurrencyCode": "eur"}),
+        );
+        let data = &euros["data"];
+        assert_eq!(false, data["isFullyConverted"]);
+        assert_eq!(
+            serde_json::json!([
+                {"baseCurrencyCode": "BRL", "quoteCurrencyCode": "EUR"},
+                {"baseCurrencyCode": "USD", "quoteCurrencyCode": "EUR"}
+            ]),
+            data["missingRates"]
+        );
+        assert_eq!(Value::Null, data["buckets"][0]["total"]);
+        assert_eq!(Value::Null, data["buckets"][0]["share"]);
+        assert_eq!(Value::Null, data["buckets"][2]["share"]);
+        assert_eq!(
+            "No exchange rate has ever been stored for this currency pair.",
+            data["buckets"][0]["conversions"][0]["unconvertedReason"]
+        );
+
+        // The HTTP validator's messages, in its order.
+        let refusal = |query: Value| {
+            let response = queried(fortuna_api_reports_aggregate_get, &token, query);
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, response.status,
+                "{}",
+                response.body
+            );
+            body_of(&response)["errors"].clone()
+        };
+        assert_eq!(
+            serde_json::json!([
+                "Dimension is required.",
+                "Dimension '' is not supported. Supported dimensions: account, card, category, counterparty, period, tag.",
+                "From is required.",
+                "To is required."
+            ]),
+            refusal(serde_json::json!({}))
+        );
+        assert_eq!(
+            serde_json::json!([
+                "Granularity is required when aggregating by period.",
+                "The maximum aggregation range is 366 days."
+            ]),
+            refusal(
+                serde_json::json!({"dimension": "period", "from": "2026-01-01",
+                "to": "2027-01-02"})
+            )
+        );
+        assert_eq!(
+            serde_json::json!([
+                "Dimension 'shop' is not supported. Supported dimensions: account, card, category, counterparty, period, tag.",
+                "Granularity 'hour' is not supported. Supported granularities: day, month, quarter, week, year.",
+                "From must be on or before To.",
+                "Direction is not supported.",
+                "MinimumAmount cannot be negative.",
+                "Amounts must fit numeric(19,4).",
+                "DisplayCurrencyCode must be a three-letter currency code."
+            ]),
+            refusal(
+                serde_json::json!({"dimension": "shop", "granularity": "hour",
+                "from": "2026-02-01", "to": "2026-01-01", "direction": 3,
+                "minimumAmount": "-1", "maximumAmount": "0.00001",
+                "displayCurrencyCode": "EURO"})
+            )
+        );
+        let unsupported = queried(
+            fortuna_api_reports_aggregate_get,
+            &token,
+            serde_json::json!({"dimension": "tag", "from": "2026-01-01", "to": "2026-01-31",
+                "displayCurrencyCode": "XYZ"}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, unsupported.status);
+        let unsupported = body_of(&unsupported);
+        assert_eq!(
+            serde_json::json!(["The display currency is not supported."]),
+            unsupported["errors"]
+        );
+        assert_eq!(
+            "Currency 'XYZ' is not present in the reference set.",
+            unsupported["messages"][0]
+        );
+
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_bucket_key_when_drilled_then_the_next_level_or_its_transactions_are_returned() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let ledger = aggregation_ledger(&token);
+        let months = aggregate(
+            &token,
+            serde_json::json!({"dimension": "period", "granularity": "month",
+                "from": "2026-01-01", "to": "2026-03-31"}),
+        );
+        let january = key_of(&months, "2026-01");
+
+        // A month opens into its days, or into another dimension.
+        let days = drilled(&token, serde_json::json!({"key": january}));
+        assert_eq!(
+            serde_json::json!(["The next aggregation level was retrieved successfully."]),
+            days["messages"]
+        );
+        let data = &days["data"];
+        assert_eq!(
+            ("aggregation", "period", "period", false),
+            (
+                data["mode"].as_str().unwrap(),
+                data["sourceDimension"].as_str().unwrap(),
+                data["dimension"].as_str().unwrap(),
+                data["mayDifferFromChart"].as_bool().unwrap()
+            )
+        );
+        assert_eq!(31, data["buckets"].as_array().unwrap().len());
+        assert_eq!(
+            ("2026-01-10", "-100"),
+            (
+                data["buckets"][9]["label"].as_str().unwrap(),
+                data["buckets"][9]["total"].as_str().unwrap()
+            )
+        );
+        assert_eq!(
+            figures(&[("Food", "-50"), ("Groceries", "-100")]),
+            bucket_figures(&drilled(
+                &token,
+                serde_json::json!({"key": january, "dimension": "Category"})
+            ))
+        );
+
+        // An empty month has nothing to open: an empty list.
+        let march = drilled(
+            &token,
+            serde_json::json!({"key": key_of(&months, "2026-03")}),
+        );
+        assert_eq!(
+            ("transactions", 0),
+            (
+                march["data"]["mode"].as_str().unwrap(),
+                march["data"]["totalItems"].as_i64().unwrap()
+            )
+        );
+
+        // A bucket of one transaction opens into it.
+        let tenth = key_of(&days, "2026-01-10");
+        let single = drilled(&token, serde_json::json!({"key": tenth}));
+        assert_eq!(
+            "The transaction behind the aggregation was retrieved successfully.",
+            single["messages"][0]
+        );
+        assert_eq!("transaction", single["data"]["mode"]);
+        assert_eq!(
+            ledger.groceries_at_market,
+            single["data"]["transaction"]["id"]
+        );
+        assert_eq!(
+            (1, 1, 1),
+            (
+                single["data"]["totalItems"].as_i64().unwrap(),
+                single["data"]["pageNumber"].as_i64().unwrap(),
+                single["data"]["pageSize"].as_i64().unwrap()
+            )
+        );
+
+        // A category bucket has no finer level: its transactions, newest first, by page.
+        let categories = aggregate(
+            &token,
+            serde_json::json!({"dimension": "category", "from": "2026-01-01",
+                "to": "2026-03-31"}),
+        );
+        let food = key_of(&categories, "Food");
+        let first = drilled(&token, serde_json::json!({"key": food, "pageSize": 1}));
+        assert_eq!(
+            "The transactions behind the aggregation were retrieved successfully.",
+            first["messages"][0]
+        );
+        let data = &first["data"];
+        assert_eq!("transactions", data["mode"]);
+        assert_eq!(ledger.food_in_dollars, data["transactions"][0]["id"]);
+        assert_eq!(
+            (2, 2, 1, 1),
+            (
+                data["totalItems"].as_i64().unwrap(),
+                data["totalPages"].as_i64().unwrap(),
+                data["pageNumber"].as_i64().unwrap(),
+                data["pageSize"].as_i64().unwrap()
+            )
+        );
+        let second = drilled(
+            &token,
+            serde_json::json!({"key": food, "pageSize": 1, "pageNumber": 2}),
+        );
+        assert_eq!(
+            ledger.food_in_january,
+            second["data"]["transactions"][0]["id"]
+        );
+        let again = drill(
+            &token,
+            serde_json::json!({"key": food, "dimension": "category"}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, again.status);
+        assert_eq!(
+            serde_json::json!([
+                "The requested dimension is already present in the drill-down path."
+            ]),
+            body_of(&again)["errors"]
+        );
+
+        // Selections accumulate: a rolled-up category, then no counterparty, then by account;
+        // a tag keeps only its tagged transactions.
+        let rolled = aggregate(
+            &token,
+            serde_json::json!({"dimension": "category", "rollupCategories": true,
+                "from": "2026-01-01", "to": "2026-03-31"}),
+        );
+        let by_counterparty = drilled(
+            &token,
+            serde_json::json!({"key": key_of(&rolled, "Food"), "dimension": "counterparty"}),
+        );
+        assert_eq!(
+            figures(&[("Market", "-100"), ("No counterparty", "-100")]),
+            bucket_figures(&by_counterparty)
+        );
+        assert_eq!(
+            figures(&[("Dollars", "-50"), ("Wallet", "-50")]),
+            bucket_figures(&drilled(
+                &token,
+                serde_json::json!({"key": key_of(&by_counterparty, "No counterparty"),
+                    "dimension": "account"})
+            ))
+        );
+        let tags = aggregate(
+            &token,
+            serde_json::json!({"dimension": "tag", "from": "2026-01-01", "to": "2026-03-31"}),
+        );
+        let tagged = drilled(
+            &token,
+            serde_json::json!({"key": key_of(&tags, "Fixed"), "dimension": "category"}),
+        );
+        assert_eq!(
+            figures(&[("Groceries", "-100"), ("Rent", "-300")]),
+            bucket_figures(&tagged)
+        );
+        assert_eq!(false, tagged["data"]["mayDifferFromChart"]);
+
+        // Records added or changed since the chart are flagged.
+        expense(&token, &ledger.wallet, &ledger.food, "5", "2026-01-25");
+        let added = drilled(&token, serde_json::json!({"key": january}));
+        assert_eq!(true, added["data"]["mayDifferFromChart"]);
+        assert_eq!(
+            "Records changed after the chart was produced; totals may differ from the chart.",
+            added["messages"][1]
+        );
+        let february = key_of(&months, "2026-02");
+        assert_eq!(
+            false,
+            drilled(&token, serde_json::json!({"key": february}))["data"]["mayDifferFromChart"]
+        );
+        let updated = call(
+            fortuna_api_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": ledger.rent},
+                "body": {"direction": 1, "amount": "300", "occurredOn": "2026-02-05",
+                    "categoryId": transaction_of(&token, &ledger.rent)["categoryId"],
+                    "description": "Renamed"}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
+        assert_eq!(
+            true,
+            drilled(&token, serde_json::json!({"key": february}))["data"]["mayDifferFromChart"]
+        );
+
+        // A key that is not one the core issued, or was altered, is refused.
+        let refused = |key: &str| {
+            let response = drill(&token, serde_json::json!({"key": key}));
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, response.status,
+                "{}",
+                response.body
+            );
+            body_of(&response)["errors"].clone()
+        };
+        let invalid = serde_json::json!([
+            "The drill-down key is malformed or expired; request the aggregation again."
+        ]);
+        assert_eq!(invalid, refused("garbage"));
+        let (payload, mac) = january.split_once('.').unwrap();
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut forged: Value =
+            serde_json::from_slice(&base64::Engine::decode(&engine, payload).unwrap()).unwrap();
+        forged["recordCount"] = Value::from(3);
+        let forged = format!(
+            "{}.{mac}",
+            base64::Engine::encode(&engine, forged.to_string())
+        );
+        assert_eq!(invalid, refused(&forged));
+
+        // The HTTP validator's messages.
+        assert_eq!(serde_json::json!(["Key is required."]), refused(""));
+        assert_eq!(
+            serde_json::json!(["Key cannot exceed 8192 characters."]),
+            refused(&"k".repeat(8193))
+        );
+        let checked = drill(
+            &token,
+            serde_json::json!({"key": january, "dimension": "hour", "pageNumber": 0,
+                "pageSize": 0}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, checked.status);
+        assert_eq!(
+            serde_json::json!([
+                "Dimension 'hour' is not supported. Supported dimensions: account, card, category, counterparty, period, tag.",
+                "PageNumber must be at least 1.",
+                "PageSize must be at least 1."
+            ]),
+            body_of(&checked)["errors"]
+        );
+
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Excel imports and import jobs (UC-59, UC-61 … UC-63, #200)
+
+    enum Sheet {
+        Text(&'static str),
+        Owned(String),
+        Number(f64),
+        Date(f64),
+        Bool(bool),
+        Empty,
+    }
+
+    /// An xlsx workbook of one sheet, its cells typed as Excel stores them: text inline, numbers
+    /// and booleans as values, dates as serial numbers in a date format.
+    fn workbook(rows: Vec<Vec<Sheet>>) -> Vec<u8> {
+        let mut sheet = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet \
+             xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>",
+        );
+        for (index, cells) in rows.iter().enumerate() {
+            let row = index + 1;
+            sheet.push_str(&format!("<row r=\"{row}\">"));
+            for (column, cell) in cells.iter().enumerate() {
+                let reference =
+                    format!("{}{row}", char::from(b'A' + u8::try_from(column).unwrap()));
+                let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;");
+                sheet.push_str(&match cell {
+                    Sheet::Text(text) => format!(
+                        "<c r=\"{reference}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
+                        escape(text)
+                    ),
+                    Sheet::Owned(text) => format!(
+                        "<c r=\"{reference}\" t=\"inlineStr\"><is><t>{}</t></is></c>",
+                        escape(text)
+                    ),
+                    Sheet::Number(value) => format!("<c r=\"{reference}\"><v>{value}</v></c>"),
+                    Sheet::Date(serial) => {
+                        format!("<c r=\"{reference}\" s=\"1\"><v>{serial}</v></c>")
+                    }
+                    Sheet::Bool(flag) => {
+                        format!("<c r=\"{reference}\" t=\"b\"><v>{}</v></c>", u8::from(*flag))
+                    }
+                    Sheet::Empty => String::new(),
+                });
+            }
+            sheet.push_str("</row>");
+        }
+        sheet.push_str("</sheetData></worksheet>");
+        let parts = [
+            ("[Content_Types].xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/></Types>".to_owned()),
+            ("_rels/.rels", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>".to_owned()),
+            ("xl/workbook.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Transactions\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>".to_owned()),
+            ("xl/_rels/workbook.xml.rels", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>".to_owned()),
+            ("xl/styles.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"1\"><font/></fonts><fills count=\"1\"><fill/></fills><borders count=\"1\"><border/></borders><cellStyleXfs count=\"1\"><xf/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\"/><xf numFmtId=\"14\" applyNumberFormat=\"1\"/></cellXfs></styleSheet>".to_owned()),
+            ("xl/worksheets/sheet1.xml", sheet),
+        ];
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, content) in parts {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zip, content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn headers() -> Vec<Sheet> {
+        [
+            "Date",
+            "Amount",
+            "Direction",
+            "Memo",
+            "Category",
+            "Id",
+            "Extra",
+        ]
+        .map(Sheet::Text)
+        .into_iter()
+        .collect()
+    }
+
+    fn import_body(target: &str, target_type: Value, content: &[u8], extra: Value) -> Value {
+        let mut body = serde_json::json!({"targetId": target, "targetType": target_type,
+            "fileName": "bank.xlsx", "content": STANDARD.encode(content),
+            "dateColumn": "Date", "amountColumn": "Amount", "directionColumn": "Direction",
+            "descriptionColumn": "Memo", "categoryColumn": "Category",
+            "externalIdColumn": "Id", "createMissingCategories": true});
+        for (field, value) in extra.as_object().unwrap() {
+            body[field] = value.clone();
+        }
+        body
+    }
+
+    fn import(token: &str, body: Value) -> Response {
+        call(
+            fortuna_api_imports_excel_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        )
+    }
+
+    /// Waits for an import job to finish and answers it.
+    fn finished_job(token: &str, id: &str) -> Value {
+        (0..500)
+            .find_map(|_| {
+                let response = call(
+                    fortuna_api_import_jobs_by_id_get,
+                    &serde_json::json!({"token": token, "route": {"id": id}}).to_string(),
+                );
+                assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+                let job = body_of(&response);
+                if matches!(job["data"]["status"].as_i64(), Some(3 | 4)) {
+                    Some(job)
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    None
+                }
+            })
+            .expect("the import did not finish")
+    }
+
+    fn imported(token: &str, body: Value) -> Value {
+        let response = import(token, body);
+        assert_eq!(
+            FORTUNA_STATUS_ACCEPTED, response.status,
+            "{}",
+            response.body
+        );
+        let queued = body_of(&response);
+        assert_eq!("Excel import queued successfully.", queued["messages"][0]);
+        assert_eq!(1, queued["data"]["status"]);
+        finished_job(token, queued["data"]["importJobId"].as_str().unwrap())["data"].clone()
+    }
+
+    fn counts(job: &Value) -> (i64, i64, i64, i64, i64) {
+        (
+            job["status"].as_i64().unwrap(),
+            job["processedCount"].as_i64().unwrap(),
+            job["importedCount"].as_i64().unwrap(),
+            job["duplicateCount"].as_i64().unwrap(),
+            job["rejectedCount"].as_i64().unwrap(),
+        )
+    }
+
+    fn records_of(token: &str, job: &Value) -> Vec<Value> {
+        let response = call(
+            fortuna_api_import_jobs_by_id_records_get,
+            &serde_json::json!({"token": token, "route": {"id": job["id"]}}).to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        let body = body_of(&response);
+        assert_eq!(
+            "Import job records listed successfully.",
+            body["messages"][0]
+        );
+        body["data"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn given_a_workbook_when_imported_then_rows_become_transactions_duplicates_and_rejections() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let wallet = account_in(&token, "Wallet", "BRL", "0");
+        let food = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Food"}),
+        );
+        let mut rows = vec![headers()];
+        rows.extend([
+            // Typed date and amount; the category matches an existing one ignoring case.
+            vec![
+                Sheet::Date(46032.0),
+                Sheet::Number(10.0),
+                Sheet::Text("expense"),
+                Sheet::Text("Lunch & <tea>"),
+                Sheet::Text("food"),
+                Sheet::Text("A1"),
+                Sheet::Text("é"),
+            ],
+            // Text date and amount the pt-BR way; a missing category is created.
+            vec![
+                Sheet::Text("15/01/2026"),
+                Sheet::Text("12,50"),
+                Sheet::Text("Entrada"),
+                Sheet::Text("  Pay  "),
+                Sheet::Text("Salary"),
+                Sheet::Text("A2"),
+                Sheet::Empty,
+            ],
+            // The first row again: a duplicate within the file.
+            vec![
+                Sheet::Date(46032.0),
+                Sheet::Number(10.0),
+                Sheet::Text("DEBIT"),
+                Sheet::Text("Lunch"),
+                Sheet::Text("Food"),
+                Sheet::Text("A1"),
+                Sheet::Empty,
+            ],
+            vec![
+                Sheet::Text("nope"),
+                Sheet::Number(3.0),
+                Sheet::Text("expense"),
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+            ],
+            vec![
+                Sheet::Text("2026-01-11"),
+                Sheet::Text("-5"),
+                Sheet::Text("expense"),
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+            ],
+            vec![
+                Sheet::Text("2026-01-11"),
+                Sheet::Number(5.0),
+                Sheet::Text("sideways"),
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+            ],
+            // A cell only under no header: skipped, not rejected.
+            vec![
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Text("note"),
+            ],
+            vec![
+                Sheet::Text("1/13/2026"),
+                Sheet::Number(4.0),
+                Sheet::Number(1.0),
+                Sheet::Empty,
+                Sheet::Owned("c".repeat(201)),
+                Sheet::Empty,
+                Sheet::Empty,
+            ],
+            // A date serial in a plain number cell; an amount finer than stored; no category.
+            vec![
+                Sheet::Number(46033.0),
+                Sheet::Number(7.123_456),
+                Sheet::Number(2.0),
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Bool(true),
+            ],
+            vec![
+                Sheet::Text("2026-01-12"),
+                Sheet::Number(0.000_04),
+                Sheet::Text("expense"),
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+                Sheet::Empty,
+            ],
+        ]);
+        let content = workbook(rows);
+
+        let job = imported(
+            &token,
+            import_body(
+                &wallet,
+                serde_json::json!(1),
+                &content,
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!((3, 9, 3, 1, 5), counts(&job), "{job}");
+        assert_eq!(3, job["sourceType"]);
+        assert!(job["failureReason"].is_null());
+        let records = records_of(&token, &job);
+        let outcomes: Vec<(i64, Value, Value, Value)> = records
+            .iter()
+            .map(|record| {
+                (
+                    record["outcome"].as_i64().unwrap(),
+                    record["amount"].clone(),
+                    record["occurredOn"].clone(),
+                    record["rejectionReason"].clone(),
+                )
+            })
+            .collect();
+        let rejected = |reason: &str| Value::String(reason.to_owned());
+        assert_eq!(
+            vec![
+                (
+                    1,
+                    serde_json::json!("10"),
+                    serde_json::json!("2026-01-10"),
+                    Value::Null
+                ),
+                (
+                    1,
+                    serde_json::json!("12.5"),
+                    serde_json::json!("2026-01-15"),
+                    Value::Null
+                ),
+                (
+                    2,
+                    serde_json::json!("10"),
+                    serde_json::json!("2026-01-10"),
+                    Value::Null
+                ),
+                (
+                    3,
+                    serde_json::json!("3"),
+                    Value::Null,
+                    rejected("The row date could not be parsed.")
+                ),
+                (
+                    3,
+                    Value::Null,
+                    serde_json::json!("2026-01-11"),
+                    rejected("The row amount could not be parsed.")
+                ),
+                (
+                    3,
+                    serde_json::json!("5"),
+                    serde_json::json!("2026-01-11"),
+                    rejected("The row direction could not be parsed.")
+                ),
+                (
+                    3,
+                    serde_json::json!("4"),
+                    serde_json::json!("2026-01-13"),
+                    rejected("The row category cannot exceed 200 characters.")
+                ),
+                (
+                    1,
+                    serde_json::json!("7.1235"),
+                    serde_json::json!("2026-01-11"),
+                    Value::Null
+                ),
+                (
+                    3,
+                    Value::Null,
+                    serde_json::json!("2026-01-12"),
+                    rejected("The row amount could not be parsed.")
+                ),
+            ],
+            outcomes
+        );
+        // Every header column's text, escaped as System.Text.Json escapes it.
+        assert_eq!(
+            "{\"Date\":\"1/10/2026\",\"Amount\":\"10\",\"Direction\":\"expense\",\"Memo\":\"Lunch \\u0026 \\u003Ctea\\u003E\",\"Category\":\"food\",\"Id\":\"A1\",\"Extra\":\"\\u00E9\"}",
+            records[0]["rawPayload"]
+        );
+        assert_eq!(
+            "TRUE",
+            serde_json::from_str::<Value>(records[7]["rawPayload"].as_str().unwrap()).unwrap()["Extra"]
+        );
+        assert_eq!(
+            ("A1", true),
+            (
+                records[0]["externalId"].as_str().unwrap(),
+                records[0]["hasLiveTransaction"].as_bool().unwrap()
+            )
+        );
+        assert!(records[2]["transactionId"].is_null());
+
+        let lunch = transaction_of(&token, records[0]["transactionId"].as_str().unwrap());
+        assert_eq!(
+            (food.as_str(), "Lunch & <tea>", 3, true, 1, "BRL"),
+            (
+                lunch["categoryId"].as_str().unwrap(),
+                lunch["description"].as_str().unwrap(),
+                lunch["sourceType"].as_i64().unwrap(),
+                lunch["isReconciled"].as_bool().unwrap(),
+                lunch["direction"].as_i64().unwrap(),
+                lunch["currencyCode"].as_str().unwrap()
+            )
+        );
+        assert_eq!(job["id"], lunch["importJobId"]);
+        assert_eq!("10", lunch["importedAmount"]);
+        assert_eq!("2026-01-10", lunch["importedOccurredOn"]);
+        let pay = transaction_of(&token, records[1]["transactionId"].as_str().unwrap());
+        assert_eq!(
+            ("Pay", "Salary", 2),
+            (
+                pay["description"].as_str().unwrap(),
+                pay["categoryName"].as_str().unwrap(),
+                pay["direction"].as_i64().unwrap()
+            )
+        );
+        let third = transaction_of(&token, records[7]["transactionId"].as_str().unwrap());
+        assert_eq!(
+            ("Uncategorized", Value::Null),
+            (
+                third["categoryName"].as_str().unwrap(),
+                third["description"].clone()
+            )
+        );
+        assert_ne!(lunch["importedRecordId"], third["importedRecordId"]);
+
+        // Imported again, every stored row is a duplicate; deleting one transaction frees it.
+        let again = imported(
+            &token,
+            import_body(
+                &wallet,
+                serde_json::json!("Account"),
+                &content,
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!((3, 9, 0, 4, 5), counts(&again));
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &serde_json::json!({"token": token, "route": {"id": records[1]["transactionId"]}})
+                    .to_string()
+            )
+            .status
+        );
+        assert!(
+            !records_of(&token, &job)[1]["hasLiveTransaction"]
+                .as_bool()
+                .unwrap()
+        );
+        // Without category creation:
+        let third_time = imported(
+            &token,
+            import_body(
+                &wallet,
+                serde_json::json!(1),
+                &content,
+                serde_json::json!({"createMissingCategories": "false"}),
+            ),
+        );
+        // The over-long category now rejects nothing: its row goes to Uncategorized too.
+        assert_eq!((3, 9, 2, 3, 4), counts(&third_time));
+        // An existing category is still used; an unknown one goes to Uncategorized.
+        let third_records = records_of(&token, &third_time);
+        let category_of = |index: usize| {
+            transaction_of(
+                &token,
+                third_records[index]["transactionId"].as_str().unwrap(),
+            )["categoryName"]
+                .clone()
+        };
+        assert_eq!(
+            ("Salary", "Uncategorized"),
+            (
+                category_of(1).as_str().unwrap(),
+                category_of(6).as_str().unwrap()
+            )
+        );
+
+        // On a card, each charge joins its billing cycle's statement.
+        let card = create_card(&token, "BRL");
+        let charged = imported(
+            &token,
+            import_body(
+                &card,
+                serde_json::json!("creditCard"),
+                &workbook(vec![
+                    headers(),
+                    vec![
+                        Sheet::Text("2026-01-10"),
+                        Sheet::Number(30.0),
+                        Sheet::Text("expense"),
+                    ],
+                ]),
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!((3, 1, 1, 0, 0), counts(&charged));
+        let charge = transaction_of(
+            &token,
+            records_of(&token, &charged)[0]["transactionId"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(charge["statementId"].is_string(), "{charge}");
+        assert_eq!(card, charge["creditCardId"].as_str().unwrap());
+
+        // The same charge on another card is no duplicate.
+        let other_card = create_owned(
+            fortuna_api_credit_cards_post,
+            &token,
+            serde_json::json!({"name": "Other", "currencyCode": "BRL", "creditLimit": "100",
+                "closingDay": 5, "dueDay": 15}),
+        );
+        let elsewhere = imported(
+            &token,
+            import_body(
+                &other_card,
+                serde_json::json!(2),
+                &workbook(vec![
+                    headers(),
+                    vec![
+                        Sheet::Text("2026-01-10"),
+                        Sheet::Number(30.0),
+                        Sheet::Text("expense"),
+                    ],
+                ]),
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!((3, 1, 1, 0, 0), counts(&elsewhere));
+        // A duplicate needs the same amount, and the same external id when the row has one; a
+        // category is matched among root categories only; an over-long external id is dropped.
+        let groceries = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Groceries", "parentId": food}),
+        );
+        let distinct = imported(
+            &token,
+            import_body(
+                &wallet,
+                serde_json::json!(1),
+                &workbook(vec![
+                    headers(),
+                    vec![
+                        Sheet::Text("2026-01-10"),
+                        Sheet::Number(11.0),
+                        Sheet::Text("expense"),
+                    ],
+                    vec![
+                        Sheet::Text("2026-01-10"),
+                        Sheet::Number(10.0),
+                        Sheet::Text("expense"),
+                        Sheet::Empty,
+                        Sheet::Text("Groceries"),
+                        Sheet::Text("A9"),
+                    ],
+                    vec![
+                        Sheet::Text("2026-01-12"),
+                        Sheet::Number(1.0),
+                        Sheet::Text("expense"),
+                        Sheet::Empty,
+                        Sheet::Empty,
+                        Sheet::Owned("x".repeat(201)),
+                    ],
+                ]),
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!((3, 3, 3, 0, 0), counts(&distinct));
+        let distinct_records = records_of(&token, &distinct);
+        assert!(distinct_records[2]["externalId"].is_null());
+        let filed = transaction_of(
+            &token,
+            distinct_records[1]["transactionId"].as_str().unwrap(),
+        );
+        assert_eq!("Groceries", filed["categoryName"]);
+        assert_ne!(groceries.as_str(), filed["categoryId"].as_str().unwrap());
+
+        // An amount the store cannot hold fails the whole import and keeps nothing.
+        let overflow = imported(
+            &token,
+            import_body(
+                &wallet,
+                serde_json::json!(1),
+                &workbook(vec![
+                    headers(),
+                    vec![
+                        Sheet::Text("2026-02-01"),
+                        Sheet::Number(1.0),
+                        Sheet::Text("expense"),
+                        Sheet::Empty,
+                        Sheet::Text("Brand new"),
+                    ],
+                    vec![
+                        Sheet::Text("2026-02-02"),
+                        Sheet::Number(1e15),
+                        Sheet::Text("expense"),
+                    ],
+                ]),
+                serde_json::json!({}),
+            ),
+        );
+        assert_eq!((4, 0, 0, 0, 0), counts(&overflow));
+        assert_eq!(
+            "The import could not be processed.",
+            overflow["failureReason"]
+        );
+        assert!(records_of(&token, &overflow).is_empty());
+        let categories = call(
+            fortuna_api_categories_get,
+            &serde_json::json!({"token": token}).to_string(),
+        );
+        assert!(!categories.body.contains("Brand new"));
+
+        // The list filters, sorts and pages as the HTTP host does.
+        let listed = |query: Value| {
+            let response = call(
+                fortuna_api_import_jobs_get,
+                &serde_json::json!({"token": token, "query": query}).to_string(),
+            );
+            (response.status, body_of(&response))
+        };
+        let (status, all) = listed(serde_json::json!({}));
+        assert_eq!(
+            (FORTUNA_STATUS_OK, 7),
+            (status, all["totalItems"].as_i64().unwrap())
+        );
+        assert_eq!("Import jobs listed successfully.", all["messages"][0]);
+        assert_eq!(overflow["id"], all["data"][0]["id"]);
+        let (_, failed) = listed(
+            serde_json::json!({"status": "Failed", "sortBy": "createdAt", "descending": false}),
+        );
+        assert_eq!(1, failed["totalItems"]);
+        let (_, oldest) = listed(
+            serde_json::json!({"sourceType": 3, "sortBy": "updatedAt", "descending": "false", "pageSize": 1}),
+        );
+        assert_eq!(job["id"], oldest["data"][0]["id"]);
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!([
+                    "SourceType is invalid.",
+                    "Status is invalid.",
+                    "SortBy is not supported."
+                ])
+            ),
+            {
+                let (status, body) = listed(
+                    serde_json::json!({"sourceType": 9, "status": "done", "sortBy": "amount"}),
+                );
+                (status, body["errors"].clone())
+            }
+        );
+        let foreign = call(
+            fortuna_api_import_jobs_by_id_records_get,
+            &serde_json::json!({"token": token, "route": {"id": Uuid::new_v4()}}).to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_NOT_FOUND, foreign.status);
+        assert_eq!(
+            "The import job was not found.",
+            body_of(&foreign)["errors"][0]
+        );
+
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_invalid_imports_when_requested_then_they_are_refused_and_failed_jobs_retry() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let wallet = account_in(&token, "Wallet", "BRL", "0");
+        let content = workbook(vec![
+            headers(),
+            vec![
+                Sheet::Text("2026-03-01"),
+                Sheet::Number(9.0),
+                Sheet::Text("expense"),
+            ],
+        ]);
+        let refused = |body: Value| {
+            let response = import(&token, body);
+            (response.status, body_of(&response)["errors"].clone())
+        };
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!([
+                    "TargetId is required.",
+                    "TargetType must be 'account' or 'creditCard'.",
+                    "A workbook file is required.",
+                    "DateColumn is required.",
+                    "AmountColumn is required.",
+                    "DirectionColumn is required."
+                ])
+            ),
+            refused(serde_json::json!({}))
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!([
+                    "TargetType must be 'account' or 'creditCard'.",
+                    "The file is not a readable Excel workbook.",
+                    "The workbook file name cannot exceed 300 characters.",
+                    "Mapped columns must be distinct."
+                ])
+            ),
+            refused(import_body(
+                &wallet,
+                serde_json::json!(3),
+                b"%PDF-1.4",
+                serde_json::json!({"fileName": "x".repeat(301), "amountColumn": " date "})
+            ))
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!(["The workbook exceeds the configured size limit."])
+            ),
+            refused(import_body(
+                &wallet,
+                serde_json::json!(1),
+                &[b'P', b'K', 3, 4].repeat(2_621_441),
+                serde_json::json!({})
+            ))
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!(["The mapped column 'Reference' was not found in the workbook."])
+            ),
+            refused(import_body(
+                &wallet,
+                serde_json::json!(1),
+                &content,
+                serde_json::json!({"externalIdColumn": "Reference"})
+            ))
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!(["The file is not a readable Excel workbook."])
+            ),
+            refused(import_body(
+                &wallet,
+                serde_json::json!(1),
+                &workbook(vec![vec![Sheet::Text("Date"), Sheet::Text("date")]]),
+                serde_json::json!({})
+            ))
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_NOT_FOUND,
+                serde_json::json!(["The import target was not found."])
+            ),
+            refused(import_body(
+                &Uuid::new_v4().to_string(),
+                serde_json::json!(1),
+                &content,
+                serde_json::json!({})
+            ))
+        );
+        let route = serde_json::json!({"token": token, "route": {"id": wallet}}).to_string();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_accounts_by_id_delete, &route).status
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_CONFLICT,
+                serde_json::json!(["The import target is deleted."])
+            ),
+            refused(import_body(
+                &wallet,
+                serde_json::json!(1),
+                &content,
+                serde_json::json!({})
+            ))
+        );
+
+        // A job whose target went away while it waited fails with the reason, and a retry
+        // processes the kept file once the target is back.
+        let connection = Connection::open(&path).unwrap();
+        let user_id: String = connection
+            .query_row("SELECT public_id FROM native_user_profile", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let job_id = Uuid::new_v4();
+        connection
+            .execute(
+                "INSERT INTO native_operation_job(public_id, user_id, kind, status, progress,
+                     request_json, created_at, updated_at)
+                 VALUES (?1, ?2, '/api/imports/excel', 1, 0, ?3, '2026-03-01T00:00:00.0000000Z',
+                     '2026-03-01T00:00:00.0000000Z')",
+                params![
+                    job_id.to_string(),
+                    user_id,
+                    serde_json::json!({"targetId": wallet, "targetType": 1,
+                        "fileName": "bank.xlsx", "createMissingCategories": false,
+                        "mapping": {"dateColumn": "Date", "amountColumn": "Amount",
+                            "directionColumn": "Direction"}})
+                    .to_string()
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO native_import_file(job_id, content) VALUES (?1, ?2)",
+                params![job_id.to_string(), content],
+            )
+            .unwrap();
+        import::process(
+            &current_core().unwrap().store,
+            Uuid::parse_str(&user_id).unwrap(),
+            job_id,
+        );
+        let failed = finished_job(&token, &job_id.to_string())["data"].clone();
+        assert_eq!(
+            (4, 0),
+            (
+                failed["status"].as_i64().unwrap(),
+                failed["processedCount"].as_i64().unwrap()
+            )
+        );
+        assert_eq!(
+            "The import target was deleted or removed while the import ran.",
+            failed["failureReason"]
+        );
+
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_accounts_by_id_restore_post, &route).status
+        );
+        let job_route = serde_json::json!({"token": token, "route": {"id": job_id}}).to_string();
+        let retried = call(fortuna_api_import_jobs_by_id_retry_post, &job_route);
+        assert_eq!(FORTUNA_STATUS_ACCEPTED, retried.status, "{}", retried.body);
+        let retried = body_of(&retried);
+        assert_eq!(
+            "Import job retry queued successfully.",
+            retried["messages"][0]
+        );
+        assert_eq!(
+            (1, 3),
+            (
+                retried["data"]["status"].as_i64().unwrap(),
+                retried["data"]["sourceType"].as_i64().unwrap()
+            )
+        );
+        let completed = finished_job(&token, &job_id.to_string())["data"].clone();
+        assert_eq!((3, 1, 1, 0, 0), counts(&completed));
+        // A finished job is not run again.
+        import::process(
+            &current_core().unwrap().store,
+            Uuid::parse_str(&user_id).unwrap(),
+            job_id,
+        );
+        assert_eq!(
+            (3, 1, 1, 0, 0),
+            counts(&finished_job(&token, &job_id.to_string())["data"])
+        );
+        let again = call(fortuna_api_import_jobs_by_id_retry_post, &job_route);
+        assert_eq!(FORTUNA_STATUS_CONFLICT, again.status);
+        assert_eq!(
+            "Only a failed import job can be retried.",
+            body_of(&again)["errors"][0]
+        );
+        let missing = call(
+            fortuna_api_import_jobs_by_id_retry_post,
+            &serde_json::json!({"token": token, "route": {"id": Uuid::new_v4()}}).to_string(),
+        );
+        assert_eq!(
+            (FORTUNA_STATUS_NOT_FOUND, "The import job was not found."),
+            (
+                missing.status,
+                body_of(&missing)["errors"][0].as_str().unwrap()
+            )
+        );
+
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Data-set exports (UC-73, #200)
+
+    fn exported(token: &str, body: Value) -> (Value, Vec<u8>) {
+        let response = call(
+            fortuna_api_exports_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        let body = body_of(&response);
+        let content = STANDARD
+            .decode(body["data"]["content"].as_str().unwrap())
+            .unwrap();
+        (body, content)
+    }
+
+    #[test]
+    fn given_records_when_exported_then_csv_xlsx_and_pdf_carry_rows_and_totals() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let ledger = aggregation_ledger(&token);
+        let request = |format: &str, extra: Value| {
+            let mut body = serde_json::json!({"recordSet": " Transactions ",
+                "columns": ["categoryName", "amount", "occurredOn"],
+                "filters": [{"field": "direction", "operator": "eq", "value": "Expense"},
+                    {"field": "amount", "operator": "gte", "value": "50"}],
+                "sorts": [{"field": "amount"}], "format": format});
+            for (field, value) in extra.as_object().unwrap() {
+                body[field] = value.clone();
+            }
+            body
+        };
+
+        // CSV in the locale asked for: its separator, numbers and dates; the currency column
+        // added for the money column; totals by currency without a display currency.
+        let (csv, content) = exported(
+            &token,
+            request("CSV", serde_json::json!({"locale": "en-us"})),
+        );
+        assert_eq!("The export was created successfully.", csv["messages"][0]);
+        let data = &csv["data"];
+        assert_eq!(
+            (1, 1, 3, "text/csv; charset=utf-8"),
+            (
+                data["delivery"].as_i64().unwrap(),
+                data["format"].as_i64().unwrap(),
+                data["rowCount"].as_i64().unwrap(),
+                data["contentType"].as_str().unwrap()
+            )
+        );
+        let file_name = data["fileName"].as_str().unwrap();
+        assert!(
+            file_name.starts_with("fortuna-transactions-") && file_name.ends_with(".csv"),
+            "{file_name}"
+        );
+        assert_eq!("fortuna-transactions-.csv".len() + 14, file_name.len());
+        assert_eq!(&[0xEF, 0xBB, 0xBF], &content[..3]);
+        assert_eq!(
+            "categoryName,amount,occurredOn,currencyCode\n\
+             Food,50,1/20/2026,BRL\n\
+             Groceries,100,1/10/2026,BRL\n\
+             Rent,300,2/5/2026,BRL\n\
+             \n\
+             Totals\n\
+             Column,Currency,Value\n\
+             amount,BRL,450\n",
+            String::from_utf8(content[3..].to_vec()).unwrap()
+        );
+
+        // The default locale is pt-BR; text that could run as a formula is neutralized and
+        // text holding the separator is quoted; a display currency converts the totals.
+        expense(&token, &ledger.wallet, &ledger.food, "12.5", "2026-03-01");
+        let formula = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": ledger.wallet, "direction": 1,
+                "amount": "1", "occurredOn": "2026-03-02", "categoryId": ledger.food,
+                "description": "=SUM(A1);x"}),
+        );
+        let (_, content) = exported(
+            &token,
+            serde_json::json!({"recordSet": "transactions",
+                "columns": ["description", "amount", "occurredOn", "currencyCode"],
+                "filters": [{"field": "occurredOn", "operator": "gte", "value": "2026-02-10"}],
+                "sorts": [{"field": "occurredOn"}], "format": "csv",
+                "displayCurrencyCode": "brl"}),
+        );
+        assert_eq!(
+            "description;amount;occurredOn;currencyCode\n\
+             ;10;10/02/2026;USD\n\
+             ;12,5;01/03/2026;BRL\n\
+             \"'=SUM(A1);x\";1;02/03/2026;BRL\n\
+             \n\
+             Totals\n\
+             Column;Currency;Value\n\
+             amount;BRL;63,5\n",
+            String::from_utf8(content[3..].to_vec()).unwrap()
+        );
+        assert!(!formula.is_empty());
+
+        // A workbook: one sheet of the same cells, the totals below a blank row.
+        let (xlsx, content) = exported(&token, request(" Excel ", serde_json::json!({})));
+        assert_eq!(
+            (
+                2,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ),
+            (
+                xlsx["data"]["format"].as_i64().unwrap(),
+                xlsx["data"]["contentType"].as_str().unwrap()
+            )
+        );
+        assert!(
+            xlsx["data"]["fileName"]
+                .as_str()
+                .unwrap()
+                .ends_with(".xlsx")
+        );
+        let mut workbook = ZipArchive::new(Cursor::new(content)).unwrap();
+        let mut sheet = String::new();
+        workbook
+            .by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut sheet)
+            .unwrap();
+        let cells: Vec<(String, String)> = sheet
+            .split("<c r=\"")
+            .skip(1)
+            .map(|cell| {
+                let reference = cell.split('"').next().unwrap().to_owned();
+                let text = cell
+                    .split("<t>")
+                    .nth(1)
+                    .unwrap()
+                    .split("</t>")
+                    .next()
+                    .unwrap();
+                (reference, text.to_owned())
+            })
+            .collect();
+        let expected: Vec<(String, String)> = [
+            ("A1", "categoryName"),
+            ("B1", "amount"),
+            ("C1", "occurredOn"),
+            ("D1", "currencyCode"),
+            ("A2", "Food"),
+            ("B2", "50"),
+            ("C2", "20/01/2026"),
+            ("D2", "BRL"),
+            ("A3", "Groceries"),
+            ("B3", "100"),
+            ("C3", "10/01/2026"),
+            ("D3", "BRL"),
+            ("A4", "Rent"),
+            ("B4", "300"),
+            ("C4", "05/02/2026"),
+            ("D4", "BRL"),
+            ("A6", "Totals"),
+            ("A7", "Column"),
+            ("B7", "Currency"),
+            ("C7", "Value"),
+            ("A8", "amount"),
+            ("B8", "BRL"),
+            ("C8", "450"),
+        ]
+        .iter()
+        .map(|(reference, text)| ((*reference).to_owned(), (*text).to_owned()))
+        .collect();
+        assert_eq!(expected, cells);
+        assert!(!sheet.contains("<row r=\"5\""), "{sheet}");
+        for part in [
+            "[Content_Types].xml",
+            "_rels/.rels",
+            "xl/workbook.xml",
+            "xl/_rels/workbook.xml.rels",
+        ] {
+            assert!(workbook.by_name(part).is_ok(), "{part}");
+        }
+
+        // A PDF: a title, the header, one line per row and the totals, with a valid xref.
+        let (pdf, content) = exported(
+            &token,
+            request("pdf", serde_json::json!({"locale": "en-US"})),
+        );
+        assert_eq!("application/pdf", pdf["data"]["contentType"]);
+        let text = content
+            .iter()
+            .map(|byte| char::from(*byte))
+            .collect::<String>();
+        assert!(text.starts_with("%PDF-1.4\n") && text.ends_with("%%EOF"));
+        for line in [
+            "(Fortuna export: transactions) Tj T*",
+            "(categoryName | amount | occurredOn | currencyCode) Tj T*",
+            "(Food | 50 | 1/20/2026 | BRL) Tj T*",
+            "(Totals) Tj T*",
+            "(amount | BRL | 450) Tj T*",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
+        let start: usize = text
+            .rsplit("startxref\n")
+            .next()
+            .unwrap()
+            .trim_end_matches("\n%%EOF")
+            .parse()
+            .unwrap();
+        assert!(text[start..].starts_with("xref\n0 6\n"));
+        let second = text[start..].lines().nth(4).unwrap();
+        let offset: usize = second[..10].parse().unwrap();
+        assert!(text[offset..].starts_with("2 0 obj\n<< /Type /Pages /Count 1"));
+
+        // The validator's and the reader's refusals.
+        let refusal = |body: Value| {
+            let response = call(
+                fortuna_api_exports_post,
+                &serde_json::json!({"token": token, "body": body}).to_string(),
+            );
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, response.status,
+                "{}",
+                response.body
+            );
+            body_of(&response)["errors"].clone()
+        };
+        assert_eq!(
+            serde_json::json!([
+                "RecordSet is required.",
+                "At least one column is required.",
+                "Format must be one of: csv, xlsx, pdf."
+            ]),
+            refusal(serde_json::json!({}))
+        );
+        assert_eq!(
+            serde_json::json!([
+                "Columns must not contain duplicates.",
+                "Locale must be a specific culture name.",
+                "DisplayCurrencyCode must be a three-letter currency code.",
+                "Every filter value is required.",
+                "Every sort field is required."
+            ]),
+            refusal(
+                serde_json::json!({"recordSet": "tags", "columns": ["name", "Name"],
+                "format": "pdf", "locale": "xx-YY", "displayCurrencyCode": "EURO",
+                "filters": [{"field": "name", "value": null}], "sorts": [{"field": " "}]})
+            )
+        );
+        assert_eq!(
+            serde_json::json!(["The display currency is not supported."]),
+            refusal(request(
+                "csv",
+                serde_json::json!({"displayCurrencyCode": "XYZ"})
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Column 'colour' is not supported by record set 'tags'."]),
+            refusal(
+                serde_json::json!({"recordSet": "tags", "columns": ["colour"],
+                "format": "csv"})
+            )
+        );
+
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Table report (UC-67, #200)
+
+    fn table(token: &str, body: Value) -> Response {
+        call(
+            fortuna_api_reports_table_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        )
+    }
+
+    fn tabled(token: &str, body: Value) -> Value {
+        let response = table(token, body);
+        assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        body_of(&response)
+    }
+
+    fn column_of(report: &Value, column: &str) -> Vec<Value> {
+        report["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[column].clone())
+            .collect()
+    }
+
+    #[test]
+    fn given_records_when_queried_as_a_table_then_rows_filter_sort_page_and_total() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let ledger = aggregation_ledger(&token);
+        let expenses = |extra: Value| {
+            let mut body = serde_json::json!({"recordSet": "Transactions",
+                "columns": ["categoryName", "amount", "direction", "occurredOn", "currencyCode"],
+                "filters": [{"field": "direction", "operator": "eq", "value": "expense"},
+                    {"field": "amount", "operator": "gte", "value": "50"}],
+                "sorts": []});
+            for (field, value) in extra.as_object().unwrap() {
+                body[field] = value.clone();
+            }
+            tabled(&token, body)
+        };
+
+        // Live rows, newest first by default, with every selected column, and a money total
+        // converted per currency and date.
+        let report = expenses(serde_json::json!({}));
+        assert_eq!(
+            "The table was retrieved successfully.",
+            report["messages"][0]
+        );
+        let data = &report["data"];
+        assert_eq!("transactions", data["recordSet"]);
+        assert_eq!(
+            serde_json::json!([
+                {"name": "categoryName", "type": 2, "isNumeric": false, "currencyColumn": null},
+                {"name": "amount", "type": 4, "isNumeric": true, "currencyColumn": "currencyCode"},
+                {"name": "direction", "type": 8, "isNumeric": false, "currencyColumn": null},
+                {"name": "occurredOn", "type": 6, "isNumeric": false, "currencyColumn": null},
+                {"name": "currencyCode", "type": 2, "isNumeric": false, "currencyColumn": null}
+            ]),
+            data["columns"]
+        );
+        assert_eq!(
+            serde_json::json!({"categoryName": "Rent", "amount": "300", "direction": "Expense",
+                "occurredOn": "2026-02-05", "currencyCode": "BRL"}),
+            data["rows"][0]
+        );
+        assert_eq!(
+            vec!["Rent", "Food", "Groceries"],
+            column_of(&report, "categoryName")
+        );
+        assert_eq!(
+            (3, 1, 100),
+            (
+                data["totalCount"].as_i64().unwrap(),
+                data["pageNumber"].as_i64().unwrap(),
+                data["pageSize"].as_i64().unwrap()
+            )
+        );
+        let total = &data["totals"][0];
+        assert_eq!(
+            ("amount", "BRL", "450", true),
+            (
+                total["column"].as_str().unwrap(),
+                total["currencyCode"].as_str().unwrap(),
+                total["value"].as_str().unwrap(),
+                total["isFullyConverted"].as_bool().unwrap()
+            )
+        );
+        assert_eq!(
+            vec!["2026-01-10", "2026-01-20", "2026-02-05"],
+            total["conversions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|conversion| conversion["figureDate"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+
+        // Sorts, then pages.
+        let first = expenses(serde_json::json!({"sorts": [{"field": "AMOUNT"}], "pageSize": 2}));
+        assert_eq!(vec!["50", "100"], column_of(&first, "amount"));
+        assert_eq!(3, first["data"]["totalCount"]);
+        let second = expenses(
+            serde_json::json!({"sorts": [{"field": "amount"}], "pageSize": 2,
+            "pageNumber": 2}),
+        );
+        assert_eq!(vec!["300"], column_of(&second, "amount"));
+        let descending = expenses(serde_json::json!({"sorts":
+            [{"field": "categoryName", "descending": true}]}));
+        assert_eq!(
+            vec!["Rent", "Groceries", "Food"],
+            column_of(&descending, "categoryName")
+        );
+
+        // Nulls sort last ascending and first descending; ties fall back to the id; a null
+        // matches no filter, not even "not equal".
+        let by_counterparty = |descending: bool| {
+            column_of(
+                &expenses(
+                    serde_json::json!({"columns": ["categoryName", "counterpartyName"],
+                    "sorts": [{"field": "counterpartyName", "descending": descending}]}),
+                ),
+                "counterpartyName",
+            )
+        };
+        assert_eq!(
+            vec![Value::from("Market"), Value::Null, Value::Null],
+            by_counterparty(false)
+        );
+        assert_eq!(
+            vec![Value::Null, Value::Null, Value::from("Market")],
+            by_counterparty(true)
+        );
+        let tied = column_of(
+            &expenses(serde_json::json!({"columns": ["id"],
+                "sorts": [{"field": "direction"}]})),
+            "id",
+        );
+        let mut ascending = tied.clone();
+        ascending.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+        assert_eq!(ascending, tied);
+        assert_eq!(
+            0,
+            expenses(serde_json::json!({"filters": [
+                {"field": "counterpartyName", "operator": "ne", "value": "Market"}]}))["data"]["totalCount"]
+        );
+        assert_eq!(
+            1,
+            expenses(serde_json::json!({"filters": [
+                {"field": "counterpartyName", "operator": "contains", "value": ""}]}))["data"]["totalCount"]
+        );
+
+        // Text filters: case-insensitive patterns, exact equality.
+        let names = |operator: &str, value: &str| {
+            column_of(
+                &expenses(serde_json::json!({"filters": [
+                    {"field": "direction", "operator": "eq", "value": "Expense"},
+                    {"field": "amount", "operator": "gte", "value": "50"},
+                    {"field": "categoryName", "operator": operator, "value": value}]})),
+                "categoryName",
+            )
+        };
+        assert_eq!(vec!["Groceries"], names("contains", "OCER"));
+        assert_eq!(vec!["Rent"], names("startsWith", "re"));
+        assert_eq!(vec!["Food"], names("endswith", "OD"));
+        assert_eq!(Vec::<Value>::new(), names("eq", "food"));
+        assert_eq!(vec!["Food", "Groceries"], names("ne", "Rent"));
+
+        // Other currencies convert at the figure's date; without a rate, the total is empty.
+        let dollars = tabled(
+            &token,
+            serde_json::json!({"recordSet": "transactions", "columns": ["amount"],
+                "filters": [{"field": "currencyCode", "operator": "eq", "value": "USD"}],
+                "sorts": []}),
+        );
+        assert_eq!(
+            serde_json::json!([{"amount": "10"}]),
+            dollars["data"]["rows"]
+        );
+        let conversion = &dollars["data"]["totals"][0]["conversions"][0];
+        assert_eq!(
+            ("USD", "10", "50", "5"),
+            (
+                conversion["sourceCurrencyCode"].as_str().unwrap(),
+                conversion["sourceValue"].as_str().unwrap(),
+                conversion["convertedValue"].as_str().unwrap(),
+                conversion["appliedRate"].as_str().unwrap()
+            )
+        );
+        let euros = expenses(serde_json::json!({"displayCurrencyCode": "eur"}));
+        assert_eq!(Value::Null, euros["data"]["totals"][0]["value"]);
+        assert_eq!(false, euros["data"]["totals"][0]["isFullyConverted"]);
+        assert_eq!(
+            serde_json::json!([{"baseCurrencyCode": "BRL", "quoteCurrencyCode": "EUR"}]),
+            euros["data"]["missingRates"]
+        );
+
+        // Other record sets: their joins, default orders and non-monetary totals.
+        let card = create_card(&token, "BRL");
+        charge(&token, &card, &ledger.food, 1, "20", "2026-03-02");
+        let accounts = tabled(
+            &token,
+            serde_json::json!({"recordSet": "accounts",
+                "columns": ["name", "openingBalance", "accountType"], "filters": [], "sorts": []}),
+        );
+        assert_eq!(
+            vec!["Dollars", "Savings", "Wallet"],
+            column_of(&accounts, "name")
+        );
+        assert_eq!(
+            Value::from("0"),
+            accounts["data"]["rows"][0]["openingBalance"]
+        );
+        let today = chrono::Utc::now().date_naive().to_string();
+        assert_eq!(
+            vec![today.as_str(), today.as_str()],
+            accounts["data"]["totals"][0]["conversions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|conversion| conversion["figureDate"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+
+        // A closed account's transactions and a deleted transaction's attachments are gone.
+        let old = account_in(&token, "Old", "BRL", "0");
+        let receipt_holder = expense(&token, &old, &ledger.food, "70", "2026-03-03");
+        let attached = call(
+            fortuna_api_transactions_by_id_attachments_post,
+            &serde_json::json!({"token": token, "route": {"id": receipt_holder},
+                "body": {"fileName": "receipt.pdf", "contentType": "application/pdf",
+                    "content": "JVBERi0xLjQ="}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
+        let seventy = serde_json::json!({"recordSet": "transactions",
+            "columns": ["attachmentNames"],
+            "filters": [{"field": "amount", "operator": "eq", "value": "70"}], "sorts": []});
+        assert_eq!(
+            serde_json::json!([{"attachmentNames": "receipt.pdf"}]),
+            tabled(&token, seventy.clone())["data"]["rows"]
+        );
+        let attachments = serde_json::json!({"recordSet": "attachments",
+            "columns": ["fileName", "sizeInBytes"], "filters": [], "sorts": []});
+        assert_eq!(1, tabled(&token, attachments.clone())["data"]["totalCount"]);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_accounts_by_id_delete, &routed(&token, &old)).status
+        );
+        assert_eq!(0, tabled(&token, seventy)["data"]["totalCount"]);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(&token, &receipt_holder)
+            )
+            .status
+        );
+        assert_eq!(0, tabled(&token, attachments)["data"]["totalCount"]);
+
+        let cards = tabled(
+            &token,
+            serde_json::json!({"recordSet": "creditcards", "columns": ["name", "closingDay"],
+                "filters": [], "sorts": []}),
+        );
+        assert_eq!(
+            serde_json::json!([5]),
+            serde_json::json!(column_of(&cards, "closingDay"))
+        );
+        assert_eq!(
+            serde_json::json!([{"column": "closingDay", "currencyCode": null, "value": "5",
+                "isFullyConverted": false, "conversions": [{"sourceCurrencyCode": null,
+                    "sourceValue": "5", "figureDate": null, "convertedValue": "5",
+                    "appliedRate": null, "rateDate": null, "rateSource": null,
+                    "unconvertedReason": null}]}]),
+            cards["data"]["totals"]
+        );
+        let categories = tabled(
+            &token,
+            serde_json::json!({"recordSet": "categories", "columns": ["name", "parentName"],
+                "filters": [{"field": "parentName", "operator": "eq", "value": "Food"}],
+                "sorts": []}),
+        );
+        assert_eq!(
+            serde_json::json!([{"name": "Groceries", "parentName": "Food"}]),
+            categories["data"]["rows"]
+        );
+        let statements = tabled(
+            &token,
+            serde_json::json!({"recordSet": "creditCardStatements",
+                "columns": ["creditCardName", "purchaseTotal", "amountDue", "status"],
+                "filters": [], "sorts": []}),
+        );
+        assert_eq!(
+            serde_json::json!({"creditCardName": "Card BRL", "purchaseTotal": "20",
+                "amountDue": "20", "status": "Open"}),
+            statements["data"]["rows"][0]
+        );
+        let transfers = tabled(
+            &token,
+            serde_json::json!({"recordSet": "transfers",
+                "columns": ["occurredOn", "appliedRate"], "filters": [], "sorts": []}),
+        );
+        assert_eq!(
+            serde_json::json!([{"occurredOn": "2026-01-12", "appliedRate": null}]),
+            transfers["data"]["rows"]
+        );
+        assert_eq!("0", transfers["data"]["totals"][0]["value"]);
+        let deleted_only = tabled(
+            &token,
+            serde_json::json!({"recordSet": "transactions", "columns": ["amount"],
+                "filters": [{"field": "amount", "operator": "eq", "value": "999"}],
+                "sorts": []}),
+        );
+        assert_eq!(0, deleted_only["data"]["totalCount"]);
+        assert_eq!(serde_json::json!([]), deleted_only["data"]["totals"]);
+
+        // The reader's refusals name what it does not support.
+        let refusal = |body: Value| {
+            let response = table(&token, body);
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, response.status,
+                "{}",
+                response.body
+            );
+            body_of(&response)["errors"].clone()
+        };
+        let query = |record_set: &str, columns: Value, filters: Value, sorts: Value| {
+            serde_json::json!({"recordSet": record_set, "columns": columns,
+                "filters": filters, "sorts": sorts})
+        };
+        assert_eq!(
+            serde_json::json!([
+                "Record set 'nope' is not supported. Supported record sets: accounts, attachments, budgets, categories, connections, counterparties, creditCards, creditCardStatements, goals, importJobs, installmentPlans, investmentMovements, investments, investmentValuations, recurringTransactions, tags, transactions, transfers."
+            ]),
+            refusal(query(
+                "nope",
+                serde_json::json!(["id"]),
+                serde_json::json!([]),
+                serde_json::json!([])
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Column 'colour' is not supported by record set 'tags'."]),
+            refusal(query(
+                "tags",
+                serde_json::json!(["name", "colour"]),
+                serde_json::json!([]),
+                serde_json::json!([])
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Filter field 'colour' is not supported by record set 'tags'."]),
+            refusal(query(
+                "tags",
+                serde_json::json!(["name"]),
+                serde_json::json!([{"field": "colour", "operator": "eq", "value": "x"}]),
+                serde_json::json!([])
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Filter operator 'gt' is not supported for field 'name'."]),
+            refusal(query(
+                "tags",
+                serde_json::json!(["name"]),
+                serde_json::json!([{"field": "NAME", "operator": "gt", "value": "x"}]),
+                serde_json::json!([])
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Filter operator 'gte' is not supported for field 'id'."]),
+            refusal(query(
+                "tags",
+                serde_json::json!(["name"]),
+                serde_json::json!([{"field": "id", "operator": "gte", "value": Uuid::new_v4()}]),
+                serde_json::json!([])
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Filter value 'abc' is invalid for field 'amount'."]),
+            refusal(query(
+                "transactions",
+                serde_json::json!(["amount"]),
+                serde_json::json!([{"field": "amount", "operator": "lt", "value": "abc"}]),
+                serde_json::json!([])
+            ))
+        );
+        assert_eq!(
+            serde_json::json!(["Sort field 'colour' is not supported by record set 'tags'."]),
+            refusal(query(
+                "tags",
+                serde_json::json!(["name"]),
+                serde_json::json!([]),
+                serde_json::json!([{"field": "colour"}])
+            ))
+        );
+
+        // The HTTP validator's messages, in its order.
+        assert_eq!(
+            serde_json::json!(["RecordSet is required.", "At least one column is required."]),
+            refusal(serde_json::json!({}))
+        );
+        assert_eq!(
+            serde_json::json!([
+                "Columns must not contain duplicates.",
+                "PageNumber must be at least 1.",
+                "PageSize must be at least 1.",
+                "Filters must be a list; send an empty list for none.",
+                "Every sort field is required.",
+                "DisplayCurrencyCode must be a three-letter currency code."
+            ]),
+            refusal(
+                serde_json::json!({"recordSet": "tags", "columns": ["name", " NAME "],
+                "pageNumber": 0, "pageSize": 0, "filters": null, "sorts": [{"field": ""}],
+                "displayCurrencyCode": "EURO"})
+            )
+        );
+        assert_eq!(
+            serde_json::json!([
+                "Every filter operator is required.",
+                "Every filter value is required."
+            ]),
+            refusal(query(
+                "tags",
+                serde_json::json!(["name"]),
+                serde_json::json!([{"field": "name", "operator": "", "value": null}]),
+                serde_json::json!([])
+            ))
+        );
+        let unsupported = table(
+            &token,
+            serde_json::json!({"recordSet": "tags", "columns": ["name"],
+                "displayCurrencyCode": "XYZ"}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, unsupported.status);
+        let unsupported = body_of(&unsupported);
+        assert_eq!(
+            serde_json::json!(["The display currency is not supported."]),
+            unsupported["errors"]
+        );
+        assert_eq!(
+            "Currency 'XYZ' is not present in the reference set.",
+            unsupported["messages"][0]
+        );
+
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Net position and projections (UC-70, UC-71, UC-72, #200).
+
+    fn queried(function: NativeOperationFunction, token: &str, query: Value) -> Response {
+        call(
+            function,
+            &serde_json::json!({"token": token, "query": query}).to_string(),
+        )
+    }
+
+    #[test]
+    fn given_accounts_cards_and_investments_when_the_net_position_is_asked_then_each_currency_nets_and_converts()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let today = chrono::Utc::now().date_naive();
+        let day = |offset: i64| (today + chrono::Duration::days(offset)).to_string();
+        let category = test_category(&token);
+        let wallet = account_in(&token, "Wallet", "BRL", "1000");
+        create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": wallet, "direction": 2, "amount": "200",
+                "occurredOn": day(-1), "categoryId": category, "tags": []}),
+        );
+        expense(&token, &wallet, &category, "50", &day(0));
+        expense(&token, &wallet, &category, "999", &day(1));
+        account_in(&token, "Dollars", "USD", "100");
+        rate(&token, "USD", "BRL", "5", "2026-01-01");
+        let closed = account_in(&token, "Closed", "BRL", "5000");
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_accounts_by_id_delete, &routed(&token, &closed)).status
+        );
+        let card = create_card(&token, "BRL");
+        charge(&token, &card, &category, 1, "300", &day(0));
+        let fund = create_owned(
+            fortuna_api_investments_post,
+            &token,
+            serde_json::json!({"instrument": "Fund", "investmentType": 1, "currencyCode": "BRL"}),
+        );
+        let valued = call(
+            fortuna_api_investments_by_id_valuations_post,
+            &serde_json::json!({"token": token, "route": {"id": fund},
+                "body": {"value": "500", "valuedOn": day(-1)}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, valued.status, "{}", valued.body);
+
+        let position = queried(
+            fortuna_api_reports_net_position_get,
+            &token,
+            serde_json::json!({}),
+        );
+
+        assert_eq!(FORTUNA_STATUS_OK, position.status, "{}", position.body);
+        let position = body_of(&position);
+        assert_eq!(
+            serde_json::json!(["The net position was retrieved successfully."]),
+            position["messages"]
+        );
+        let data = &position["data"];
+        assert_eq!(today.to_string(), data["asOf"]);
+        assert_eq!("BRL", data["displayCurrencyCode"]);
+        // 1150 + 500 - 300, plus 100 USD at 5.
+        assert_eq!("1850", data["total"]);
+        assert_eq!(Value::Bool(true), data["isFullyConverted"]);
+        assert_eq!(serde_json::json!([]), data["missingRates"]);
+        assert_eq!(
+            serde_json::json!([
+                {"sourceCurrencyCode": "BRL", "financialAccounts": "1150", "investments": "500",
+                    "creditCards": "300", "sourceNet": "1350", "displayNet": "1350",
+                    "appliedRate": null, "rateDate": null, "rateSource": null,
+                    "unconvertedReason": null},
+                {"sourceCurrencyCode": "USD", "financialAccounts": "100", "investments": "0",
+                    "creditCards": "0", "sourceNet": "100", "displayNet": "500",
+                    "appliedRate": "5", "rateDate": "2026-01-01", "rateSource": 2,
+                    "unconvertedReason": null}
+            ]),
+            data["currencyGroups"]
+        );
+
+        // Before the records were created only the accounts' opening balances count.
+        let yesterday = body_of(&queried(
+            fortuna_api_reports_net_position_get,
+            &token,
+            serde_json::json!({"asOf": day(-1), "displayCurrencyCode": "brl"}),
+        ));
+        assert_eq!("1500", yesterday["data"]["total"]);
+        assert_eq!(
+            "1000",
+            yesterday["data"]["currencyGroups"][0]["financialAccounts"]
+        );
+        assert_eq!("0", yesterday["data"]["currencyGroups"][0]["creditCards"]);
+        assert_eq!("0", yesterday["data"]["currencyGroups"][0]["investments"]);
+
+        let euros = create_card(&token, "EUR");
+        charge(&token, &euros, &category, 1, "10", &day(0));
+        let partial = body_of(&queried(
+            fortuna_api_reports_net_position_get,
+            &token,
+            serde_json::json!({}),
+        ));
+        assert_eq!(
+            serde_json::json!([
+                "The net position was returned by source currency because one or more rates were unavailable."
+            ]),
+            partial["messages"]
+        );
+        assert_eq!(Value::Null, partial["data"]["total"]);
+        assert_eq!(Value::Bool(false), partial["data"]["isFullyConverted"]);
+        assert_eq!(
+            serde_json::json!([{"baseCurrencyCode": "EUR", "quoteCurrencyCode": "BRL"}]),
+            partial["data"]["missingRates"]
+        );
+        let eur = &partial["data"]["currencyGroups"][1];
+        assert_eq!("EUR", eur["sourceCurrencyCode"]);
+        assert_eq!("-10", eur["sourceNet"]);
+        assert_eq!(Value::Null, eur["displayNet"]);
+        assert_eq!(
+            "No exchange rate has ever been stored for this currency pair.",
+            eur["unconvertedReason"]
+        );
+
+        let invalid = queried(
+            fortuna_api_reports_net_position_get,
+            &token,
+            serde_json::json!({"displayCurrencyCode": "US", "asOf": "1800-01-01"}),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, invalid.status,
+            "{}",
+            invalid.body
+        );
+        assert_eq!(
+            serde_json::json!([
+                "DisplayCurrencyCode must be a three-letter currency code.",
+                "AsOf must be between 1900-01-01 and 2100-12-31."
+            ]),
+            body_of(&invalid)["errors"]
+        );
+        let unsupported = queried(
+            fortuna_api_reports_net_position_get,
+            &token,
+            serde_json::json!({"displayCurrencyCode": "XYZ"}),
+        );
+        assert_eq!(FORTUNA_STATUS_BAD_REQUEST, unsupported.status);
+        let unsupported = body_of(&unsupported);
+        assert_eq!(
+            "The display currency is not supported.",
+            unsupported["errors"][0]
+        );
+        assert_eq!(
+            "Currency 'XYZ' is not present in the reference set.",
+            unsupported["messages"][0]
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_installments_and_closed_statements_when_commitments_are_listed_then_each_is_due_converted_and_ordered()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let today = chrono::Utc::now().date_naive();
+        let category = test_category(&token);
+        let card = create_card(&token, "BRL");
+        charge(&token, &card, &category, 1, "120", "2026-01-10");
+        let past = body_of(&statements_of(&token, &card, serde_json::json!({})))["data"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_statements_by_id_close_post,
+                &routed(&token, &past)
+            )
+            .status
+        );
+        let plan = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "90", "installmentCount": 3,
+                "purchasedOn": today.to_string()}),
+        );
+        let installments = body_of(&plan)["data"]["installments"].clone();
+
+        let listed = queried(
+            fortuna_api_projections_commitments_get,
+            &token,
+            serde_json::json!({"horizonDays": 366}),
+        );
+
+        assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+        let listed = body_of(&listed);
+        assert_eq!(
+            serde_json::json!(["The committed obligations were retrieved successfully."]),
+            listed["messages"]
+        );
+        let data = &listed["data"];
+        assert_eq!(today.to_string(), data["asOf"]);
+        assert_eq!(
+            (today + chrono::Duration::days(366)).to_string(),
+            data["through"]
+        );
+        // The installment dated today is not future; the two others are, due with their
+        // statements; the overdue statement comes first.
+        assert_eq!("180", data["total"]);
+        let items = data["items"].as_array().unwrap();
+        assert_eq!(3, items.len());
+        assert_eq!(past, items[0]["id"]);
+        assert_eq!(2, items[0]["kind"]);
+        assert_eq!(Value::Bool(true), items[0]["isOverdue"]);
+        let past_statement = statement_of(&token, &past);
+        let due =
+            NaiveDate::parse_from_str(past_statement["dueDate"].as_str().unwrap(), "%Y-%m-%d")
+                .unwrap();
+        assert_eq!((today - due).num_days(), items[0]["daysOverdue"]);
+        assert_eq!(past_statement["periodStart"], items[0]["cycleStart"]);
+        assert_eq!("120", items[0]["amount"]);
+        assert_eq!("120", items[0]["displayAmount"]);
+        for (item, installment) in items[1..]
+            .iter()
+            .zip(installments.as_array().unwrap()[1..].iter())
+        {
+            assert_eq!(installment["transactionId"], item["id"]);
+            assert_eq!(1, item["kind"]);
+            assert_eq!(Value::Bool(false), item["isOverdue"]);
+            assert_eq!(0, item["daysOverdue"]);
+            assert_eq!("30", item["amount"]);
+            let statement = statement_of(&token, installment["statementId"].as_str().unwrap());
+            assert_eq!(statement["dueDate"], item["dueDate"]);
+            assert_eq!(statement["periodEnd"], item["cycleEnd"]);
+        }
+        let period_totals: Vec<&str> = data["periods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|period| period["total"].as_str().unwrap())
+            .collect();
+        assert_eq!(vec!["120", "30", "30"], period_totals);
+        assert!(
+            data["periods"][0]["periodStart"]
+                .as_str()
+                .unwrap()
+                .ends_with("-01")
+        );
+
+        let short = body_of(&queried(
+            fortuna_api_projections_commitments_get,
+            &token,
+            serde_json::json!({"horizonDays": 1}),
+        ));
+        assert_eq!("120", short["data"]["total"]);
+
+        let euros = create_card(&token, "EUR");
+        charge(&token, &euros, &category, 1, "10", "2026-01-10");
+        let euro_statement = body_of(&statements_of(&token, &euros, serde_json::json!({})))["data"]
+            [0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        call(
+            fortuna_api_statements_by_id_close_post,
+            &routed(&token, &euro_statement),
+        );
+        let partial = body_of(&queried(
+            fortuna_api_projections_commitments_get,
+            &token,
+            serde_json::json!({"horizonDays": 30}),
+        ));
+        assert_eq!(
+            serde_json::json!([
+                "The committed obligations include source amounts because one or more rates were unavailable."
+            ]),
+            partial["messages"]
+        );
+        assert_eq!(Value::Null, partial["data"]["total"]);
+        assert_eq!(
+            serde_json::json!([{"baseCurrencyCode": "EUR", "quoteCurrencyCode": "BRL"}]),
+            partial["data"]["missingRates"]
+        );
+
+        for (horizon, error) in [
+            (0, "HorizonDays must be greater than zero."),
+            (
+                367,
+                "HorizonDays cannot exceed the configured maximum of 366 days.",
+            ),
+        ] {
+            let refused = queried(
+                fortuna_api_projections_commitments_get,
+                &token,
+                serde_json::json!({"horizonDays": horizon}),
+            );
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                "{}",
+                refused.body
+            );
+            assert_eq!(error, body_of(&refused)["errors"][0]);
+        }
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_rules_obligations_and_history_when_cash_flow_is_projected_then_each_period_rolls_the_balance_forward()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let today = chrono::Utc::now().date_naive();
+        let day = |offset: i64| (today + chrono::Duration::days(offset)).to_string();
+        let category = test_category(&token);
+        let wallet = account_in(&token, "Wallet", "BRL", "1000");
+        expense(&token, &wallet, &category, "100", &day(0));
+        account_in(&token, "Dollars", "USD", "10");
+        rate(&token, "USD", "BRL", "5", "2026-01-01");
+        let project = |query: Value| queried(fortuna_api_projections_cash_flow_get, &token, query);
+
+        let flat = project(serde_json::json!({"horizonDays": 14, "periodicity": 1,
+            "includeEstimate": true}));
+        assert_eq!(FORTUNA_STATUS_OK, flat.status, "{}", flat.body);
+        let flat = body_of(&flat);
+        assert_eq!(
+            serde_json::json!(["The cash-flow projection was retrieved successfully."]),
+            flat["messages"]
+        );
+        assert_eq!("950", flat["data"]["startingBalance"]);
+        assert_eq!(
+            "No recurring transactions or committed obligations fall within the horizon.",
+            flat["data"]["flatReason"]
+        );
+        assert_eq!(
+            "The estimated component was omitted because fewer than 30 days of history are available.",
+            flat["data"]["estimateOmittedReason"]
+        );
+        assert_eq!(14, flat["data"]["periods"].as_array().unwrap().len());
+        assert_eq!(
+            serde_json::json!([{"baseCurrencyCode": "USD", "quoteCurrencyCode": "BRL",
+                "rate": "5", "rateDate": "2026-01-01", "source": 2}]),
+            flat["data"]["rates"]
+        );
+
+        // A weekly earning from tomorrow, an overdue statement and older history.
+        let rule = create_owned(
+            fortuna_api_recurring_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": wallet, "categoryId": category,
+                "direction": 2, "amount": "10", "frequency": 1, "startsOn": day(1)}),
+        );
+        let card = create_card(&token, "BRL");
+        charge(&token, &card, &category, 1, "300", "2026-01-10");
+        let statement =
+            body_of(&statements_of(&token, &card, serde_json::json!({})))["data"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        call(
+            fortuna_api_statements_by_id_close_post,
+            &routed(&token, &statement),
+        );
+        let old = expense(&token, &wallet, &category, "90", &day(-40));
+
+        let daily = body_of(&project(serde_json::json!({"horizonDays": 14,
+            "periodicity": "Daily", "includeEstimate": true})));
+
+        let data = &daily["data"];
+        assert_eq!(Value::Null, data["flatReason"]);
+        assert_eq!(Value::Null, data["estimateOmittedReason"]);
+        assert_eq!(1, data["periodicity"]);
+        assert_eq!("860", data["startingBalance"]);
+        let periods = data["periods"].as_array().unwrap();
+        assert_eq!(day(1), periods[0]["periodStart"]);
+        assert_eq!(day(1), periods[0]["periodEnd"]);
+        assert_eq!(day(14), periods[13]["periodEnd"]);
+        // 190 spent over the 41 days observed.
+        assert_eq!(
+            serde_json::json!([
+                {"kind": 1, "amount": "860"},
+                {"kind": 2, "amount": "10"},
+                {"kind": 3, "amount": "-300"},
+                {"kind": 4, "amount": "-4.63"}
+            ]),
+            periods[0]["figures"]
+        );
+        assert_eq!("860", periods[0]["openingBalance"]);
+        assert_eq!("565.37", periods[0]["closingBalance"]);
+        assert_eq!(
+            serde_json::json!([{"kind": 4, "amount": "-4.63"}]),
+            periods[1]["figures"]
+        );
+        assert_eq!(periods[0]["closingBalance"], periods[1]["openingBalance"]);
+        assert_eq!("10", periods[7]["figures"][0]["amount"]);
+
+        let monthly = body_of(&project(serde_json::json!({"horizonDays": 60})));
+        let periods = monthly["data"]["periods"].as_array().unwrap();
+        assert_eq!(3, monthly["data"]["periodicity"]);
+        let last = periods.last().unwrap();
+        assert_eq!(day(60), last["periodEnd"]);
+        let first_end =
+            NaiveDate::parse_from_str(periods[0]["periodEnd"].as_str().unwrap(), "%Y-%m-%d")
+                .unwrap();
+        assert_eq!(1, chrono::Datelike::day(&first_end.succ_opt().unwrap()));
+        let projected: rust_decimal::Decimal = periods
+            .iter()
+            .flat_map(|period| period["figures"].as_array().unwrap().iter())
+            .filter(|figure| figure["kind"] == 2)
+            .map(|figure| {
+                figure["amount"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<rust_decimal::Decimal>()
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(rust_decimal::Decimal::from(90), projected);
+        assert_eq!("650", last["closingBalance"]);
+
+        // A rule's occurrences already materialized are not projected again, and materialized
+        // occurrences only date the history the estimate averages.
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "UPDATE native_offline_record
+                 SET body_json = json_set(body_json, '$.lastMaterializedOn', ?2)
+                 WHERE public_id = ?1",
+                [&rule, &day(1)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE native_offline_record
+                 SET body_json = json_set(body_json, '$.recurringTransactionId', ?2)
+                 WHERE public_id = ?1",
+                [&old, &rule],
+            )
+            .unwrap();
+        let later = body_of(&project(serde_json::json!({"horizonDays": 14,
+            "periodicity": 1, "includeEstimate": true})));
+        let periods = later["data"]["periods"].as_array().unwrap();
+        assert_eq!(
+            serde_json::json!([
+                {"kind": 1, "amount": "860"},
+                {"kind": 3, "amount": "-300"},
+                {"kind": 4, "amount": "-2.44"}
+            ]),
+            periods[0]["figures"]
+        );
+        assert_eq!("10", periods[7]["figures"][0]["amount"]);
+
+        for (query, error) in [
+            (
+                serde_json::json!({}),
+                "HorizonDays must be greater than zero.",
+            ),
+            (
+                serde_json::json!({"horizonDays": 400}),
+                "HorizonDays cannot exceed the configured maximum of 366 days.",
+            ),
+            (
+                serde_json::json!({"horizonDays": 10, "periodicity": 9}),
+                "Periodicity is not supported.",
+            ),
+        ] {
+            let refused = project(query.clone());
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                "{query}: {}",
+                refused.body
+            );
+            assert_eq!(error, body_of(&refused)["errors"][0], "{query}");
+        }
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // PDF invoice imports (UC-60, #200)
+
+    /// A one-page PDF of the invoice `lines`, as the host's tests draw them.
+    fn invoice_pdf(lines: &[&str]) -> Vec<u8> {
+        let lines: Vec<String> = lines
+            .iter()
+            .map(|line| invoice::tests::ascii(line))
+            .collect();
+        let page = lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| (25.0, 800.0 - 22.0 * index as f64, line.as_str()))
+            .collect();
+        invoice::tests::pdf(&[page])
+    }
+
+    fn pdf_import(token: &str, body: Value) -> Response {
+        call(
+            fortuna_api_imports_pdf_post,
+            &serde_json::json!({"token": token, "body": body}).to_string(),
+        )
+    }
+
+    fn pdf_body(card: &str, content: &[u8]) -> Value {
+        serde_json::json!({"creditCardId": card, "fileName": "fatura.pdf",
+            "content": STANDARD.encode(content)})
+    }
+
+    /// Imports `lines` onto `card` and answers the finished job.
+    fn invoice_imported(token: &str, card: &str, lines: &[&str]) -> Value {
+        let response = pdf_import(token, pdf_body(card, &invoice_pdf(lines)));
+        assert_eq!(
+            FORTUNA_STATUS_ACCEPTED, response.status,
+            "{}",
+            response.body
+        );
+        let queued = body_of(&response);
+        assert_eq!(
+            "PDF invoice import queued successfully.",
+            queued["messages"][0]
+        );
+        assert_eq!(1, queued["data"]["status"]);
+        finished_job(token, queued["data"]["importJobId"].as_str().unwrap())["data"].clone()
+    }
+
+    #[test]
+    fn given_an_invoice_when_imported_then_its_lines_become_card_transactions_on_its_statement() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let wallet = account_in(&token, "Wallet", "BRL", "1000");
+        // The cycle before the invoice's, closed for 100: the invoice's payment settles it.
+        let category = test_category(&token);
+        let earlier = charge(&token, &card, &category, 1, "100", "2026-12-01");
+        let previous = transaction_of(&token, &earlier)["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_statements_by_id_close_post,
+                &routed(&token, &previous)
+            )
+            .status
+        );
+        // A cycle after the invoice's, closed for as much: the payment does not settle it, and
+        // a late line skips it. A plan's last installment reaches it.
+        let plan = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "300", "installmentCount": 3, "purchasedOn": "2026-12-17"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, plan.status, "{}", plan.body);
+        let later = body_of(&plan)["data"]["installments"][2]["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!("2027-02-06", statement_of(&token, &later)["periodStart"]);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_statements_by_id_close_post,
+                &routed(&token, &later)
+            )
+            .status
+        );
+
+        let job = invoice_imported(&token, &card, &invoice::tests::fixture());
+
+        assert_eq!((3, 8, 8, 0, 0), counts(&job), "{job}");
+        assert_eq!(
+            (4, "2026-12-14", "2027-01-12", Value::Null),
+            (
+                job["sourceType"].as_i64().unwrap(),
+                job["periodStart"].as_str().unwrap(),
+                job["periodEnd"].as_str().unwrap(),
+                job["failureReason"].clone()
+            )
+        );
+        let records = records_of(&token, &job);
+        assert_eq!(
+            "nubank:20270112:0001:B2B6BF4B51DCACD46A5F3E20935F9386",
+            records[0]["externalId"]
+        );
+        assert_eq!(
+            "nubank:20270112:0008:E1B048FE8B9DDEDB09B9A7CBD55D20C2",
+            records[7]["externalId"]
+        );
+        let raw: Value = serde_json::from_str(records[0]["rawPayload"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            ("Nubank credit card invoice", "1234", "Purchase"),
+            (
+                raw["layout"].as_str().unwrap(),
+                raw["maskedCardNumber"].as_str().unwrap(),
+                raw["kind"].as_str().unwrap()
+            )
+        );
+        let transactions: Vec<Value> = records
+            .iter()
+            .map(|record| transaction_of(&token, record["transactionId"].as_str().unwrap()))
+            .collect();
+        let shape = |transaction: &Value| {
+            (
+                transaction["direction"].as_i64().unwrap(),
+                transaction["amount"].as_str().unwrap().to_owned(),
+                transaction["occurredOn"].as_str().unwrap().to_owned(),
+                transaction["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        };
+        assert_eq!(
+            vec![
+                (
+                    1,
+                    "100".to_owned(),
+                    "2026-12-20".to_owned(),
+                    "Mercado exemplo".to_owned()
+                ),
+                (
+                    1,
+                    "50".to_owned(),
+                    "2026-12-28".to_owned(),
+                    "Curso exemplo".to_owned()
+                ),
+                (
+                    1,
+                    "20".to_owned(),
+                    "2027-01-03".to_owned(),
+                    "Loja exterior".to_owned()
+                ),
+                (
+                    1,
+                    "6".to_owned(),
+                    "2027-01-03".to_owned(),
+                    "IOF de \"Loja exterior\"".to_owned()
+                ),
+                (
+                    2,
+                    "1".to_owned(),
+                    "2027-01-04".to_owned(),
+                    "IOF de volta de \"Loja exterior\"".to_owned()
+                ),
+                (
+                    2,
+                    "5".to_owned(),
+                    "2027-01-04".to_owned(),
+                    "Estorno de \"Mercado exemplo\"".to_owned()
+                ),
+                (
+                    2,
+                    "10".to_owned(),
+                    "2027-01-05".to_owned(),
+                    "Credito de confianca".to_owned()
+                ),
+                (
+                    2,
+                    "100".to_owned(),
+                    "2027-01-05".to_owned(),
+                    "Pagamento em 05 JAN".to_owned()
+                ),
+            ],
+            transactions.iter().map(shape).collect::<Vec<_>>()
+        );
+        for transaction in &transactions {
+            assert_eq!(
+                (4, true, "Uncategorized"),
+                (
+                    transaction["sourceType"].as_i64().unwrap(),
+                    transaction["isReconciled"].as_bool().unwrap(),
+                    transaction["categoryName"].as_str().unwrap()
+                ),
+                "{transaction}"
+            );
+        }
+        let statement = transactions[0]["statementId"].as_str().unwrap().to_owned();
+        assert_ne!(previous, statement);
+        for transaction in &transactions[..7] {
+            assert_eq!(
+                (statement.as_str(), false),
+                (
+                    transaction["statementId"].as_str().unwrap(),
+                    transaction["isLateArriving"].as_bool().unwrap_or(false)
+                )
+            );
+        }
+        // The payment is on the card but on no statement: it settles the previous one.
+        assert!(transactions[7]["statementId"].is_null());
+        let settled = statement_of(&token, &previous);
+        assert_eq!(
+            ("Settled", transactions[7]["id"].clone()),
+            (
+                settled["status"].as_str().unwrap(),
+                settled["settlementTransactionId"].clone()
+            )
+        );
+        assert_eq!("Closed", statement_of(&token, &later)["status"]);
+        let invoice = statement_of(&token, &statement);
+        assert_eq!(
+            serde_json::json!([
+                "2026-12-14",
+                "2027-01-12",
+                "2027-01-12",
+                "2027-02-10",
+                "100",
+                "100",
+                "5",
+                "-10",
+                "Closed"
+            ]),
+            serde_json::json!([
+                invoice["periodStart"],
+                invoice["periodEnd"],
+                invoice["closingDate"],
+                invoice["dueDate"],
+                invoice["previousBalance"],
+                invoice["paymentsReceived"],
+                invoice["foreignTaxTotal"],
+                invoice["otherEntries"],
+                invoice["status"]
+            ])
+        );
+        // The foreign purchase keeps its original amount and rate.
+        assert_eq!(
+            serde_json::json!(["4", "USD", "5", "2027-01-03"]),
+            serde_json::json!([
+                transactions[2]["originalAmount"],
+                transactions[2]["originalCurrencyCode"],
+                transactions[2]["appliedRate"],
+                transactions[2]["rateDate"]
+            ])
+        );
+        // The second installment of six starts a plan bought a month before it.
+        assert_eq!(2, transactions[1]["installmentNumber"]);
+        let plan = call(
+            fortuna_api_installment_plans_by_id_get,
+            &routed(
+                &token,
+                transactions[1]["installmentPlanId"].as_str().unwrap(),
+            ),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, plan.status, "{}", plan.body);
+        let plan = body_of(&plan)["data"].clone();
+        assert_eq!(
+            serde_json::json!(["300", 6, "2026-11-28"]),
+            serde_json::json!([
+                plan["totalAmount"],
+                plan["installmentCount"],
+                plan["purchasedOn"]
+            ])
+        );
+
+        // The same invoice again: every line is a duplicate.
+        let again = invoice_imported(&token, &card, &invoice::tests::fixture());
+        assert_eq!((3, 8, 0, 8, 0), counts(&again));
+        assert!(
+            records_of(&token, &again)
+                .iter()
+                .all(|record| record["transactionId"].is_null())
+        );
+
+        // Once its statement is settled, a new line of the invoice arrives late on the card's
+        // next open cycle that has no statement yet, which the summary leaves alone.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            settle(
+                &token,
+                &statement,
+                serde_json::json!({"financialAccountId": wallet, "amount": "155",
+                    "paymentDate": "2026-12-18"})
+            )
+            .status
+        );
+        let mut late = invoice::tests::fixture();
+        late.insert(13, "29 DEZ Padaria R$ 7,00");
+        late[10] = "Total a pagar R$ 167,00";
+        late[5] = "Total de compras de todos os cartões, 14 DEZ a 12 JAN R$ 172,00";
+        let late_job = invoice_imported(&token, &card, &late);
+        // The lines before the new one keep their sequence, so they are duplicates; the ones
+        // after it are numbered anew.
+        assert_eq!((3, 9, 7, 2, 0), counts(&late_job), "{late_job}");
+        let bakery = records_of(&token, &late_job)
+            .iter()
+            .filter_map(|record| record["transactionId"].as_str())
+            .map(|id| transaction_of(&token, id))
+            .find(|transaction| transaction["description"] == "Padaria")
+            .unwrap();
+        assert_eq!(true, bakery["isLateArriving"]);
+        let next = statement_of(&token, bakery["statementId"].as_str().unwrap());
+        assert_eq!(
+            serde_json::json!(["2027-03-06", "Open", "0"]),
+            serde_json::json!([next["periodStart"], next["status"], next["previousBalance"]])
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_statements_that_do_not_match_the_payment_when_imported_then_they_are_left_alone() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let everyday = test_category(&token);
+        // A sub-category named alike is not where unknown lines go.
+        let nested = create_owned(
+            fortuna_api_categories_post,
+            &token,
+            serde_json::json!({"name": "Uncategorized", "parentId": everyday}),
+        );
+        let mut lines = invoice::tests::fixture();
+        lines[19] = "05 JAN Crédito de confiança Parcela 1/3 −R$ 10,00";
+        // One card's previous statement is still open; the other's owes less than was paid.
+        for (amount, close) in [("100", false), ("90", true)] {
+            let card = create_card(&token, "BRL");
+            let earlier = charge(&token, &card, &everyday, 1, amount, "2026-12-01");
+            let previous = transaction_of(&token, &earlier)["statementId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            if close {
+                assert_eq!(
+                    FORTUNA_STATUS_OK,
+                    call(
+                        fortuna_api_statements_by_id_close_post,
+                        &routed(&token, &previous)
+                    )
+                    .status
+                );
+            }
+
+            // The other card's lines are no duplicates of these.
+            let job = invoice_imported(&token, &card, &lines);
+
+            assert_eq!((3, 8, 8, 0, 0), counts(&job), "{job}");
+            assert_eq!(
+                (if close { "Closed" } else { "Open" }, Value::Null),
+                (
+                    statement_of(&token, &previous)["status"].as_str().unwrap(),
+                    statement_of(&token, &previous)["settlementTransactionId"].clone()
+                )
+            );
+            let transactions: Vec<Value> = records_of(&token, &job)
+                .iter()
+                .map(|record| transaction_of(&token, record["transactionId"].as_str().unwrap()))
+                .collect();
+            assert!(transactions.iter().all(|transaction| {
+                transaction["categoryId"] != nested.as_str()
+                    && transaction["categoryName"] == "Uncategorized"
+            }));
+            // An earning in installments is no installment purchase.
+            assert_eq!(
+                ("Credito de confianca", Value::Null, Value::Null),
+                (
+                    transactions[6]["description"].as_str().unwrap(),
+                    transactions[6]["installmentPlanId"].clone(),
+                    transactions[6]["installmentNumber"].clone()
+                )
+            );
+        }
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_invalid_or_unusable_invoices_when_imported_then_they_are_refused_or_fail_keeping_nothing()
+     {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let refused = |body: Value| {
+            let response = pdf_import(&token, body);
+            (response.status, body_of(&response)["errors"].clone())
+        };
+        let content = invoice_pdf(&invoice::tests::fixture());
+        let too_large = [b"%PDF-".as_slice(), &vec![b' '; 20 * 1024 * 1024]].concat();
+        for (body, errors) in [
+            (
+                serde_json::json!({}),
+                serde_json::json!([
+                    "CreditCardId is required.",
+                    "A PDF invoice file is required."
+                ]),
+            ),
+            (
+                pdf_body(&card, &too_large),
+                serde_json::json!(["The PDF invoice exceeds the configured size limit."]),
+            ),
+            (
+                pdf_body(&card, b"PK\x03\x04 not a pdf"),
+                serde_json::json!(["The file is not a readable PDF."]),
+            ),
+            (
+                serde_json::json!({"creditCardId": card, "content": "%%%"}),
+                serde_json::json!(["The file is not a readable PDF."]),
+            ),
+            (
+                serde_json::json!({"creditCardId": card, "fileName": "f".repeat(301),
+                    "content": STANDARD.encode(&content)}),
+                serde_json::json!(["The PDF invoice file name cannot exceed 300 characters."]),
+            ),
+            (
+                pdf_body(&Uuid::new_v4().to_string(), &content),
+                serde_json::json!(["The target credit card was not found."]),
+            ),
+        ] {
+            let (status, found) = refused(body);
+            assert_eq!(errors, found);
+            assert!(
+                matches!(
+                    status,
+                    FORTUNA_STATUS_BAD_REQUEST | FORTUNA_STATUS_NOT_FOUND
+                ),
+                "{status}"
+            );
+        }
+
+        // An invoice that cannot be used fails its job with the reason and keeps nothing.
+        let failure = |lines: &[&str]| {
+            let job = invoice_imported(&token, &card, lines);
+            assert_eq!((4, 0, 0, 0, 0), counts(&job), "{job}");
+            job["failureReason"].as_str().unwrap().to_owned()
+        };
+        let edited = |edit: &dyn Fn(&mut Vec<&'static str>)| {
+            let mut lines = invoice::tests::fixture();
+            edit(&mut lines);
+            lines
+        };
+        assert_eq!(
+            "The PDF layout was not recognized. Supported layouts: Nubank credit card invoice.",
+            failure(&["Another bank", "STATEMENT"])
+        );
+        assert_eq!(
+            "The invoice summary does not reconcile with its previous balance, payments and charges.",
+            failure(&edited(&|lines| {
+                lines[5] = "Total de compras de todos os cartões, 14 DEZ a 12 JAN R$ 166,00";
+            }))
+        );
+        assert_eq!(
+            "The invoice due date must fall after the end of its billing period.",
+            failure(&edited(&|lines| {
+                lines[1] = "FATURA 12 JAN 2027 EMISSÃO E ENVIO 01 FEV 2027";
+            }))
+        );
+        assert_eq!(
+            "The invoice contains an unsupported currency 'XYZ'.",
+            failure(&edited(&|lines| {
+                lines[14] = "BRL 20,00 = XYZ 4,00";
+                lines[15] = "Conversão: BRL 5,00 = XYZ 1 = R$ 5,00";
+            }))
+        );
+        assert_eq!(
+            "The invoice contains a line with a zero amount.",
+            failure(&edited(&|lines| lines.insert(13, "29 DEZ Brinde R$ 0,00")))
+        );
+        let blank = invoice::tests::pdf(&[Vec::new()]);
+        let response = pdf_import(&token, pdf_body(&card, &blank));
+        let job = finished_job(
+            &token,
+            body_of(&response)["data"]["importJobId"].as_str().unwrap(),
+        )["data"]
+            .clone();
+        assert_eq!(
+            "The PDF has no text layer; OCR is not supported.",
+            job["failureReason"]
+        );
+        let kept = |resource: &str| {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM native_offline_record WHERE resource = ?1",
+                    params![resource],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            (0, 0, 0),
+            (
+                kept("transactions"),
+                kept("statements"),
+                kept("imported-records")
+            )
+        );
+
+        // A failed import retries with its kept file, and fails again for the same reason.
+        let job_route = serde_json::json!({"token": token, "route": {"id": job["id"]}}).to_string();
+        let retried = call(fortuna_api_import_jobs_by_id_retry_post, &job_route);
+        assert_eq!(FORTUNA_STATUS_ACCEPTED, retried.status, "{}", retried.body);
+        assert_eq!(4, body_of(&retried)["data"]["sourceType"]);
+        let again = finished_job(&token, job["id"].as_str().unwrap())["data"].clone();
+        assert_eq!(
+            (4, "The PDF has no text layer; OCR is not supported."),
+            (
+                again["status"].as_i64().unwrap(),
+                again["failureReason"].as_str().unwrap()
+            )
+        );
+
+        // A card deleted while the job waited fails it with the reason.
+        let connection = Connection::open(&path).unwrap();
+        let user_id: String = connection
+            .query_row("SELECT public_id FROM native_user_profile", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let job_id = Uuid::new_v4();
+        connection
+            .execute(
+                "INSERT INTO native_operation_job(public_id, user_id, kind, status, progress,
+                     request_json, created_at, updated_at)
+                 VALUES (?1, ?2, '/api/imports/pdf', 1, 0, ?3, '2026-03-01T00:00:00.0000000Z',
+                     '2026-03-01T00:00:00.0000000Z')",
+                params![
+                    job_id.to_string(),
+                    user_id,
+                    serde_json::json!({"creditCardId": card, "fileName": "fatura.pdf"}).to_string()
+                ],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO native_import_file(job_id, content) VALUES (?1, ?2)",
+                params![job_id.to_string(), content],
+            )
+            .unwrap();
+        let card_route = routed(&token, &card);
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_credit_cards_by_id_delete, &card_route).status
+        );
+        import::process(
+            &current_core().unwrap().store,
+            Uuid::parse_str(&user_id).unwrap(),
+            job_id,
+        );
+        assert_eq!(
+            "The target credit card was deleted or removed while the import ran.",
+            finished_job(&token, &job_id.to_string())["data"]["failureReason"]
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_CONFLICT,
+                serde_json::json!(["The target credit card is deleted."])
+            ),
+            refused(pdf_body(&card, &content))
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Reconciliation with imported records (UC-40, #200)
+
+    fn reconcile(token: &str, transaction: &str, body: Value) -> Response {
+        call(
+            fortuna_api_transactions_by_id_reconcile_post,
+            &serde_json::json!({"token": token, "route": {"id": transaction}, "body": body})
+                .to_string(),
+        )
+    }
+
+    fn refusal(response: &Response) -> (c_int, Value, Value) {
+        let body = body_of(response);
+        (
+            response.status,
+            body["errors"].clone(),
+            body["messages"].clone(),
+        )
+    }
+
+    #[test]
+    fn given_imported_records_when_transactions_are_reconciled_then_they_link_as_over_http() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        // The first import's lines are records 1 … 8 and its transactions; the second's are
+        // duplicates, records 9 … 16, matched to no transaction.
+        let first = invoice_imported(&token, &card, &invoice::tests::fixture());
+        let second = invoice_imported(&token, &card, &invoice::tests::fixture());
+        assert_eq!((3, 8, 0, 8, 0), counts(&second));
+        let second_id = second["id"].as_str().unwrap().to_owned();
+        let manual = charge(&token, &card, &category, 1, "100", "2026-12-19");
+        let before = transaction_of(&token, &manual);
+        assert_eq!(false, before["isReconciled"]);
+
+        let reconciled = reconcile(
+            &token,
+            &manual,
+            serde_json::json!({"importJobId": second_id, "importedRecordId": 9}),
+        );
+
+        assert_eq!(FORTUNA_STATUS_OK, reconciled.status, "{}", reconciled.body);
+        let body = body_of(&reconciled);
+        assert_eq!("Transaction reconciled successfully.", body["messages"][0]);
+        // A day apart is within the default tolerance.
+        assert_eq!(
+            serde_json::json!({"id": manual, "amount": "100", "currencyCode": "BRL",
+                "occurredOn": "2026-12-19", "isReconciled": true,
+                "reconciliation": {"importJobId": second_id, "importedRecordId": 9,
+                    "hasDiscrepancy": false, "transactionAmount": "100",
+                    "importedAmount": "100", "transactionOccurredOn": "2026-12-19",
+                    "importedOccurredOn": "2026-12-20"},
+                "updatedAt": body["data"]["updatedAt"]}),
+            body["data"]
+        );
+        let read = transaction_of(&token, &manual);
+        assert_eq!(
+            serde_json::json!([
+                true,
+                second_id,
+                9,
+                "100",
+                "2026-12-20",
+                before["sourceType"]
+            ]),
+            serde_json::json!([
+                read["isReconciled"],
+                read["importJobId"],
+                read["importedRecordId"],
+                read["importedAmount"],
+                read["importedOccurredOn"],
+                read["sourceType"]
+            ])
+        );
+        let record = records_of(&token, &second)[0].clone();
+        assert_eq!(
+            (Value::String(manual.clone()), Value::Bool(true)),
+            (
+                record["transactionId"].clone(),
+                record["hasLiveTransaction"].clone()
+            )
+        );
+
+        // A reconciled transaction, or a record matched elsewhere, is not reconciled again.
+        assert_eq!(
+            (
+                FORTUNA_STATUS_CONFLICT,
+                serde_json::json!(["Transaction is already reconciled; unreconcile it first."]),
+                serde_json::json!([])
+            ),
+            refusal(&reconcile(
+                &token,
+                &manual,
+                serde_json::json!({"importJobId": second_id, "importedRecordId": 10}),
+            ))
+        );
+        let other = charge(&token, &card, &category, 1, "99", "2026-12-19");
+        assert_eq!(
+            (
+                FORTUNA_STATUS_CONFLICT,
+                serde_json::json!(["Imported record is already matched to another transaction."]),
+                serde_json::json!([format!("Conflicting transaction: '{manual}'.")])
+            ),
+            refusal(&reconcile(
+                &token,
+                &other,
+                serde_json::json!({"importJobId": second_id, "importedRecordId": 9}),
+            ))
+        );
+
+        // Unreconciling frees the record.
+        let unreconciled = reconcile(&token, &manual, serde_json::json!({"unreconcile": true}));
+        assert_eq!(
+            FORTUNA_STATUS_OK, unreconciled.status,
+            "{}",
+            unreconciled.body
+        );
+        let body = body_of(&unreconciled);
+        assert_eq!(
+            "Transaction unreconciled successfully.",
+            body["messages"][0]
+        );
+        assert_eq!(
+            (Value::Bool(false), Value::Null),
+            (
+                body["data"]["isReconciled"].clone(),
+                body["data"]["reconciliation"].clone()
+            )
+        );
+        let read = transaction_of(&token, &manual);
+        assert_eq!(
+            serde_json::json!([false, null, null, null, null]),
+            serde_json::json!([
+                read["isReconciled"],
+                read["importJobId"],
+                read["importedRecordId"],
+                read["importedAmount"],
+                read["importedOccurredOn"]
+            ])
+        );
+        assert_eq!(Value::Null, records_of(&token, &second)[0]["transactionId"]);
+        assert_eq!(
+            (
+                FORTUNA_STATUS_CONFLICT,
+                serde_json::json!(["Transaction is not reconciled."]),
+                serde_json::json!([])
+            ),
+            refusal(&reconcile(
+                &token,
+                &manual,
+                serde_json::json!({"unreconcile": true})
+            ))
+        );
+
+        // A record that disagrees with the transaction is matched, with the discrepancy shown.
+        let reconciled = reconcile(
+            &token,
+            &other,
+            serde_json::json!({"importJobId": second_id, "importedRecordId": 9}),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, reconciled.status, "{}", reconciled.body);
+        assert_eq!(
+            true,
+            body_of(&reconciled)["data"]["reconciliation"]["hasDiscrepancy"]
+        );
+        // Within the tolerances, a cent and a day, there is none.
+        reconcile(&token, &other, serde_json::json!({"unreconcile": true}));
+        for (amount, on, discrepancy) in
+            [("100", "2026-12-18", true), ("100.01", "2026-12-19", false)]
+        {
+            let candidate = charge(&token, &card, &category, 1, amount, on);
+            let response = reconcile(
+                &token,
+                &candidate,
+                serde_json::json!({"importJobId": second_id, "importedRecordId": 9}),
+            );
+            assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+            assert_eq!(
+                discrepancy,
+                body_of(&response)["data"]["reconciliation"]["hasDiscrepancy"],
+                "{amount} {on}"
+            );
+            reconcile(&token, &candidate, serde_json::json!({"unreconcile": true}));
+        }
+
+        // An imported transaction unreconciled leaves its record unmatched.
+        let imported = records_of(&token, &first)[1]["transactionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            reconcile(&token, &imported, serde_json::json!({"unreconcile": true})).status
+        );
+        let freed = records_of(&token, &first)[1].clone();
+        assert_eq!(
+            (Value::Null, Value::Bool(false)),
+            (
+                freed["transactionId"].clone(),
+                freed["hasLiveTransaction"].clone()
+            )
+        );
+        assert_eq!(4, transaction_of(&token, &imported)["sourceType"]);
+
+        // A deleted transaction still holds its record.
+        let first_id = first["id"].as_str().unwrap().to_owned();
+        let deleted = records_of(&token, &first)[2]["transactionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(&token, &deleted)
+            )
+            .status
+        );
+        assert_eq!(false, records_of(&token, &first)[2]["hasLiveTransaction"]);
+        let candidate = charge(&token, &card, &category, 1, "20", "2026-12-19");
+        assert_eq!(
+            (
+                FORTUNA_STATUS_CONFLICT,
+                serde_json::json!(["Imported record is already matched to another transaction."]),
+                serde_json::json!([format!("Conflicting transaction: '{deleted}'.")])
+            ),
+            refusal(&reconcile(
+                &token,
+                &candidate,
+                serde_json::json!({"importJobId": first_id, "importedRecordId": 3}),
+            ))
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_invalid_reconciliations_when_requested_then_they_are_refused_as_over_http() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let card = create_card(&token, "BRL");
+        let category = test_category(&token);
+        let job = invoice_imported(&token, &card, &invoice::tests::fixture());
+        let job_id = job["id"].as_str().unwrap().to_owned();
+        let manual = charge(&token, &card, &category, 1, "100", "2026-12-19");
+
+        let reference_errors = serde_json::json!([
+            "ImportJobId and ImportedRecordId must be omitted when unreconciling.",
+            "ImportJobId and ImportedRecordId must be omitted when unreconciling."
+        ]);
+        for (body, errors) in [
+            (
+                serde_json::json!({}),
+                serde_json::json!([
+                    "ImportJobId is required when reconciling.",
+                    "ImportedRecordId must be greater than zero when reconciling."
+                ]),
+            ),
+            (
+                serde_json::json!({"importJobId": Uuid::nil(), "importedRecordId": 0}),
+                serde_json::json!([
+                    "ImportJobId is required when reconciling.",
+                    "ImportedRecordId must be greater than zero when reconciling."
+                ]),
+            ),
+            (
+                serde_json::json!({"unreconcile": true, "importJobId": job_id,
+                    "importedRecordId": 1}),
+                reference_errors,
+            ),
+            (
+                serde_json::json!({"unreconcile": true, "importedRecordId": 1}),
+                serde_json::json!([
+                    "ImportJobId and ImportedRecordId must be omitted when unreconciling."
+                ]),
+            ),
+        ] {
+            assert_eq!(
+                (FORTUNA_STATUS_BAD_REQUEST, errors, serde_json::json!([])),
+                refusal(&reconcile(&token, &manual, body))
+            );
+        }
+
+        // Records that are not there, belong to another job, were rejected or have no amount.
+        let connection = Connection::open(&path).unwrap();
+        let user_id: String = connection
+            .query_row("SELECT public_id FROM native_user_profile", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        for (number, outcome, amount) in [(100, 3, Value::from("1")), (101, 2, Value::Null)] {
+            let id = Uuid::new_v4();
+            connection
+                .execute(
+                    "INSERT INTO native_offline_record(
+                     public_id, user_id, resource, body_json, is_deleted, created_at, updated_at)
+                 VALUES (?1, ?2, 'imported-records', ?3, 0, ?4, ?4)",
+                    params![
+                        id.to_string(),
+                        user_id,
+                        serde_json::json!({"id": id, "number": number, "importJobId": job_id,
+                            "rawPayload": "{}", "externalId": null, "outcome": outcome,
+                            "rejectionReason": null, "amount": amount,
+                            "occurredOn": "2026-12-20"})
+                        .to_string(),
+                        "2026-12-18T00:00:00.0000000Z"
+                    ],
+                )
+                .unwrap();
+        }
+        for (job, number) in [
+            (job_id.clone(), 99),
+            (Uuid::new_v4().to_string(), 1),
+            (job_id.clone(), 100),
+            (job_id.clone(), 101),
+        ] {
+            assert_eq!(
+                (
+                    FORTUNA_STATUS_NOT_FOUND,
+                    serde_json::json!(["Imported record not found."]),
+                    serde_json::json!([])
+                ),
+                refusal(&reconcile(
+                    &token,
+                    &manual,
+                    serde_json::json!({"importJobId": job, "importedRecordId": number}),
+                )),
+                "{job} {number}"
+            );
+        }
+
+        // A transaction that is not there, or is deleted.
+        let missing = serde_json::json!({"importJobId": job_id, "importedRecordId": 1});
+        for id in [Uuid::new_v4().to_string(), "not-a-uuid".to_owned()] {
+            assert_eq!(
+                (
+                    FORTUNA_STATUS_NOT_FOUND,
+                    serde_json::json!(["Transaction not found."]),
+                    serde_json::json!([])
+                ),
+                refusal(&reconcile(&token, &id, missing.clone()))
+            );
+        }
+        let removed = charge(&token, &card, &category, 1, "5", "2026-12-19");
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(&token, &removed)
+            )
+            .status
+        );
+        assert_eq!(
+            FORTUNA_STATUS_NOT_FOUND,
+            reconcile(&token, &removed, serde_json::json!({"unreconcile": true})).status
+        );
+
+        // A settled statement's transactions are frozen either way.
+        let imported = records_of(&token, &job)[0]["transactionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let statement = transaction_of(&token, &imported)["statementId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let wallet = account_in(&token, "Wallet", "BRL", "1000");
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            settle(
+                &token,
+                &statement,
+                serde_json::json!({"financialAccountId": wallet, "amount": "155",
+                    "paymentDate": "2026-12-18"})
+            )
+            .status
+        );
+        let frozen = (
+            FORTUNA_STATUS_CONFLICT,
+            serde_json::json!([
+                "The transaction belongs to a settled statement whose composition is frozen."
+            ]),
+            serde_json::json!([]),
+        );
+        assert_eq!(
+            frozen,
+            refusal(&reconcile(
+                &token,
+                &imported,
+                serde_json::json!({"unreconcile": true})
+            ))
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // Transaction sources (#200 follow-up)
+
+    #[test]
+    fn given_transactions_from_every_write_path_when_read_then_they_are_manual_unless_imported() {
+        let _guard = test_guard();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let category = test_category(&token);
+        let wallet = account_in(&token, "Wallet", "BRL", "100");
+        let savings = account_in(&token, "Savings", "BRL", "0");
+        let card = create_card(&token, "BRL");
+        // A client cannot claim an import's source, match or figures: the API binds none.
+        let manual = create_owned(
+            fortuna_api_transactions_post,
+            &token,
+            serde_json::json!({"financialAccountId": wallet, "direction": 1, "amount": "5",
+                "occurredOn": "2026-12-01", "categoryId": category, "sourceType": 3,
+                "isReconciled": true, "importJobId": Uuid::new_v4(), "importedRecordId": 7,
+                "importedAmount": "5", "importedOccurredOn": "2026-12-01"}),
+        );
+        let updated = call(
+            fortuna_api_transactions_by_id_put,
+            &serde_json::json!({"token": token, "route": {"id": manual},
+                "body": {"occurredOn": "2026-12-02", "amount": "6", "direction": 1,
+                    "categoryId": category, "sourceType": 4, "isReconciled": true,
+                    "importedRecordId": 8}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
+        let transfer = record_transfer(
+            &token,
+            serde_json::json!({"originFinancialAccountId": wallet,
+                "destinationFinancialAccountId": savings, "amount": "10",
+                "occurredOn": "2026-12-03"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, transfer.status, "{}", transfer.body);
+        let plan = record_plan(
+            &token,
+            serde_json::json!({"creditCardId": card, "categoryId": category,
+                "totalAmount": "30", "installmentCount": 3, "purchasedOn": "2026-12-04"}),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, plan.status, "{}", plan.body);
+        let transfer = body_of(&transfer)["data"].clone();
+        let plan = body_of(&plan)["data"].clone();
+
+        for id in [
+            manual.clone(),
+            transfer["outboundTransactionId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            transfer["inboundTransactionId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            plan["installments"][0]["transactionId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ] {
+            let read = transaction_of(&token, &id);
+            assert_eq!(
+                serde_json::json!([1, false, null, null, null, null]),
+                serde_json::json!([
+                    read["sourceType"],
+                    read["isReconciled"],
+                    read["importJobId"],
+                    read["importedRecordId"],
+                    read["importedAmount"],
+                    read["importedOccurredOn"]
+                ]),
+                "{read}"
+            );
+        }
+        // An imported transaction keeps its own source.
+        let job = invoice_imported(&token, &card, &invoice::tests::fixture());
+        let imported = records_of(&token, &job)[0]["transactionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(4, transaction_of(&token, &imported)["sourceType"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_transactions_stored_without_a_source_when_initialized_then_they_are_manual_once() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let category = test_category(&token);
+        let wallet = account_in(&token, "Wallet", "BRL", "100");
+        let kept = expense(&token, &wallet, &category, "5", "2026-12-01");
+        let gone = expense(&token, &wallet, &category, "6", "2026-12-01");
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &routed(&token, &gone)
+            )
+            .status
+        );
+        stop();
+        // What earlier versions stored: transactions without a source.
+        let connection = Connection::open(&path).unwrap();
+        let updated_at = |id: &str| {
+            connection
+                .query_row(
+                    "SELECT updated_at FROM native_offline_record WHERE public_id = ?1",
+                    params![id],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        connection
+            .execute_batch(
+                "UPDATE native_offline_record SET body_json = json_remove(body_json, '$.sourceType')
+                  WHERE resource = 'transactions';
+                 DELETE FROM native_schema_migration WHERE version = 9;",
+            )
+            .unwrap();
+        let before = (updated_at(&kept), updated_at(&gone));
+
+        assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+
+        let token = token_from(&call(
+            fortuna_api_local_accounts_authenticate_post,
+            r#"{"name":"Local User","secret":"correct-horse-battery-staple"}"#,
+        ));
+        for id in [&kept, &gone] {
+            let stored: i64 = connection
+                .query_row(
+                    "SELECT json_extract(body_json, '$.sourceType') FROM native_offline_record
+                      WHERE public_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(1, stored);
+        }
+        assert_eq!(1, transaction_of(&token, &kept)["sourceType"]);
+        assert_eq!(before, (updated_at(&kept), updated_at(&gone)));
+        let migrated: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = 9)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(migrated);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn given_an_attachment_when_read_then_it_carries_its_name_type_and_content() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = account_in(&token, "Wallet", "BRL", "0");
+        let transaction = expense(&token, &account, &test_category(&token), "5", "2026-03-03");
+        let attached = call(
+            fortuna_api_transactions_by_id_attachments_post,
+            &serde_json::json!({"token": token, "route": {"id": transaction},
+                "body": {"fileName": "a.pdf", "contentType": "application/pdf",
+                    "content": STANDARD.encode(b"%PDF-1.4 body")}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
+        let id = body_of(&attached)["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(13, body_of(&attached)["data"]["sizeInBytes"]);
+
+        let read = call(fortuna_api_attachments_by_id_get, &routed(&token, &id));
+
+        assert_eq!(FORTUNA_STATUS_OK, read.status, "{}", read.body);
+        let data = &body_of(&read)["data"];
+        assert_eq!("a.pdf", data["fileName"]);
+        assert_eq!("application/pdf", data["contentType"]);
+        assert_eq!(STANDARD.encode(b"%PDF-1.4 body"), data["content"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_an_attachment_over_the_size_limit_when_attached_then_it_is_refused_as_the_server_does()
+    {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = account_in(&token, "Wallet", "BRL", "0");
+        let transaction = expense(&token, &account, &test_category(&token), "5", "2026-03-03");
+        let attach = |size: usize| {
+            call(
+                fortuna_api_transactions_by_id_attachments_post,
+                &serde_json::json!({"token": token, "route": {"id": transaction},
+                    "body": {"fileName": "a.pdf", "contentType": "application/pdf",
+                        "content": STANDARD.encode([b"%PDF-".to_vec(), vec![b'x'; size - 5]].concat())}})
+                .to_string(),
+            )
+        };
+
+        let too_large = attach(10 * 1024 * 1024 + 1);
+        let at_limit = attach(10 * 1024 * 1024);
+
+        assert_eq!(
+            FORTUNA_STATUS_BAD_REQUEST, too_large.status,
+            "{}",
+            too_large.body
+        );
+        assert_eq!(
+            "The document exceeds the configured maximum of 10485760 bytes.",
+            body_of(&too_large)["errors"][0]
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, at_limit.status);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_an_invalid_attachment_when_attached_then_400_lists_the_servers_errors_before_the_transaction_is_looked_up()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let attach = |transaction: &str, body: Value| {
+            let response = call(
+                fortuna_api_transactions_by_id_attachments_post,
+                &serde_json::json!({"token": token, "route": {"id": transaction}, "body": body})
+                    .to_string(),
+            );
+            let errors = body_of(&response)["errors"].clone();
+            (response.status, errors)
+        };
+        let missing = Uuid::new_v4().to_string();
+
+        let renamed = attach(
+            &missing,
+            serde_json::json!({"fileName": "a.pdf", "contentType": "application/pdf",
+                "content": STANDARD.encode(b"not a pdf")}),
+        );
+        let everything = attach(
+            &missing,
+            serde_json::json!({"fileName": " ", "contentType": "text/plain",
+                "content": ""}),
+        );
+        let long_name = attach(
+            &missing,
+            serde_json::json!({"fileName": "n".repeat(301), "contentType": "image/png",
+                "content": STANDARD.encode([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])}),
+        );
+
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!([
+                    "The document content does not match its declared content type."
+                ])
+            ),
+            renamed
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!([
+                    "A document file is required.",
+                    "A document file name is required.",
+                    "The document content type is not allowed. Allowed content types: application/pdf, image/jpeg, image/png."
+                ])
+            ),
+            everything
+        );
+        assert_eq!(
+            (
+                FORTUNA_STATUS_BAD_REQUEST,
+                serde_json::json!(["A document file name cannot exceed 300 characters."])
+            ),
+            long_name
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_a_valid_attachment_when_attached_then_its_name_and_type_are_stored_as_the_server_stores_them()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = account_in(&token, "Wallet", "BRL", "0");
+        let transaction = expense(&token, &account, &test_category(&token), "5", "2026-03-03");
+
+        let attached = call(
+            fortuna_api_transactions_by_id_attachments_post,
+            &serde_json::json!({"token": token, "route": {"id": transaction},
+                "body": {"fileName": "  C:/docs/Receipt.PDF ", "contentType": " Application/PDF ",
+                    "content": STANDARD.encode(b"%PDF-1")}})
+            .to_string(),
+        );
+
+        assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
+        assert_eq!("Receipt.PDF", body_of(&attached)["data"]["fileName"]);
+        assert_eq!("application/pdf", body_of(&attached)["data"]["contentType"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_attachments_when_listed_then_rows_carry_the_output_fields_and_no_content() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = account_in(&token, "Wallet", "BRL", "0");
+        let transaction = expense(&token, &account, &test_category(&token), "5", "2026-03-03");
+        let attached = call(
+            fortuna_api_transactions_by_id_attachments_post,
+            &serde_json::json!({"token": token, "route": {"id": transaction},
+                "body": {"fileName": "a.pdf", "contentType": "application/pdf",
+                    "content": STANDARD.encode(b"%PDF-1")}})
+            .to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
+
+        let listed = call(
+            fortuna_api_transactions_by_id_attachments_get,
+            &routed(&token, &transaction),
+        );
+
+        assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+        let row = &body_of(&listed)["data"][0];
+        assert!(row.get("content").is_none(), "{row}");
+        assert_eq!("a.pdf", row["fileName"]);
+        assert_eq!("application/pdf", row["contentType"]);
+        assert_eq!(6, row["sizeInBytes"]);
+        assert_eq!(body_of(&attached)["data"]["id"], row["id"]);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_attachments_on_several_transactions_when_one_is_listed_then_only_its_rows_are_returned_without_content()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = account_in(&token, "Wallet", "BRL", "0");
+        let category = test_category(&token);
+        let listed_one = expense(&token, &account, &category, "5", "2026-03-03");
+        let other = expense(&token, &account, &category, "7", "2026-03-04");
+        let attach = |transaction: &str, name: &str| {
+            let attached = call(
+                fortuna_api_transactions_by_id_attachments_post,
+                &serde_json::json!({"token": token, "route": {"id": transaction},
+                    "body": {"fileName": name, "contentType": "application/pdf",
+                        "content": STANDARD.encode(b"%PDF-1")}})
+                .to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
+        };
+        attach(&other, "other-1.pdf");
+        attach(&listed_one, "mine-1.pdf");
+        attach(&other, "other-2.pdf");
+        attach(&listed_one, "mine-2.pdf");
+
+        let listed = call(
+            fortuna_api_transactions_by_id_attachments_get,
+            &routed(&token, &listed_one),
+        );
+
+        assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+        let body = body_of(&listed);
+        let rows = body["data"].as_array().unwrap();
+        let names: Vec<&str> = rows
+            .iter()
+            .map(|row| row["fileName"].as_str().unwrap())
+            .collect();
+        assert_eq!(vec!["mine-1.pdf", "mine-2.pdf"], names);
+        assert!(
+            rows.iter().all(|row| row.get("content").is_none()),
+            "{body}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row["transactionId"] == listed_one.as_str()),
+            "{body}"
+        );
+        assert_eq!(2, body["totalItems"], "{body}");
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn given_attachments_of_several_parents_when_the_store_lists_one_parents_children_then_the_query_returns_only_its_rows_without_the_omitted_field()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account = account_in(&token, "Wallet", "BRL", "0");
+        let category = test_category(&token);
+        let listed_one = expense(&token, &account, &category, "5", "2026-03-03");
+        let other = expense(&token, &account, &category, "7", "2026-03-04");
+        for transaction in [&listed_one, &other, &listed_one] {
+            let attached = call(
+                fortuna_api_transactions_by_id_attachments_post,
+                &serde_json::json!({"token": token, "route": {"id": transaction},
+                    "body": {"fileName": "a.pdf", "contentType": "application/pdf",
+                        "content": STANDARD.encode(b"%PDF-1")}})
+                .to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
+        }
+        let user_id: String = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT user_id FROM native_offline_record WHERE public_id = ?1",
+                params![listed_one],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        // The rows straight from the store, before any projection: the parent filter and
+        // the omission of the file happen in SQL, so no other parent's attachment and no
+        // file content ever reaches Rust.
+        let rows = current_core()
+            .unwrap()
+            .store
+            .list_children(
+                Uuid::parse_str(&user_id).unwrap(),
+                "attachments",
+                "transactionId",
+                Uuid::parse_str(&listed_one).unwrap(),
+                Some("content"),
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(2, rows.len());
+        assert!(
+            rows.iter()
+                .all(|row| row["transactionId"] == listed_one.as_str())
+        );
+        assert!(rows.iter().all(|row| row.get("content").is_none()));
+        assert!(rows.iter().all(|row| row["fileName"] == "a.pdf"));
+        stop();
+        let _ = std::fs::remove_file(path);
     }
 }
