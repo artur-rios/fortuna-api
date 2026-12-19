@@ -14662,7 +14662,7 @@
     }
   },
   "info": {
-    "description": "Fortuna's personal finance API. Every response a client can receive is listed on its operation, from every\nlayer: the handler, the filters, model binding, the authentication and rate-limiting middleware, the\nexception handler, Kestrel and, where the API is deployed behind it, Traefik. A few things a response\ncannot say are stated here.\n\n**Handler statuses are an upper bound.** A status the handler answers is listed when a message the code\nit reaches names maps to it in the operation's status map. Code shared by several handlers, such as a\nstore or a helper that maps a whole feature's outcomes, brings every message it names, so an operation\ncan list a status its handler never meets. It never leaves one out.\n\n**No response at all.** Some failures end the connection without a status:\n- a request body cut short of its `Content-Length`;\n- a request body sent too slowly, when the client is still sending as Kestrel closes the connection\n  after its 408;\n- a client that disconnects;\n- a failure after the response has started, which aborts it;\n- a keep-alive connection closed when idle (Kestrel after 130 s, Traefik after 180 s);\n- a request Traefik stops reading after 60 s;\n- over HTTP/2 between the client and Traefik, a stream reset.\n\n**In front of the API.** In environments behind Cloudflare, Cloudflare answers some requests itself,\nwith its own HTML pages and not this API's bodies: a request body over its limit (100 MB on the Free\nplan) with 413, and the origin failing with 520 to 526. Outside those, the deployment's own proxy answers\nonly the 502 and 504 listed on every operation.\n\n**Development.** In the Development environment, an unexpected failure is the developer exception page\n(`text/html`), not the JSON 500 documented here.\n\n**Outside the operations.** A path that matches no operation, including an id that fails its route\nconstraint (`{id:guid}`), gets 404, and a known path asked for with another method gets 405, both with no\nbody.",
+    "description": "Fortuna's personal finance API. Every response a client can receive is listed on its operation, from every\nlayer: the handler, the filters, model binding, the authentication and rate-limiting middleware, the\nexception handler, Kestrel and, where the API is deployed behind it, Traefik. A few things a response\ncannot say are stated here.\n\n**Handler statuses are an upper bound.** A status the handler answers is listed when a message the code\nit reaches names maps to it in the operation's status map. Code shared by several handlers, such as a\nstore or a helper that maps a whole feature's outcomes, brings every message it names, so an operation\ncan list a status its handler never meets. It never leaves one out.\n\n**Subscription required.** Where the instance takes payments (`GET /api/server` says `paymentsEnabled`),\na Heimdall user without a subscription that admits the server gets 402 with `data.code`\n`subscription-required` on every operation but the ones a person without a subscription can still call:\n`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`,\n`/api/auth`, `/api/currencies` and `/healthcheck`. The local account and administrators are never refused,\nand an instance without payments never answers it.\n\n**No response at all.** Some failures end the connection without a status:\n- a request body cut short of its `Content-Length`;\n- a request body sent too slowly, when the client is still sending as Kestrel closes the connection\n  after its 408;\n- a client that disconnects;\n- a failure after the response has started, which aborts it;\n- a keep-alive connection closed when idle (Kestrel after 130 s, Traefik after 180 s);\n- a request Traefik stops reading after 60 s;\n- over HTTP/2 between the client and Traefik, a stream reset.\n\n**In front of the API.** In environments behind Cloudflare, Cloudflare answers some requests itself,\nwith its own HTML pages and not this API's bodies: a request body over its limit (100 MB on the Free\nplan) with 413, and the origin failing with 520 to 526. Outside those, the deployment's own proxy answers\nonly the 502 and 504 listed on every operation.\n\n**Development.** In the Development environment, an unexpected failure is the developer exception page\n(`text/html`), not the JSON 500 documented here.\n\n**Outside the operations.** A path that matches no operation, including an id that fails its route\nconstraint (`{id:guid}`), gets 404, and a known path asked for with another method gets 405, both with no\nbody.",
     "title": "Fortuna API",
     "version": "v1"
   },
@@ -14785,6 +14785,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -14925,6 +14940,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -15101,6 +15131,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -15270,6 +15315,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -15420,6 +15480,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -15604,6 +15679,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -15736,6 +15826,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -15900,6 +16005,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -16062,6 +16182,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -16289,6 +16424,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -16447,6 +16597,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -16662,6 +16827,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -20121,6 +20301,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -20260,6 +20455,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -20421,6 +20631,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -20559,6 +20784,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -20710,6 +20950,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -20879,6 +21134,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -21019,6 +21289,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -21158,6 +21443,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -21333,6 +21633,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -21511,6 +21826,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -21661,6 +21991,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -21836,6 +22181,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -22020,6 +22380,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -22179,6 +22554,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -22378,6 +22768,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -22531,7 +22936,7 @@
                 }
               }
             },
-            "description": "Payment Required"
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -22723,6 +23128,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -22889,7 +23309,7 @@
                 }
               }
             },
-            "description": "Payment Required"
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -23081,6 +23501,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -23247,7 +23682,7 @@
                 }
               }
             },
-            "description": "Payment Required"
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -23441,6 +23876,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -23595,6 +24045,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -23771,6 +24236,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -23936,6 +24416,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -24132,6 +24627,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -24291,6 +24801,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -24474,6 +24999,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -24613,6 +25153,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -24789,6 +25344,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -24950,6 +25520,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -25100,6 +25685,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -25276,6 +25876,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -25438,6 +26053,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -25654,6 +26284,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -25986,6 +26631,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -26127,6 +26787,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -26286,6 +26961,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -26454,6 +27144,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -26659,6 +27364,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -26895,6 +27615,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -27071,6 +27806,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -27210,6 +27960,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -27371,6 +28136,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -27509,6 +28289,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -27660,6 +28455,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -27820,6 +28630,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -27989,6 +28814,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -28121,6 +28961,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -28279,6 +29134,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -28411,6 +29281,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -28624,6 +29509,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -28791,6 +29691,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -28950,6 +29865,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -29126,6 +30056,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -29280,6 +30225,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -29412,6 +30372,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -29632,6 +30607,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -29771,6 +30761,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -29946,6 +30951,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -30123,6 +31143,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -30273,6 +31308,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -30448,6 +31498,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -30632,6 +31697,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -30806,6 +31886,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -31024,6 +32119,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -31174,6 +32284,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -31335,6 +32460,21 @@
           },
           "401": {
             "description": "Unauthorized. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body."
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "404": {
             "content": {
@@ -31509,6 +32649,21 @@
             },
             "description": "Unauthorized. The handler refused the request with a message the controller's status map answers with this status. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body."
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -31637,6 +32792,21 @@
           },
           "401": {
             "description": "Unauthorized. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body."
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "404": {
             "content": {
@@ -31768,6 +32938,21 @@
               }
             },
             "description": "Unauthorized. The handler refused the request with a message the controller's status map answers with this status. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body."
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "404": {
             "content": {
@@ -31938,6 +33123,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "404": {
             "content": {
               "application/json": {
@@ -32063,6 +33263,21 @@
           },
           "401": {
             "description": "Unauthorized. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body."
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "404": {
             "content": {
@@ -33265,6 +34480,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -33419,6 +34649,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -33588,6 +34833,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -33727,6 +34987,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -33897,6 +35172,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -34057,6 +35347,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -34187,6 +35492,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -34338,6 +35658,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -34622,6 +35957,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -34775,6 +36125,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -34931,6 +36296,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -35072,6 +36452,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -35317,6 +36712,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -35449,6 +36859,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -35617,6 +37042,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -36634,6 +38074,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -36773,6 +38228,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -36949,6 +38419,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -37114,6 +38599,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -37428,6 +38928,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -37567,6 +39082,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -37743,6 +39273,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -37912,6 +39457,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -38062,6 +39622,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -38261,6 +39836,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -38411,6 +40001,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -38582,6 +40187,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -38766,6 +40386,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -38941,6 +40576,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -39113,6 +40763,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -39252,6 +40917,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -39394,6 +41074,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -39570,6 +41265,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -39724,6 +41434,21 @@
               }
             }
           },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
           "403": {
             "content": {
               "application/json": {
@@ -39856,6 +41581,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {
@@ -40024,6 +41764,21 @@
                 }
               }
             }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
           },
           "403": {
             "content": {

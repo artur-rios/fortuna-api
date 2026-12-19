@@ -7,6 +7,7 @@ using ArturRios.Output;
 using ArturRios.Util.Test.Attributes;
 using ArturRios.Util.WebApi.Security.Attributes;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 
@@ -290,6 +291,35 @@ public sealed class OpenApiErrorResponseTests
         Assert.Contains("Cloudflare", description, StringComparison.Ordinal);
         Assert.Contains("developer exception page", description, StringComparison.Ordinal);
         Assert.Contains("405", description, StringComparison.Ordinal);
+        Assert.Contains("subscription-required", description, StringComparison.Ordinal);
+    }
+
+    [UnitFact]
+    public void GivenEveryOperation_WhenDocumented_ThenItsSubscriptionRequired402IsThereExactlyWhereTheGateAnswers()
+    {
+        var gated = 0;
+        foreach (var (key, _) in OpenApiDocumentAccuracyTests.Actions())
+        {
+            var path = key[(key.IndexOf(' ') + 1)..];
+            var isGated = SubscriptionGateMiddleware.IsGated(new PathString(path));
+            using var contract = CommittedOpenApiDocument.Load();
+            var responses = Operation(contract, key).GetProperty("responses");
+            var has402 = responses.TryGetProperty("402", out var response);
+
+            Assert.True(has402 == isGated, $"{key}: the gate {(isGated ? "answers" : "does not answer")} 402 but the document {(has402 ? "lists" : "omits")} it.");
+            if (!isGated)
+            {
+                continue;
+            }
+
+            gated++;
+            Assert.Contains("subscription-required", response.GetProperty("description").GetString(), StringComparison.Ordinal);
+            Assert.EndsWith("/BillingRefusalDataOutput",
+                response.GetProperty("content").GetProperty("application/json").GetProperty("schema").GetProperty("$ref").GetString(),
+                StringComparison.Ordinal);
+        }
+
+        Assert.True(gated > 100, $"Only {gated} gated operations were checked.");
     }
 
     [UnitFact]
@@ -355,8 +385,13 @@ public sealed class OpenApiErrorResponseTests
             expected.Add(429);
         }
 
-        // [BillingGate] declares the refusals its gates can give (the subscription gate's own 402 is on every route
-        // of the API and is described once, in the API's description, not per operation).
+        // The subscription gate's 402 is on every route of the API that is not one of its open paths; [BillingGate]
+        // declares the refusals its own gates add (402, 409, 413).
+        if (SubscriptionGateMiddleware.IsGated(new PathString(key[(key.IndexOf(' ') + 1)..])))
+        {
+            expected.Add(402);
+        }
+
         foreach (var gate in attributes.OfType<BillingGateAttribute>())
         {
             var model = new Microsoft.AspNetCore.Mvc.ApplicationModels.ActionModel(action, []);

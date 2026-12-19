@@ -1,6 +1,7 @@
 using System.Globalization;
 using ArturRios.Fortuna.WebApi.Controllers;
 using ArturRios.Fortuna.WebApi.Filters;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.WebApi.Security;
 using ArturRios.Output;
 using ArturRios.Util.WebApi.Security.Attributes;
@@ -69,6 +70,13 @@ public enum ErrorSource
 
     /// <summary>The rate limiter under <c>[EnableRateLimiting]</c>: no body, no <c>Retry-After</c>.</summary>
     RateLimit,
+
+    /// <summary>
+    ///     <c>SubscriptionGateMiddleware</c>: a Heimdall user without a subscription that admits the server, on a
+    ///     route that is not one of its open paths; <c>DataOutput&lt;BillingRefusal&gt;</c>, code
+    ///     <c>subscription-required</c>.
+    /// </summary>
+    SubscriptionGate,
 
     /// <summary>
     ///     The exception handler outside Development (<c>ApiErrorResponses.WriteErrorAsync</c>):
@@ -177,6 +185,7 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
     {
         [StatusCodes.Status400BadRequest] = "Bad Request",
         [StatusCodes.Status401Unauthorized] = "Unauthorized",
+        [StatusCodes.Status402PaymentRequired] = "Payment Required",
         [StatusCodes.Status403Forbidden] = "Forbidden",
         [StatusCodes.Status404NotFound] = "Not Found",
         [StatusCodes.Status408RequestTimeout] = "Request Timeout",
@@ -213,7 +222,9 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             operation.Responses[status.ToString(CultureInfo.InvariantCulture)] = Response(
                 status,
                 kinds,
-                Declared(context, status) ?? envelope,
+                kinds.Contains(ErrorSource.SubscriptionGate)
+                    ? typeof(DataOutput<BillingRefusal>)
+                    : Declared(context, status) ?? envelope,
                 context,
                 action.EndpointMetadata,
                 retryAfter: status == StatusCodes.Status429TooManyRequests && handler.RelaysRetryAfter);
@@ -266,6 +277,12 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
         }
 
         Add(StatusCodes.Status401Unauthorized, ErrorSource.Identity);
+
+        // Only where payments are on, and for a Heimdall user; the path decides, as it does for the middleware.
+        if (SubscriptionGateMiddleware.IsGated(new PathString("/" + context.ApiDescription.RelativePath?.TrimStart('/'))))
+        {
+            Add(StatusCodes.Status402PaymentRequired, ErrorSource.SubscriptionGate);
+        }
 
         if (metadata.OfType<RoleRequirementAttribute>().Any())
         {
@@ -455,6 +472,13 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             "No body.",
         ErrorSource.Identity =>
             "A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body.",
+        ErrorSource.SubscriptionGate =>
+            "Only where the instance takes payments, for a Heimdall user: the caller has no subscription that " +
+            "admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or " +
+            "a running synchronization also answers `open-finance-required` or `payment-overdue` here. " +
+            "Not answered on the routes a person without a subscription can still call (`/api/me` and its " +
+            "consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, " +
+            "`/api/currencies`, `/healthcheck`).",
         ErrorSource.Role => "The caller's role is not one the operation admits.",
         ErrorSource.InstallationAdministrator =>
             "The caller does not administer the installation: problem details, as `application/problem+json`.",

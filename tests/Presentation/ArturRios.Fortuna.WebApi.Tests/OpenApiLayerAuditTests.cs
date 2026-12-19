@@ -31,7 +31,7 @@ public sealed partial class OpenApiLayerAuditTests
         "UseAuthentication", // 401 challenge (ErrorSource.Challenge, through UseAuthorization)
         "UseMiddleware<AuthenticatedActorMiddleware>", // 401 with no body (ErrorSource.Identity)
         "UseMiddleware<UserProfileProvisioningMiddleware>", // 401 with no body (ErrorSource.Identity)
-        "UseMiddleware<SubscriptionGateMiddleware>", // 402 DataOutput<BillingRefusal> (declared by [BillingGate], see below)
+        "UseMiddleware<SubscriptionGateMiddleware>", // 402 DataOutput<BillingRefusal> on every route that is not an open path (ErrorSource.SubscriptionGate)
         "UseAuthorization", // 401 challenge (ErrorSource.Challenge)
         "MapControllers" // MVC: the filters below, model binding, the handlers
     ];

@@ -18,6 +18,13 @@ public static class ApiDocumentDescription
         store or a helper that maps a whole feature's outcomes, brings every message it names, so an operation
         can list a status its handler never meets. It never leaves one out.
 
+        **Subscription required.** Where the instance takes payments (`GET /api/server` says `paymentsEnabled`),
+        a Heimdall user without a subscription that admits the server gets 402 with `data.code`
+        `subscription-required` on every operation but the ones a person without a subscription can still call:
+        `/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`,
+        `/api/auth`, `/api/currencies` and `/healthcheck`. The local account and administrators are never refused,
+        and an instance without payments never answers it.
+
         **No response at all.** Some failures end the connection without a status:
         - a request body cut short of its `Content-Length`;
         - a request body sent too slowly, when the client is still sending as Kestrel closes the connection
