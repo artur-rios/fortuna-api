@@ -5,6 +5,7 @@ using ArturRios.Fortuna.WebApi.Security;
 using ArturRios.Output;
 using ArturRios.Util.WebApi.Security.Attributes;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
@@ -76,10 +77,11 @@ public enum ErrorSource
     Exception,
 
     /// <summary>
-    ///     Kestrel refusing a <c>[FromBody]</c> body while the JSON input formatter reads it: a
-    ///     <c>BadHttpRequestException</c> that the body binder passes on and the exception handler answers with
-    ///     Kestrel's status (413 over <c>MaxRequestBodySize</c>, 408 below <c>MinRequestBodyDataRate</c>, 400
-    ///     malformed) and <c>DataOutput&lt;object?&gt;</c>, as <c>application/json</c> only.
+    ///     Kestrel refusing a <c>[FromBody]</c> body while the JSON input formatter reads it, or a raw body an
+    ///     action under <c>[RequestSizeLimit]</c> reads itself: a <c>BadHttpRequestException</c> that the body
+    ///     binder (or the action) passes on and the exception handler answers with Kestrel's status (413 over
+    ///     <c>MaxRequestBodySize</c>, 408 below <c>MinRequestBodyDataRate</c>, 400 malformed) and
+    ///     <c>DataOutput&lt;object?&gt;</c>, as <c>application/json</c> only.
     /// </summary>
     RequestBody,
 
@@ -213,6 +215,7 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
                 kinds,
                 envelope,
                 context,
+                action.EndpointMetadata,
                 retryAfter: status == StatusCodes.Status429TooManyRequests && handler.RelaysRetryAfter);
         }
     }
@@ -293,7 +296,9 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
 
         Add(StatusCodes.Status500InternalServerError, ErrorSource.Exception);
 
-        if (parameters.Any(parameter => parameter.Source == BindingSource.Body))
+        // An action that reads its raw body itself binds none, and declares the limit it reads it under.
+        if (parameters.Any(parameter => parameter.Source == BindingSource.Body) ||
+            metadata.OfType<IRequestSizeLimitMetadata>().Any())
         {
             foreach (var status in RequestBodyStatuses)
             {
@@ -342,6 +347,7 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
         SortedSet<ErrorSource> sources,
         Type? envelope,
         OperationFilterContext context,
+        IList<object> metadata,
         bool retryAfter)
     {
         var content = new Dictionary<string, IOpenApiMediaType>();
@@ -398,16 +404,30 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
 
         return new OpenApiResponse
         {
-            Description = $"{Reason(status)}. {string.Join(" ", sources.Select(source => Sentence(status, source)))}",
+            Description =
+                $"{Reason(status)}. {string.Join(" ", sources.Select(source => Sentence(status, source, metadata)))}",
             Headers = headers.Count > 0 ? headers : null,
             Content = content.Count > 0 ? content : null
         };
     }
 
+    /// <summary>The budget of the rate-limit policy the operation is under, as registered.</summary>
+    private static string RateLimitBudget(IList<object> metadata) =>
+        metadata.OfType<EnableRateLimitingAttribute>().LastOrDefault()?.PolicyName ==
+        BillingWebhookController.RateLimitPolicy
+            ? $"{BillingWebhookController.RateLimitPermits} a minute"
+            : "10 a minute";
+
+    /// <summary>The operation's own body limit, or Kestrel's default.</summary>
+    private static string BodyLimit(IList<object> metadata) =>
+        metadata.OfType<IRequestSizeLimitMetadata>().LastOrDefault()?.MaxRequestBodySize is { } bytes
+            ? string.Create(CultureInfo.InvariantCulture, $"{bytes:N0} bytes for this operation")
+            : "30,000,000 bytes by default";
+
     private static string Reason(int status) =>
         Reasons.TryGetValue(status, out var reason) ? reason : status.ToString(CultureInfo.InvariantCulture);
 
-    private static string Sentence(int status, ErrorSource source) => source switch
+    private static string Sentence(int status, ErrorSource source, IList<object> metadata) => source switch
     {
         ErrorSource.Binding =>
             "The request could not be bound: a body, form or query value is missing or malformed; `errors` names it.",
@@ -431,7 +451,7 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             "`application/problem+json`.",
         ErrorSource.Consumes => "The request is not the form the operation reads (`multipart/form-data`). No body.",
         ErrorSource.RateLimit =>
-            "The caller's address has spent this group of operations' budget (10 a minute). No body.",
+            $"The caller's address has spent this group of operations' budget ({RateLimitBudget(metadata)}). No body.",
         ErrorSource.FormBody =>
             "The form could not be read: it arrived slower than the minimum data rate, was badly framed or chunked, " +
             "or is over the form's limits; `errors` says which.",
@@ -443,7 +463,7 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
         {
             StatusCodes.Status413PayloadTooLarge =>
                 "Kestrel refused the request body as the action read it: it is over the maximum request body " +
-                "size (30,000,000 bytes by default). As `application/json` only.",
+                $"size ({BodyLimit(metadata)}). As `application/json` only.",
             StatusCodes.Status408RequestTimeout =>
                 "Kestrel refused the request body as the action read it: it arrived slower than the minimum data " +
                 "rate (240 bytes a second after a 5-second grace period, by default). As `application/json` only.",

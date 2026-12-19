@@ -44,7 +44,9 @@ public sealed partial class OpenApiLayerAuditTests
         typeof(RoleRequirementAttribute), // 403 ProcessOutput (ErrorSource.Role)
         typeof(InstallationAdministratorRequirementAttribute), // 403 problem details
         typeof(UploadLimitAttribute), // 400 DataOutput (ErrorSource.UploadLimit)
-        typeof(AllowedQueryAttribute) // 400 with the action's envelope (ErrorSource.AllowedQuery)
+        typeof(AllowedQueryAttribute), // 400 with the action's envelope (ErrorSource.AllowedQuery)
+        typeof(RequestSizeLimitAttribute), // nothing itself: Kestrel's 413 as the body is read (ErrorSource.RequestBody)
+        typeof(ResponseCacheAttribute) // nothing: a Cache-Control header on the answer
     ];
 
     [UnitFact]
