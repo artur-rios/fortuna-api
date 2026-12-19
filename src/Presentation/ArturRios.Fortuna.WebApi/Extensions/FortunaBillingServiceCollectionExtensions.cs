@@ -20,6 +20,9 @@ public static class FortunaBillingServiceCollectionExtensions
         FortunaOptions options,
         Func<string, string?> read)
     {
+        // Task 9 replaces this with the effects of a change (Pluggy, emails, the deletion date).
+        services.TryAddScoped<ISubscriptionEffects, NoSubscriptionEffects>();
+
         if (!options.Billing.PaymentsEnabled)
         {
             services.AddSingleton<IBillingProvider, NullBillingProvider>();
@@ -57,6 +60,12 @@ public static class FortunaBillingServiceCollectionExtensions
             throw new InvalidOperationException(
                 $"Payments through Moneta need {string.Join(" and ", missing)}: its hosted checkout sends the customer there.");
         }
+    }
+
+    private sealed class NoSubscriptionEffects : ISubscriptionEffects
+    {
+        public Task AfterChangeAsync(long userId, SubscriptionChange change, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
     }
 
     private sealed class NoPlanPrices : IPlanPrices

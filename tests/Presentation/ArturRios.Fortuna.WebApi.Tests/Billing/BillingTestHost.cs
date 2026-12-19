@@ -30,12 +30,15 @@ public static class BillingTestHost
     /// <summary>
     ///     Starts the API on <paramref name="database" />. <paramref name="configure" /> runs after the defaults, so a
     ///     provider it registers replaces the fake. A <paramref name="settings" /> value overrides the default of its
-    ///     name; a null one unsets the variable.
+    ///     name; a null one unsets the variable. With <paramref name="moneta" />, the provider
+    ///     <c>ArturRios.Billing.Moneta</c> registers from the test settings is kept instead of the fake, for tests
+    ///     that post signed webhooks (reading one calls nothing at Moneta).
     /// </summary>
     public static WebApplicationFactory<Program> Start(
         FreshDatabase database,
         Action<IServiceCollection>? configure = null,
-        IDictionary<string, string?>? settings = null)
+        IDictionary<string, string?>? settings = null,
+        bool moneta = false)
     {
         var all = DefaultSettings();
 
@@ -58,8 +61,12 @@ public static class BillingTestHost
                 services.RemoveAll<AppDbContext>();
                 services.RemoveAll<DbContextOptions<AppDbContext>>();
                 services.AddDbContext<AppDbContext>(options => options.UseNpgsql(database.GetConnectionString()));
-                services.RemoveAll<IBillingProvider>();
-                services.AddSingleton<IBillingProvider>(new FakeBillingProvider());
+                if (!moneta)
+                {
+                    services.RemoveAll<IBillingProvider>();
+                    services.AddSingleton<IBillingProvider>(new FakeBillingProvider());
+                }
+
                 configure?.Invoke(services);
             });
         });

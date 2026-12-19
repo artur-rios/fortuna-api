@@ -50,6 +50,9 @@ public static class FortunaCommandsServiceCollectionExtensions
         services.AddAuditedCommandHandler<CheckInvitationCodeThroughApiCommand,
             CheckInvitationCodeThroughApiCommandOutput, CheckInvitationCodeThroughApiCommandHandler,
             CheckInvitationCodeThroughApiCommandValidator>();
+        // Not audited: an anonymous provider's event, recorded in billing_event itself.
+        services.AddScoped<ICommandHandlerAsync<ReceiveBillingEventCommand,
+            ReceiveBillingEventCommandOutput>, ReceiveBillingEventCommandHandler>();
         services.AddScoped<ICommandHandlerAsync<GetRegistrationModeThroughApiCommand,
             GetRegistrationModeThroughApiCommandOutput>, GetRegistrationModeThroughApiCommandHandler>();
         services.AddAuditedCommandHandler<ResetPasswordThroughApiCommand,

@@ -74,6 +74,15 @@ public static class FortunaWebApiServiceCollectionExtensions
                         Window = TimeSpan.FromMinutes(1),
                         QueueLimit = 0
                     }));
+            rateLimiting.AddPolicy(BillingWebhookController.RateLimitPolicy, context =>
+                RateLimitPartition.GetFixedWindowLimiter(
+                    RateLimitPartitionKey.For(context.Connection.RemoteIpAddress),
+                    _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = BillingWebhookController.RateLimitPermits,
+                        Window = TimeSpan.FromMinutes(1),
+                        QueueLimit = 0
+                    }));
         });
         services.AddSingleton<JwtHandler>();
         services.AddSingleton(LocalIdentityRule.From(options));
