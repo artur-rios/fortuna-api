@@ -100,6 +100,16 @@ Cargo resolves and locks native dependencies in `native/fortuna-core/Cargo.lock`
 | **chrono / uuid / sha2 / zeroize** | versions pinned by `Cargo.lock` | UTC wire timestamps, public identifiers, hashed session tokens and clearing credential-bearing memory. |
 | **cbindgen** | `0.29.4` | Generates the committed public C header directly from exported Rust functions. |
 
+For the web target (`wasm32-unknown-unknown`), the same crate gains these, compiled only for that target:
+
+| Crate or tool | Version selected | Role |
+| --- | --- | --- |
+| **wasm-bindgen** | `0.2.130`, its CLI pinned to the crate's version | The JavaScript glue and the one exported `call(symbol, json)` that dispatches by C ABI symbol. |
+| **rusqlite** `wasm-bindgen` feature | `0.44.0` | Builds SQLite for the browser through `sqlite-wasm-rs` `0.7` (`libsqlite3-sys` `0.41`), with no change to the SQL or persistence code. |
+| **sqlite-wasm-vfs** | `0.3`, `sahpool` | A Rust port of SQLite's `opfs-sahpool` VFS: the database lives in OPFS and each commit is flushed before the call returns. |
+| **wasm-opt** (binaryen) | pinned in the build image | Shrinks the `.wasm` (`-Oz`) to fit the 2.5 MB gzip budget. |
+| **Playwright** | pinned in the `native-web` check's image | Runs the web core in Chromium, Firefox and WebKit. |
+
 ---
 
 ## 4. Data Storage

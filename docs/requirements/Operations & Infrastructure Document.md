@@ -161,11 +161,11 @@ fortuna-api/
 | IR-18 | A single `docker-compose.yml` shall bring the instance up on Docker Desktop for Windows and on a Linux VPS — in every environment of [section 6](#6-environments) — differing only in the environment file supplied |
 | IR-19 | The container shall declare a health check against the liveness endpoint |
 | IR-20 | The instance shall make no Heimdall call on the request path except fetching Heimdall's published key set, cached and refetched at most once a minute when a token names a key it does not know, so a token whose key is known is verified without Heimdall; a desktop installation shall run with no network at all |
-| IR-21 | The in-process desktop core shall publish `fortuna_core.dll` for Windows x64, `libfortuna_core.so` for Linux x64, and the Android libraries for arm64-v8a and x86_64, together with its generated C header |
+| IR-21 | The in-process desktop core shall publish `fortuna_core.dll` for Windows x64, `libfortuna_core.so` for Linux x64, and the Android libraries for arm64-v8a and x86_64, together with its generated C header, and the WebAssembly build of the same core for the web |
 | IR-22 | Native initialization shall take an explicit database path and configuration, create and migrate the native SQLite schema on demand, and native shutdown shall invalidate all process-local sessions |
 | IR-23 | A native operation called before initialization shall return the distinct HTTP-compatible status `503` and a JSON failure envelope rather than crash |
 | IR-24 | Every native function that returns JSON shall allocate it in the native library, document ownership in the header, and accept release through `fortuna_string_free` on success and failure alike |
-| IR-25 | Native CI shall build and test the library on Windows and Linux, build it for Android arm64-v8a and x86_64, reject generated-header drift, and publish every platform artifact on every pull request into and every commit to `develop` and `main` that changes the native core or the OpenAPI document it is generated from |
+| IR-25 | Native CI shall build and test the library on Windows and Linux, build it for Android arm64-v8a and x86_64 and for the web (`native-web`), reject generated-header drift, and publish every platform artifact on every pull request into and every commit to `develop` and `main` that changes the native core or the OpenAPI document it is generated from |
 | IR-26 | The native core shall own a namespaced SQLite schema independent from EF migrations; monetary values in it shall use SQLite `TEXT` and arbitrary-precision JSON serialization |
 | IR-27 | The hosted API shall expose Prometheus metrics only on a dedicated private listener, selected by the connection's local port and never by a request header, outside authentication and the OpenAPI document |
 | IR-28 | In each environment, the email Heimdall sends Fortuna's people shall come from Fortuna: Fortuna's scope in Heimdall has the sender `Fortuna` at Fortuna's address on that environment's mail domain, an address that environment's Hermes lists for Heimdall's client ([6.1](#61-fortunas-scope-in-heimdall)) |
@@ -578,7 +578,7 @@ on every pull request into `develop` and `main` and on every commit to either br
 script under `ci/` that also runs on a developer machine. The checks that report required results run
 with no path filters — a filter would let a change to an unlisted path merge without evidence that
 anything still passes. Two kinds are path-filtered, and Jenkins reports a skipped one as passed: the
-two native checks, which run only when the native core or the OpenAPI document it is generated from
+three native checks, which run only when the native core or the OpenAPI document it is generated from
 changes, and `docker`, which runs only when what the image build reads besides the sources changes (the
 Dockerfile, its context, the project and package files): `test` compiles every source change in the
 same Release configuration, and the deploy to development builds the image.
@@ -589,6 +589,7 @@ same Release configuration, and the deploy to development builds the image.
 | `docker` | `docker.sh` | Build the container image |
 | `native-msrv` | `native-msrv.sh` | Test the native core on the declared minimum Rust version (IR-21 … IR-25) |
 | `native-build` | `native-build.sh` | Format-check, lint and test the Rust boundary on Linux → build the release dynamic library → reject generated-header drift → compile the C and C++ header consumers (IR-21 … IR-25) |
+| `native-web` | `native-web.sh` | Build the core for `wasm32-unknown-unknown` and generate its JavaScript glue → check the `.wasm` against its 2.5 MB gzip budget → run the core in a Web Worker with OPFS in Chromium, Firefox and WebKit, in the Playwright image (NFR-29) |
 | `audit` | `audit.sh` | Check the native core's Cargo dependencies against the RustSec advisory database — on every pull request, so a newly published advisory fails it without any change here |
 
 The branching model, described in [CONTRIBUTING.md](../../CONTRIBUTING.md#branching-model), is enforced
