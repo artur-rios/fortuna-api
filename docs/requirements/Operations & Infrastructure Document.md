@@ -508,11 +508,12 @@ PostgreSQL is **not** a service in the compose file. Each machine already runs a
 between services and environments, each service and environment owning its own database — which is
 why `Search Path` is pinned (IR-05).
 
-A **desktop installation** is another shape rather than another environment. Its preferred package
-places the generated `fortuna_core.h` contract and `fortuna_core.dll` (Windows) or
-`libfortuna_core.so` (Linux) beside the client. The client calls initialization with a writable
-SQLite path, calls operations from a worker isolate, frees every returned string and shuts the core
-down before exit. No helper process, bound port, Heimdall connection, aggregator or rate source is
+A **local-mode installation** (Windows, Linux or Android) is another shape rather than another
+environment. Its package carries the native core with the client: `fortuna_core.dll` (Windows) or
+`libfortuna_core.so` (Linux) beside the executable, and `libfortuna_core.so` in the Android app's
+`jniLibs` for `arm64-v8a` and `x86_64`, all built against the generated `fortuna_core.h` contract.
+The client calls initialization with a writable SQLite path, calls operations from a worker isolate,
+frees every returned string and shuts the core down before exit. No helper process, bound port, Heimdall connection, aggregator or rate source is
 required (IR-20 … IR-26).
 
 The managed HTTP host remains an alternative local deployment: it selects `SQLite` through
