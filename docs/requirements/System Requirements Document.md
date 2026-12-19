@@ -477,6 +477,7 @@ payments. The plans are defined in §4.13.1 and the subscription states in §4.1
 | FR-BL-20 | The system shall cancel a user's live paid subscription at Moneta at once when the user's account is erased (UC-78) |
 | FR-BL-21 | The system shall keep, on the user's profile, the email address of the person's Heimdall identity, learnt when they sign in through Fortuna, and use it only for the checkout's customer address and the emails of FR-BL-17 |
 | FR-BL-22 | The system shall answer `503 Service Unavailable` with the code `billing-unavailable` when Moneta cannot be reached for a checkout, a plan change, a cancellation or a customer-area link, and change nothing |
+| FR-BL-23 | The system shall list the instance's user profiles to the installation administrator, paged, with each one's public identifier, display name, email address, creation date and subscription (source, plan, state, end and deletion date), and nothing of their financial data |
 
 ---
 
@@ -1064,6 +1065,7 @@ receiving deployment detail that it cannot act on.
 | POST | `/api/subscription/cancellation` | Cancel a paid subscription at the period end | FR-BL-08 |
 | POST | `/api/subscription/portal` | A session link to Moneta's customer area | FR-BL-09 |
 | POST | `/api/billing/moneta/webhook` | Apply a Moneta event — *anonymous, signed by Moneta* | FR-BL-06 |
+| GET | `/api/users` | The user profiles and their subscriptions, paged — *instance administrator* | FR-BL-23 |
 | PUT | `/api/users/{id}/grant` | Grant a user a plan — *instance administrator* | FR-BL-19 |
 | DELETE | `/api/users/{id}/grant` | Remove a user's grant — *instance administrator* | FR-BL-19 |
 
@@ -1142,7 +1144,7 @@ beside the message, so a client tells them apart without reading the text.
 | Create a local account, authenticate it, consume a recovery code | ❌ | ⚠️ creation once, while none exists | ❌ | ⚠️ desktop mode only |
 | Read whether the instance takes payments, and its plans and prices | ✅ | ✅ | ✅ | ✅ |
 | Subscribe, change plan, cancel, open Moneta's customer area, read own subscription | ✅ | ❌ | ❌ | ❌ |
-| Grant a user a plan, remove a grant | ❌ | ❌ | ✅ | ❌ |
+| List the users and their subscriptions; grant a user a plan, remove a grant | ❌ | ❌ | ✅ | ❌ |
 | Import a personal-data archive into own account | ✅ | ✅ | ❌ | ❌ |
 | Deliver a Moneta event | ❌ | ❌ | ❌ | ⚠️ signed by Moneta |
 | Public liveness check | ✅ | ✅ | ✅ | ✅ |
@@ -1234,7 +1236,7 @@ outcome and time; deleting the mapping makes all retained entries unlinkable.
 | F-18 Desktop offline account | FR-ID-09 through FR-ID-15 |
 | F-19 Asynchronous operations | FR-IM-03, FR-IM-04, FR-IM-05, FR-IM-21, FR-IM-22, FR-CU-05, FR-EX-04, FR-EX-09 |
 | F-20 Two-stage deletion, account erasure and audit | FR-RL-01 through FR-RL-13, FR-IM-23 |
-| F-21 Plans and billing | FR-BL-01 through FR-BL-22, FR-EX-16 through FR-EX-22 |
+| F-21 Plans and billing | FR-BL-01 through FR-BL-23, FR-EX-16 through FR-EX-22 |
 
 ### 9.2 Business Rule → Requirements
 
@@ -1293,7 +1295,7 @@ outcome and time; deleting the mapping makes all retained entries unlinkable.
 | BR-51 A late payment changes nothing; a suspension pauses Open Finance | FR-BL-13, §4.13.2 |
 | BR-52 An ended subscription keeps the data 30 days | FR-BL-15 through FR-BL-18 |
 | BR-53 Refunds follow Moneta's rules | FR-BL-09 |
-| BR-54 Only the administrator grants a plan | FR-BL-19 |
+| BR-54 Only the administrator grants a plan | FR-BL-19, FR-BL-23 |
 | BR-55 Self-hosting is free | FR-BL-01 |
 | BR-56 Data moves between device and server whole | FR-EX-16 through FR-EX-22 |
 | BR-57 Subscribing needs a Heimdall identity in Fortuna's scope | FR-BL-05, FR-BL-21 |

@@ -3019,11 +3019,12 @@ The route is anonymous, accepts at most 64 KiB and is rate-limited per client ad
 | **Description** | Give a user a plan without payment, until a date or with no end, or take it back |
 | **Preconditions** | Payments are enabled; the caller is the instance administrator; the user exists |
 | **Postconditions** | The user's subscription is a grant of that plan, or the grant has ended |
-| **Requirements** | FR-BL-19, FR-BL-15, FR-BL-16 |
+| **Requirements** | FR-BL-19, FR-BL-23, FR-BL-15, FR-BL-16 |
 
 **Main Flow**
 
-1. The administrator sends `PUT /api/users/{id}/grant` with `{ plan, until }`, `until` optional.
+1. The administrator lists the users with `GET /api/users` (FR-BL-23), finds the user, and sends
+   `PUT /api/users/{id}/grant` with `{ plan, until }`, `until` optional.
 2. Fortuna stores a grant of that plan, Active, ending at `until` or never, replacing an earlier grant or
    an ended subscription and cancelling its deletion, and answers `200 OK`.
 
@@ -3206,7 +3207,7 @@ is to be replaced.
 | UC-87: Cancel a Subscription | FR-BL-08, FR-BL-22 |
 | UC-88: Open Moneta's Customer Area | FR-BL-09, FR-BL-22 |
 | UC-89: Apply a Moneta Event | FR-BL-06, FR-BL-15, FR-BL-16, FR-BL-17 |
-| UC-90: Grant a Plan, Remove a Grant | FR-BL-15, FR-BL-16, FR-BL-19 |
+| UC-90: Grant a Plan, Remove a Grant | FR-BL-15, FR-BL-16, FR-BL-19, FR-BL-23 |
 | UC-91: End a Subscription and Delete the Server Data | FR-BL-15 through FR-BL-18 |
 | UC-92: Import a Personal-data Archive | FR-EX-16 through FR-EX-22, FR-BL-14 |
 
