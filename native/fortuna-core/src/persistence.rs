@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::connection::{Connections, Lent};
 use crate::personal_archive::{self, PersonalDataSnapshot};
 
 /// What a soft delete, a restore or a hard delete did to a record.
@@ -20,7 +22,9 @@ pub(crate) enum DeletionOutcome {
 
 #[derive(Clone, Debug)]
 pub(crate) struct NativeStore {
-    database_path: PathBuf,
+    /// Shared by the store's clones, so a worker's clone uses the same connection in
+    /// single-connection mode.
+    connections: Arc<Connections>,
 }
 
 #[derive(Debug)]
@@ -49,13 +53,32 @@ pub(crate) struct PersonalArchiveState {
 
 impl NativeStore {
     pub(crate) fn initialize(database_path: PathBuf) -> Result<Self, StoreError> {
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         prepare_parent(&database_path).map_err(|_| StoreError)?;
-        migrate(&database_path).map_err(|_| StoreError)?;
-        let store = Self { database_path };
+        let store = Self {
+            connections: Arc::new(Connections::new(database_path)),
+        };
+        migrate(&mut *store.open()?).map_err(|_| StoreError)?;
+        store.fail_interrupted_jobs()?;
         store.link_named_counterparties()?;
         store.assign_statements()?;
         store.mark_manual_sources()?;
         Ok(store)
+    }
+
+    /// A job a stopped process left pending or running (it was killed, or crashed) has no
+    /// worker any more: it is failed as interrupted, so it can be retried instead of polled
+    /// forever. This runs before the core starts any worker; finished jobs are left alone.
+    fn fail_interrupted_jobs(&self) -> Result<(), StoreError> {
+        let timestamp = crate::wire_timestamp(chrono::Utc::now());
+        self.with_connection(|connection| {
+            connection.execute(
+                "UPDATE native_operation_job SET status = 4, failure_reason = ?1, updated_at = ?2
+                 WHERE status IN (1, 2)",
+                params![INTERRUPTED, timestamp],
+            )
+        })?;
+        Ok(())
     }
 
     /// Version 6: earlier versions stored the counterparty a transaction or recurring rule names
@@ -90,7 +113,7 @@ impl NativeStore {
         version: i64,
         work: impl Fn(&RecordTransaction<'_>) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        let connection = self.open().map_err(|_| StoreError)?;
+        let mut connection = self.open()?;
         let applied: bool = connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = ?1)",
@@ -114,7 +137,13 @@ impl NativeStore {
         let timestamp = crate::wire_timestamp(chrono::Utc::now());
         for owner in owners {
             let owner = Uuid::parse_str(&owner).map_err(|_| StoreError)?;
-            self.write(owner, &timestamp, &work)?;
+            transact_on(
+                &mut connection,
+                TransactionBehavior::Immediate,
+                owner,
+                &timestamp,
+                &work,
+            )?;
         }
         connection
             .execute(
@@ -126,31 +155,27 @@ impl NativeStore {
     }
 
     pub(crate) fn health(&self) -> Result<(), StoreError> {
-        self.open()
-            .and_then(|connection| connection.query_row("SELECT 1", [], |_| Ok(())))
-            .map_err(|_| StoreError)
+        self.with_connection(|connection| connection.query_row("SELECT 1", [], |_| Ok(())))
     }
 
     pub(crate) fn find_credentials(
         &self,
         name: &str,
     ) -> Result<Option<CredentialRecord>, StoreError> {
-        self.open()
-            .and_then(|connection| {
-                connection
-                    .query_row(
-                        "SELECT user_id, secret_hash FROM native_local_account WHERE name = ?1",
-                        params![name],
-                        |row| {
-                            Ok(CredentialRecord {
-                                user_id: row.get(0)?,
-                                secret_hash: row.get(1)?,
-                            })
-                        },
-                    )
-                    .optional()
-            })
-            .map_err(|_| StoreError)
+        self.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT user_id, secret_hash FROM native_local_account WHERE name = ?1",
+                    params![name],
+                    |row| {
+                        Ok(CredentialRecord {
+                            user_id: row.get(0)?,
+                            secret_hash: row.get(1)?,
+                        })
+                    },
+                )
+                .optional()
+        })
     }
 
     pub(crate) fn create_local_account(
@@ -160,7 +185,7 @@ impl NativeStore {
         recovery_hashes: &[String],
         timestamp: &str,
     ) -> Result<(Uuid, Uuid), LocalAccountCreationError> {
-        let mut connection = self.open().map_err(|_| StoreError)?;
+        let mut connection = self.open()?;
         // IMMEDIATE takes the write lock up front, so two concurrent creations serialize on the
         // existence check instead of one failing with SQLITE_BUSY when upgrading its read.
         let transaction = connection
@@ -207,7 +232,7 @@ impl NativeStore {
 
     /// Whether this installation has its local account (UC-07 AF-04). There is at most one.
     pub(crate) fn local_account_exists(&self) -> Result<bool, StoreError> {
-        let connection = self.open().map_err(|_| StoreError)?;
+        let connection = self.open()?;
         connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM native_local_account)",
@@ -221,47 +246,43 @@ impl NativeStore {
         &self,
         name: &str,
     ) -> Result<Option<LocalAccountRecord>, StoreError> {
-        self.open()
-            .and_then(|connection| {
-                connection
-                    .query_row(
-                        "SELECT public_id, user_id, secret_hash FROM native_local_account WHERE name = ?1",
-                        params![name],
-                        |row| {
-                            Ok(LocalAccountRecord {
-                                account_id: row.get(0)?,
-                                user_id: row.get(1)?,
-                                secret_hash: row.get(2)?,
-                            })
-                        },
-                    )
-                    .optional()
-            })
-            .map_err(|_| StoreError)
+        self.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT public_id, user_id, secret_hash FROM native_local_account WHERE name = ?1",
+                    params![name],
+                    |row| {
+                        Ok(LocalAccountRecord {
+                            account_id: row.get(0)?,
+                            user_id: row.get(1)?,
+                            secret_hash: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()
+        })
     }
 
     pub(crate) fn find_local_account_by_user(
         &self,
         user_id: Uuid,
     ) -> Result<Option<LocalAccountRecord>, StoreError> {
-        self.open()
-            .and_then(|connection| {
-                connection
-                    .query_row(
-                        "SELECT public_id, user_id, secret_hash
+        self.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT public_id, user_id, secret_hash
                          FROM native_local_account WHERE user_id = ?1",
-                        params![user_id.to_string()],
-                        |row| {
-                            Ok(LocalAccountRecord {
-                                account_id: row.get(0)?,
-                                user_id: row.get(1)?,
-                                secret_hash: row.get(2)?,
-                            })
-                        },
-                    )
-                    .optional()
-            })
-            .map_err(|_| StoreError)
+                    params![user_id.to_string()],
+                    |row| {
+                        Ok(LocalAccountRecord {
+                            account_id: row.get(0)?,
+                            user_id: row.get(1)?,
+                            secret_hash: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()
+        })
     }
 
     pub(crate) fn consume_recovery_code(
@@ -271,7 +292,7 @@ impl NativeStore {
         new_secret_hash: &str,
         timestamp: &str,
     ) -> Result<Option<usize>, StoreError> {
-        let mut connection = self.open().map_err(|_| StoreError)?;
+        let mut connection = self.open()?;
         let transaction = connection.transaction().map_err(|_| StoreError)?;
         let changed = transaction
             .execute(
@@ -307,7 +328,7 @@ impl NativeStore {
         recovery_hashes: &[String],
         timestamp: &str,
     ) -> Result<(), StoreError> {
-        let mut connection = self.open().map_err(|_| StoreError)?;
+        let mut connection = self.open()?;
         let transaction = connection.transaction().map_err(|_| StoreError)?;
         transaction
             .execute(
@@ -328,27 +349,25 @@ impl NativeStore {
     }
 
     pub(crate) fn get_profile(&self, user_id: Uuid) -> Result<Option<Value>, StoreError> {
-        self.open()
-            .and_then(|connection| {
-                connection
-                    .query_row(
-                        "SELECT public_id, display_name, display_currency, created_at, updated_at
+        self.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT public_id, display_name, display_currency, created_at, updated_at
                          FROM native_user_profile WHERE public_id = ?1",
-                        params![user_id.to_string()],
-                        |row| {
-                            Ok(serde_json::json!({
-                                "id": row.get::<_, String>(0)?,
-                                "displayName": row.get::<_, String>(1)?,
-                                "displayCurrency": row.get::<_, Option<String>>(2)?,
-                                "displayCurrencyRequiresConfirmation": false,
-                                "createdAt": row.get::<_, String>(3)?,
-                                "updatedAt": row.get::<_, String>(4)?,
-                            }))
-                        },
-                    )
-                    .optional()
-            })
-            .map_err(|_| StoreError)
+                    params![user_id.to_string()],
+                    |row| {
+                        Ok(serde_json::json!({
+                            "id": row.get::<_, String>(0)?,
+                            "displayName": row.get::<_, String>(1)?,
+                            "displayCurrency": row.get::<_, Option<String>>(2)?,
+                            "displayCurrencyRequiresConfirmation": false,
+                            "createdAt": row.get::<_, String>(3)?,
+                            "updatedAt": row.get::<_, String>(4)?,
+                        }))
+                    },
+                )
+                .optional()
+        })
     }
 
     pub(crate) fn create_record(
@@ -389,18 +408,7 @@ impl NativeStore {
         timestamp: &str,
         work: impl FnOnce(&RecordTransaction<'_>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let mut connection = self.open().map_err(|_| StoreError)?;
-        let transaction = connection
-            .transaction_with_behavior(behavior)
-            .map_err(|_| StoreError)?;
-        let records = RecordTransaction {
-            transaction,
-            user_id,
-            timestamp,
-        };
-        let result = work(&records)?;
-        records.transaction.commit().map_err(|_| StoreError)?;
-        Ok(result)
+        transact_on(&mut *self.open()?, behavior, user_id, timestamp, work)
     }
 
     pub(crate) fn get_record(
@@ -410,26 +418,24 @@ impl NativeStore {
         id: Uuid,
         include_deleted: bool,
     ) -> Result<Option<Value>, StoreError> {
-        self.open()
-            .and_then(|connection| {
-                connection
-                    .query_row(
-                        "SELECT body_json FROM native_offline_record
+        self.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT body_json FROM native_offline_record
                          WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3
                            AND (?4 = 1 OR is_deleted = 0)",
-                        params![
-                            user_id.to_string(),
-                            resource,
-                            id.to_string(),
-                            include_deleted
-                        ],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()
-            })
-            .map_err(|_| StoreError)?
-            .map(|json| serde_json::from_str(&json).map_err(|_| StoreError))
-            .transpose()
+                    params![
+                        user_id.to_string(),
+                        resource,
+                        id.to_string(),
+                        include_deleted
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+        })?
+        .map(|json| serde_json::from_str(&json).map_err(|_| StoreError))
+        .transpose()
     }
 
     pub(crate) fn list_records(
@@ -438,7 +444,7 @@ impl NativeStore {
         resource: &str,
         include_deleted: bool,
     ) -> Result<Vec<Value>, StoreError> {
-        let connection = self.open().map_err(|_| StoreError)?;
+        let connection = self.open()?;
         let mut statement = connection
             .prepare(
                 "SELECT body_json FROM native_offline_record
@@ -473,7 +479,7 @@ impl NativeStore {
         omit: Option<&str>,
         include_deleted: bool,
     ) -> Result<Vec<Value>, StoreError> {
-        let connection = self.open().map_err(|_| StoreError)?;
+        let connection = self.open()?;
         let mut statement = connection
             .prepare(
                 "SELECT CASE WHEN ?5 IS NULL THEN body_json
@@ -546,7 +552,7 @@ impl NativeStore {
         hard: bool,
         timestamp: &str,
     ) -> Result<DeletionOutcome, StoreError> {
-        let mut connection = self.open().map_err(|_| StoreError)?;
+        let mut connection = self.open()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError)?;
@@ -624,32 +630,7 @@ impl NativeStore {
     }
 
     pub(crate) fn audit_entries(&self, user_id: Uuid) -> Result<Vec<Value>, StoreError> {
-        let connection = self.open().map_err(|_| StoreError)?;
-        let mut statement = connection
-            .prepare(
-                "SELECT entry.public_id, entry.subject_reference, entry.entity_type, entry.entity_id,
-                        entry.operation, entry.outcome, entry.occurred_at
-                 FROM native_audit_entry AS entry
-                 JOIN native_audit_subject AS subject
-                   ON subject.subject_reference = entry.subject_reference
-                 WHERE subject.user_id = ?1
-                 ORDER BY entry.occurred_at DESC, entry.public_id DESC",
-            )
-            .map_err(|_| StoreError)?;
-        let rows = statement
-            .query_map(params![user_id.to_string()], |row| {
-                Ok(serde_json::json!({
-                    "id": row.get::<_, String>(0)?,
-                    "subjectReference": row.get::<_, String>(1)?,
-                    "entityType": row.get::<_, Option<String>>(2)?,
-                    "entityId": row.get::<_, Option<String>>(3)?,
-                    "operation": row.get::<_, String>(4)?,
-                    "outcome": row.get::<_, String>(5)?,
-                    "occurredAt": row.get::<_, String>(6)?,
-                }))
-            })
-            .map_err(|_| StoreError)?;
-        rows.map(|row| row.map_err(|_| StoreError)).collect()
+        audit_entries_on(&*self.open()?, user_id)
     }
 
     pub(crate) fn erase_user(
@@ -657,7 +638,7 @@ impl NativeStore {
         user_id: Uuid,
         timestamp: &str,
     ) -> Result<Option<Value>, StoreError> {
-        let mut connection = self.open().map_err(|_| StoreError)?;
+        let mut connection = self.open()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError)?;
@@ -764,8 +745,7 @@ impl NativeStore {
         timestamp: &str,
     ) -> Result<Value, StoreError> {
         let id = Uuid::new_v4();
-        self.open()
-            .and_then(|connection| {
+        self.with_connection(|connection| {
                 connection.execute(
                     "INSERT INTO native_operation_job(public_id, user_id, kind, status, progress, request_json, created_at, updated_at)
                      VALUES (?1, ?2, ?3, 1, 0, ?4, ?5, ?5)",
@@ -773,8 +753,7 @@ impl NativeStore {
                         serde_json::to_string(request).map_err(|_| rusqlite::Error::InvalidQuery)?, timestamp],
                 )?;
                 Ok(())
-            })
-            .map_err(|_| StoreError)?;
+            })?;
         Ok(job_json(
             id,
             kind,
@@ -786,8 +765,7 @@ impl NativeStore {
     }
 
     pub(crate) fn get_job(&self, user_id: Uuid, id: Uuid) -> Result<Option<Value>, StoreError> {
-        self.open()
-            .and_then(|connection| {
+        self.with_connection(|connection| {
                 connection
                     .query_row(
                         "SELECT kind, status, progress, request_json, created_at, updated_at, failure_reason
@@ -814,36 +792,10 @@ impl NativeStore {
                     )
                     .optional()
             })
-            .map_err(|_| StoreError)
     }
 
     pub(crate) fn list_jobs(&self, user_id: Uuid) -> Result<Vec<Value>, StoreError> {
-        let connection = self.open().map_err(|_| StoreError)?;
-        let mut statement = connection
-            .prepare(
-                "SELECT public_id, kind, status, progress, request_json, created_at, updated_at,
-                        failure_reason
-                 FROM native_operation_job WHERE user_id = ?1 ORDER BY created_at DESC, public_id DESC",
-            )
-            .map_err(|_| StoreError)?;
-        let rows = statement
-            .query_map(params![user_id.to_string()], |row| {
-                let id = Uuid::parse_str(&row.get::<_, String>(0)?)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                let request_json: String = row.get(4)?;
-                let request = serde_json::from_str(&request_json).unwrap_or(Value::Null);
-                let failure_reason: Option<String> = row.get(7)?;
-                Ok(job_json(
-                    id,
-                    &row.get::<_, String>(1)?,
-                    (row.get(2)?, row.get(3)?, failure_reason.as_deref()),
-                    &request,
-                    &row.get::<_, String>(5)?,
-                    &row.get::<_, String>(6)?,
-                ))
-            })
-            .map_err(|_| StoreError)?;
-        rows.map(|row| row.map_err(|_| StoreError)).collect()
+        list_jobs_on(&*self.open()?, user_id)
     }
 
     pub(crate) fn generate_personal_archive(
@@ -853,22 +805,20 @@ impl NativeStore {
         generated_at: &str,
         expires_at: &str,
     ) -> Result<(), StoreError> {
-        self.open()
-            .and_then(|connection| {
-                connection.execute(
-                    "UPDATE native_operation_job
+        self.with_connection(|connection| {
+            connection.execute(
+                "UPDATE native_operation_job
                      SET status = 2, progress = 50, failure_reason = NULL, updated_at = ?1
                      WHERE user_id = ?2 AND public_id = ?3 AND kind = '/api/me/data-export'",
-                    params![generated_at, user_id.to_string(), id.to_string()],
-                )?;
-                Ok(())
-            })
-            .map_err(|_| StoreError)?;
+                params![generated_at, user_id.to_string(), id.to_string()],
+            )?;
+            Ok(())
+        })?;
 
         let snapshot = self.personal_data_snapshot(user_id)?;
         let content =
             personal_archive::build(snapshot, generated_at, expires_at).map_err(|_| StoreError)?;
-        let mut connection = self.open().map_err(|_| StoreError)?;
+        let mut connection = self.open()?;
         let transaction = connection.transaction().map_err(|_| StoreError)?;
         transaction
             .execute(
@@ -894,19 +844,17 @@ impl NativeStore {
         id: Uuid,
         timestamp: &str,
     ) -> Result<(), StoreError> {
-        self.open()
-            .and_then(|connection| {
-                connection.execute(
-                    "UPDATE native_operation_job
+        self.with_connection(|connection| {
+            connection.execute(
+                "UPDATE native_operation_job
                      SET status = 4, progress = 100,
                          failure_reason = 'The personal data archive could not be generated.',
                          updated_at = ?1
                      WHERE user_id = ?2 AND public_id = ?3 AND kind = '/api/me/data-export'",
-                    params![timestamp, user_id.to_string(), id.to_string()],
-                )?;
-                Ok(())
-            })
-            .map_err(|_| StoreError)
+                params![timestamp, user_id.to_string(), id.to_string()],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn get_personal_archive(
@@ -914,11 +862,10 @@ impl NativeStore {
         user_id: Uuid,
         id: Uuid,
     ) -> Result<Option<PersonalArchiveState>, StoreError> {
-        self.open()
-            .and_then(|connection| {
-                connection
-                    .query_row(
-                        "SELECT job.status, job.progress, job.failure_reason,
+        self.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT job.status, job.progress, job.failure_reason,
                                 job.created_at, job.updated_at,
                                 COALESCE(archive.expires_at,
                                     json_extract(job.request_json, '$.expiresAt')),
@@ -928,26 +875,25 @@ impl NativeStore {
                            ON archive.job_id = job.public_id
                          WHERE job.user_id = ?1 AND job.public_id = ?2
                            AND job.kind = '/api/me/data-export'",
-                        params![user_id.to_string(), id.to_string()],
-                        |row| {
-                            Ok(PersonalArchiveState {
-                                status: row.get(0)?,
-                                progress: row.get(1)?,
-                                failure_reason: row.get(2)?,
-                                created_at: row.get(3)?,
-                                updated_at: row.get(4)?,
-                                expires_at: row.get(5)?,
-                                content: row.get(6)?,
-                            })
-                        },
-                    )
-                    .optional()
-            })
-            .map_err(|_| StoreError)
+                    params![user_id.to_string(), id.to_string()],
+                    |row| {
+                        Ok(PersonalArchiveState {
+                            status: row.get(0)?,
+                            progress: row.get(1)?,
+                            failure_reason: row.get(2)?,
+                            created_at: row.get(3)?,
+                            updated_at: row.get(4)?,
+                            expires_at: row.get(5)?,
+                            content: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()
+        })
     }
 
     fn personal_data_snapshot(&self, user_id: Uuid) -> Result<PersonalDataSnapshot, StoreError> {
-        let connection = self.open().map_err(|_| StoreError)?;
+        let connection = self.open()?;
         let user = user_id.to_string();
         let profile = connection
             .query_row(
@@ -988,8 +934,8 @@ impl NativeStore {
         }
         drop(statement);
 
-        let audit_entries = self.audit_entries(user_id)?;
-        let jobs = self.list_jobs(user_id)?;
+        let audit_entries = audit_entries_on(&connection, user_id)?;
+        let jobs = list_jobs_on(&connection, user_id)?;
         let import_jobs = jobs
             .iter()
             .filter(|job| {
@@ -1016,16 +962,129 @@ impl NativeStore {
         })
     }
 
-    fn open(&self) -> rusqlite::Result<Connection> {
-        let connection = Connection::open(&self.database_path)?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        connection.pragma_update(None, "foreign_keys", "ON")?;
-        Ok(connection)
+    /// A connection to the database: a new one, or in single-connection mode the store's one
+    /// (see [`crate::connection`]).
+    fn open(&self) -> Result<Lent<'_>, StoreError> {
+        self.connections.lend()
+    }
+
+    /// Runs `work` on a connection; any SQLite failure is a [`StoreError`].
+    fn with_connection<T>(
+        &self,
+        work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        work(&*self.open()?).map_err(|_| StoreError)
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct StoreError;
+/// Runs `work` in one transaction on `connection` and commits it when `work` succeeds; see
+/// [`NativeStore::write`] and [`NativeStore::read`].
+fn transact_on<T>(
+    connection: &mut Connection,
+    behavior: TransactionBehavior,
+    user_id: Uuid,
+    timestamp: &str,
+    work: impl FnOnce(&RecordTransaction<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let transaction = connection
+        .transaction_with_behavior(behavior)
+        .map_err(|_| StoreError)?;
+    let records = RecordTransaction {
+        transaction,
+        user_id,
+        timestamp,
+    };
+    let result = work(&records)?;
+    records.transaction.commit().map_err(|_| StoreError)?;
+    Ok(result)
+}
+
+fn audit_entries_on(connection: &Connection, user_id: Uuid) -> Result<Vec<Value>, StoreError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT entry.public_id, entry.subject_reference, entry.entity_type, entry.entity_id,
+                    entry.operation, entry.outcome, entry.occurred_at
+             FROM native_audit_entry AS entry
+             JOIN native_audit_subject AS subject
+               ON subject.subject_reference = entry.subject_reference
+             WHERE subject.user_id = ?1
+             ORDER BY entry.occurred_at DESC, entry.public_id DESC",
+        )
+        .map_err(|_| StoreError)?;
+    let rows = statement
+        .query_map(params![user_id.to_string()], |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "subjectReference": row.get::<_, String>(1)?,
+                "entityType": row.get::<_, Option<String>>(2)?,
+                "entityId": row.get::<_, Option<String>>(3)?,
+                "operation": row.get::<_, String>(4)?,
+                "outcome": row.get::<_, String>(5)?,
+                "occurredAt": row.get::<_, String>(6)?,
+            }))
+        })
+        .map_err(|_| StoreError)?;
+    rows.map(|row| row.map_err(|_| StoreError)).collect()
+}
+
+fn list_jobs_on(connection: &Connection, user_id: Uuid) -> Result<Vec<Value>, StoreError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT public_id, kind, status, progress, request_json, created_at, updated_at,
+                    failure_reason
+             FROM native_operation_job WHERE user_id = ?1 ORDER BY created_at DESC, public_id DESC",
+        )
+        .map_err(|_| StoreError)?;
+    let rows = statement
+        .query_map(params![user_id.to_string()], |row| {
+            let id = Uuid::parse_str(&row.get::<_, String>(0)?)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let request_json: String = row.get(4)?;
+            let request = serde_json::from_str(&request_json).unwrap_or(Value::Null);
+            let failure_reason: Option<String> = row.get(7)?;
+            Ok(job_json(
+                id,
+                &row.get::<_, String>(1)?,
+                (row.get(2)?, row.get(3)?, failure_reason.as_deref()),
+                &request,
+                &row.get::<_, String>(5)?,
+                &row.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(|_| StoreError)?;
+    rows.map(|row| row.map_err(|_| StoreError)).collect()
+}
+
+/// A storage failure. Written `StoreError`, the constant below, it is the ordinary one, as when
+/// this was a unit struct; [`StoreError::nested_connection`] says why an open was refused.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StoreError {
+    reason: &'static str,
+}
+
+/// The ordinary storage failure, named as the type so every `Err(StoreError)` reads as before.
+#[allow(non_upper_case_globals)]
+pub(crate) const StoreError: StoreError = StoreError {
+    reason: "storage failure",
+};
+
+impl StoreError {
+    /// An open while the store's one connection is lent to the same caller, in
+    /// single-connection mode: a second connection would break the web's OPFS VFS, and waiting
+    /// would never end.
+    #[cfg(single_connection)]
+    pub(crate) const fn nested_connection() -> Self {
+        Self {
+            reason: "nested database connection: the store's connection is already lent to this thread",
+        }
+    }
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.reason)
+    }
+}
 
 /// One owner's records inside an open write transaction; see [`NativeStore::write`].
 pub(crate) struct RecordTransaction<'a> {
@@ -1386,7 +1445,10 @@ impl From<StoreError> for LocalAccountCreationError {
     }
 }
 
-fn prepare_parent(database_path: &Path) -> std::io::Result<()> {
+/// Creates the database's directory. Not on the web: the database is a name in the OPFS pool,
+/// and the browser has no file system for `std::fs`.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn prepare_parent(database_path: &std::path::Path) -> std::io::Result<()> {
     if let Some(parent) = database_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1396,9 +1458,9 @@ fn prepare_parent(database_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn migrate(database_path: &Path) -> rusqlite::Result<()> {
-    let mut connection = Connection::open(database_path)?;
-    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+/// Brings the schema up to date, on the connection [`NativeStore::initialize`] opens (in
+/// single-connection mode, the store's one connection).
+fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
         "PRAGMA foreign_keys = ON;
          PRAGMA journal_mode = WAL;
@@ -1571,7 +1633,7 @@ fn migrate(database_path: &Path) -> rusqlite::Result<()> {
         transaction.commit()?;
     }
     let has_failure_reason =
-        table_has_column(&connection, "native_operation_job", "failure_reason")?;
+        table_has_column(connection, "native_operation_job", "failure_reason")?;
     if !has_failure_reason {
         connection.execute(
             "ALTER TABLE native_operation_job ADD COLUMN failure_reason TEXT NULL",
@@ -1637,6 +1699,8 @@ pub(crate) fn record_id(record: &Value) -> Option<Uuid> {
 }
 
 const TRANSACTIONS: &str = "transactions";
+/// The failure reason of a job a stopped process left unfinished.
+const INTERRUPTED: &str = "interrupted";
 /// `TransactionSourceType.Manual`.
 const MANUAL_SOURCE: i64 = 1;
 const UNPROCESSED_IMPORT: &str = "This file was not processed: file imports are not available offline. Import it through the hosted API.";
@@ -1729,4 +1793,184 @@ fn job_json(
     output.insert("createdAt".to_owned(), Value::String(created_at.to_owned()));
     output.insert("updatedAt".to_owned(), Value::String(updated_at.to_owned()));
     Value::Object(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn temp_database() -> PathBuf {
+        std::env::temp_dir().join(format!("fortuna-persistence-{}.db", Uuid::new_v4()))
+    }
+
+    fn remove_database(path: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    /// Stores an owner and one job of each given status, through a connection of the test's own.
+    fn seed_jobs(path: &Path, statuses: &[(i64, Option<&str>)]) -> Vec<String> {
+        let connection = Connection::open(path).unwrap();
+        let user = Uuid::new_v4().to_string();
+        let now = "2026-12-19T10:00:00Z";
+        connection
+            .execute(
+                "INSERT INTO native_user_profile(public_id, display_name, created_at, updated_at)
+                 VALUES (?1, 'Local User', ?2, ?2)",
+                params![user, now],
+            )
+            .unwrap();
+        statuses
+            .iter()
+            .map(|(status, failure_reason)| {
+                let id = Uuid::new_v4().to_string();
+                connection
+                    .execute(
+                        "INSERT INTO native_operation_job(public_id, user_id, kind, status, progress,
+                             request_json, created_at, updated_at, failure_reason)
+                         VALUES (?1, ?2, '/api/me/data-export', ?3, 50, '{}', ?4, ?4, ?5)",
+                        params![id, user, status, now, failure_reason],
+                    )
+                    .unwrap();
+                id
+            })
+            .collect()
+    }
+
+    fn job_state(path: &Path, id: &str) -> (i64, Option<String>) {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT status, failure_reason FROM native_operation_job WHERE public_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn given_a_job_left_running_when_the_core_initializes_then_it_is_failed_as_interrupted() {
+        let path = temp_database();
+        drop(NativeStore::initialize(path.clone()).unwrap());
+        let running = seed_jobs(&path, &[(2, None)]);
+
+        drop(NativeStore::initialize(path.clone()).unwrap());
+
+        assert_eq!(
+            (4, Some("interrupted".to_owned())),
+            job_state(&path, &running[0])
+        );
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_a_job_left_pending_when_the_core_initializes_then_it_is_failed_as_interrupted() {
+        let path = temp_database();
+        drop(NativeStore::initialize(path.clone()).unwrap());
+        let pending = seed_jobs(&path, &[(1, None)]);
+
+        drop(NativeStore::initialize(path.clone()).unwrap());
+
+        assert_eq!(
+            (4, Some("interrupted".to_owned())),
+            job_state(&path, &pending[0])
+        );
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_finished_jobs_when_the_core_initializes_then_they_are_left_alone() {
+        let path = temp_database();
+        drop(NativeStore::initialize(path.clone()).unwrap());
+        let finished = seed_jobs(&path, &[(3, None), (4, Some("The file was empty."))]);
+
+        drop(NativeStore::initialize(path.clone()).unwrap());
+
+        assert_eq!((3, None), job_state(&path, &finished[0]));
+        assert_eq!(
+            (4, Some("The file was empty.".to_owned())),
+            job_state(&path, &finished[1])
+        );
+        remove_database(&path);
+    }
+
+    #[cfg(single_connection)]
+    #[test]
+    fn given_a_lent_connection_when_opened_again_then_it_is_a_nested_connection_error() {
+        let path = temp_database();
+        let store = NativeStore::initialize(path.clone()).unwrap();
+        let user = Uuid::new_v4();
+
+        let nested = store.read(user, |_| store.read(user, |_| Ok(())));
+
+        let error = nested.expect_err("a nested open must not get a second connection");
+        assert!(
+            format!("{error:?}").contains("nested database connection"),
+            "{error:?}"
+        );
+        drop(store);
+        remove_database(&path);
+    }
+
+    #[cfg(single_connection)]
+    #[test]
+    fn given_single_connection_mode_when_the_store_is_used_twice_then_both_share_one_connection() {
+        let path = temp_database();
+        let store = NativeStore::initialize(path.clone()).unwrap();
+        let user = Uuid::new_v4();
+
+        // A temporary table lives only in the connection that created it.
+        store
+            .write(user, "2026-12-19T10:00:00Z", |records| {
+                records
+                    .transaction
+                    .execute("CREATE TEMP TABLE connection_probe(x)", [])
+                    .map_err(|_| StoreError)
+            })
+            .unwrap();
+        let seen: i64 = store
+            .read(user, |records| {
+                records
+                    .transaction
+                    .query_row(
+                        "SELECT count(*) FROM temp.sqlite_master WHERE name = 'connection_probe'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| StoreError)
+            })
+            .unwrap();
+
+        assert_eq!(1, seen);
+        drop(store);
+        remove_database(&path);
+    }
+
+    #[cfg(single_connection)]
+    #[test]
+    fn given_a_connection_lent_to_another_thread_when_opened_then_it_waits_for_its_return() {
+        let path = temp_database();
+        let store = NativeStore::initialize(path.clone()).unwrap();
+        let user = Uuid::new_v4();
+        let (lent, wait) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                store.read(user, |_| {
+                    lent.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    Ok(())
+                })
+            });
+            wait.recv().unwrap();
+            assert!(store.read(user, |_| Ok(())).is_ok());
+            assert!(holder.join().unwrap().is_ok());
+        });
+        drop(store);
+        remove_database(&path);
+    }
 }

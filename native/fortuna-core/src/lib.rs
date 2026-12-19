@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(single_connection))]
 use std::thread::JoinHandle;
 
 use argon2::Argon2;
@@ -19,6 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod aggregation;
 mod classification;
+mod connection;
 mod export;
 mod import;
 mod installment;
@@ -36,6 +38,8 @@ mod statement;
 mod table;
 mod transfer;
 mod validation;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+mod web;
 
 use operation::{NotImplementedOperation, OperationSpec};
 use persistence::NativeStore;
@@ -74,6 +78,8 @@ const AUTHENTICATED: &str = "Local account authenticated successfully.";
 const LOCAL_AUTH_DISABLED: &str = "Local authentication is not available in this deployment.";
 const NOT_INITIALIZED: &str = "The native core is not initialized.";
 const INTERNAL_ERROR: &str = "The native core could not complete the operation.";
+/// The code that starts the error of a call to a symbol the core does not export.
+const UNKNOWN_SYMBOL: &str = "UNKNOWN_SYMBOL";
 /// Upper bound for `tokenLifetimeSeconds`: 30 days. Anything longer is refused at
 /// initialization so the expiry arithmetic can never overflow.
 const MAXIMUM_TOKEN_LIFETIME_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -88,7 +94,59 @@ struct Core {
     token_lifetime_seconds: i64,
     sessions: Mutex<HashMap<[u8; 32], Session>>,
     /// The background work this core started, joined at shutdown so none outlives it (#201).
-    workers: Mutex<Vec<JoinHandle<()>>>,
+    workers: Workers,
+}
+
+/// A core's background work. In single-connection mode (`cfg(single_connection)`, see build.rs)
+/// there are no threads, as on the web: work runs inline and the job is complete when the call
+/// that queued it returns, so there is nothing to join.
+#[derive(Debug, Default)]
+struct Workers {
+    #[cfg(not(single_connection))]
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Workers {
+    /// Runs `work` on its own thread, kept to be joined.
+    #[cfg(not(single_connection))]
+    fn spawn(&self, work: impl FnOnce() + Send + 'static) {
+        let mut handles = self
+            .handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        handles.retain(|handle| !handle.is_finished());
+        handles.push(std::thread::spawn(work));
+    }
+
+    /// Runs `work` now, on the caller's thread.
+    #[cfg(single_connection)]
+    fn spawn(&self, work: impl FnOnce() + Send + 'static) {
+        work();
+    }
+
+    /// Waits for every worker, including one a call still in flight starts while the earlier
+    /// ones are joined.
+    #[cfg(not(single_connection))]
+    fn join(&self) {
+        loop {
+            let handles: Vec<JoinHandle<()>> = std::mem::take(
+                &mut *self
+                    .handles
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            if handles.is_empty() {
+                return;
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Inline work has finished before it is joined.
+    #[cfg(single_connection)]
+    fn join(&self) {}
 }
 
 #[derive(Clone, Debug)]
@@ -182,33 +240,15 @@ impl<T: Serialize> DataOutput<T> {
 }
 
 impl Core {
-    /// Runs `work` on its own thread, kept to be joined at shutdown.
+    /// Runs `work` in the background (inline in single-connection mode), kept to be joined at
+    /// shutdown.
     fn spawn_worker(&self, work: impl FnOnce() + Send + 'static) {
-        let mut workers = self
-            .workers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        workers.retain(|worker| !worker.is_finished());
-        workers.push(std::thread::spawn(work));
+        self.workers.spawn(work);
     }
 
-    /// Waits for every worker this core started, including one a call still in flight starts
-    /// while the earlier ones are joined.
+    /// Waits for every worker this core started.
     fn join_workers(&self) {
-        loop {
-            let workers: Vec<JoinHandle<()>> = std::mem::take(
-                &mut *self
-                    .workers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            );
-            if workers.is_empty() {
-                return;
-            }
-            for worker in workers {
-                let _ = worker.join();
-            }
-        }
+        self.workers.join();
     }
 
     fn authenticate(
@@ -358,7 +398,7 @@ fn initialize_core(config: InitializeRequest) -> Result<(), c_int> {
         local_auth_enabled: config.local_auth_enabled,
         token_lifetime_seconds: config.token_lifetime_seconds,
         sessions: Mutex::new(HashMap::new()),
-        workers: Mutex::new(Vec::new()),
+        workers: Workers::default(),
     }));
     Ok(())
 }
@@ -465,6 +505,66 @@ pub extern "C" fn fortuna_capabilities(
 }
 
 include!(concat!(env!("OUT_DIR"), "/generated_operations.rs"));
+
+/// A request export of the C ABI: request JSON in, a library-owned response JSON out.
+type RequestExport = extern "C" fn(*const c_char, *mut *mut c_char) -> c_int;
+
+include!(concat!(env!("OUT_DIR"), "/web_dispatch.rs"));
+
+/// Panics: the browser smoke test's way to crash the web core on purpose (web/smoke, scenario
+/// "panic"). Only in a build with the `smoke-panic` feature, which `ci/native-web.sh check` turns
+/// on for its smoke build and no release build does. It is reached only through `dispatch_symbol`:
+/// it is not a C export (no `no_mangle`), so the C header never has it.
+#[cfg(feature = "smoke-panic")]
+extern "C" fn fortuna_smoke_panic(
+    _request_json: *const c_char,
+    _response_json: *mut *mut c_char,
+) -> c_int {
+    panic!("smoke panic");
+}
+
+/// Calls the C export named `symbol` with `request_json` and returns its status and response
+/// JSON, freeing the response string. The web core has no C ABI to link against, so its `call`
+/// (src/web.rs) names each route by the symbol a native caller links. Every request export is
+/// reachable: the hand-written ones and one per route (build.rs generates the lookup). A symbol
+/// the core does not export answers 404 with an `UNKNOWN_SYMBOL` failure envelope.
+#[cfg_attr(
+    not(any(test, all(target_family = "wasm", target_os = "unknown"))),
+    allow(dead_code)
+)]
+pub(crate) fn dispatch_symbol(symbol: &str, request_json: &str) -> (i32, String) {
+    let Some(export) = export_by_symbol(symbol) else {
+        return (
+            FORTUNA_STATUS_NOT_FOUND,
+            serialize(&DataOutput::<Value>::failure(format!(
+                "{UNKNOWN_SYMBOL}: the native core has no export '{symbol}'."
+            ))),
+        );
+    };
+    let Ok(request) = CString::new(request_json) else {
+        return (
+            FORTUNA_STATUS_BAD_REQUEST,
+            serialize(&DataOutput::<Value>::failure(INVALID_JSON)),
+        );
+    };
+    // The request can hold a secret: its copy is wiped once the export has read it.
+    let request = Zeroizing::new(request.into_bytes_with_nul());
+    let mut response = ptr::null_mut();
+    let status = export(request.as_ptr().cast::<c_char>(), &mut response);
+    if response.is_null() {
+        return (
+            FORTUNA_STATUS_INTERNAL_ERROR,
+            serialize(&DataOutput::<Value>::failure(INTERNAL_ERROR)),
+        );
+    }
+    // SAFETY: a non-NULL response is a live NUL-terminated string this library returned.
+    let body = unsafe { CStr::from_ptr(response) }
+        .to_string_lossy()
+        .into_owned();
+    // SAFETY: released once, by the library that returned it.
+    unsafe { fortuna_string_free(response) };
+    (status, body)
+}
 
 /// Initialize the native core from a UTF-8 JSON object.
 ///
@@ -1282,6 +1382,120 @@ mod tests {
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
     }
 
+    /// `dispatch_symbol`, the web core's way in: `cargo test dispatch_symbol` runs these.
+    mod dispatch_symbol {
+        use super::*;
+
+        /// The C exports written by hand in this file; every other export is generated per route.
+        const HAND_WRITTEN_EXPORTS: [&str; 7] = [
+            "fortuna_capabilities",
+            "fortuna_initialize",
+            "fortuna_shutdown",
+            "fortuna_version",
+            "fortuna_health",
+            "fortuna_api_local_accounts_authenticate",
+            "fortuna_api_accounts_get_by_id",
+        ];
+
+        /// Asserts that `symbol` reached an export: the answer is the core's own JSON envelope,
+        /// and not the 404 of an unknown symbol (no export answers 404 before initialization).
+        fn assert_dispatched(symbol: &str) {
+            let (status, body) = dispatch_symbol(symbol, "{}");
+            assert_ne!(FORTUNA_STATUS_NOT_FOUND, status, "{symbol}: {body}");
+            let envelope: Value = serde_json::from_str(&body).unwrap_or_else(|error| {
+                panic!("{symbol} answered something that is not JSON ({error}): {body}")
+            });
+            assert!(envelope["success"].is_boolean(), "{symbol}: {body}");
+        }
+
+        #[test]
+        fn given_every_exported_symbol_when_dispatched_then_it_reaches_its_operation() {
+            let _guard = test_guard();
+            stop();
+            let symbols: Vec<&str> = NATIVE_OPERATIONS
+                .iter()
+                .map(|operation| operation.symbol)
+                .chain(
+                    NOT_IMPLEMENTED_OPERATIONS
+                        .iter()
+                        .map(|not_implemented| not_implemented.operation.symbol),
+                )
+                .chain(HAND_WRITTEN_EXPORTS)
+                .collect();
+            assert_eq!(123, symbols.len());
+            for symbol in symbols {
+                assert_dispatched(symbol);
+            }
+            // `fortuna_initialize` was dispatched with an empty configuration: refused, not started.
+            assert!(current_core().is_none());
+            assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn given_every_export_in_the_c_header_when_dispatched_then_none_is_unknown() {
+            let _guard = test_guard();
+            stop();
+            let header = include_str!("../include/fortuna_core.h");
+            let symbols: Vec<&str> = header
+                .lines()
+                .filter_map(|line| line.strip_prefix("int "))
+                .filter_map(|line| {
+                    line.split_once("(const char *request_json, char **response_json);")
+                        .map(|(symbol, _)| symbol)
+                })
+                .collect();
+            assert_eq!(123, symbols.len());
+            for symbol in symbols {
+                assert_dispatched(symbol);
+            }
+            assert!(current_core().is_none());
+            assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn given_an_unknown_symbol_when_dispatched_then_it_is_a_404_unknown_symbol() {
+            let _guard = test_guard();
+            // `fortuna_string_free` is exported, but it is not a request: it is never dispatched.
+            for symbol in ["fortuna_api_nothing_get", "fortuna_string_free", ""] {
+                let (status, body) = dispatch_symbol(symbol, "{}");
+                assert_eq!(FORTUNA_STATUS_NOT_FOUND, status, "{symbol:?}: {body}");
+                let envelope: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(Value::Bool(false), envelope["success"]);
+                assert_eq!(Value::Null, envelope["data"]);
+                let error = envelope["errors"][0].as_str().unwrap();
+                assert!(error.starts_with("UNKNOWN_SYMBOL: "), "{error}");
+                assert!(error.contains(&format!("'{symbol}'")), "{error}");
+            }
+            assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+        }
+
+        /// The smoke test's panic (feature `smoke-panic`) is never in a build without that feature.
+        #[cfg(not(feature = "smoke-panic"))]
+        #[test]
+        fn given_a_build_without_smoke_panic_when_fortuna_smoke_panic_is_dispatched_then_it_is_unknown()
+         {
+            let _guard = test_guard();
+            let (status, body) = dispatch_symbol("fortuna_smoke_panic", "{}");
+            assert_eq!(FORTUNA_STATUS_NOT_FOUND, status, "{body}");
+            assert!(body.contains("UNKNOWN_SYMBOL: "), "{body}");
+            assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn given_a_request_with_a_nul_byte_when_dispatched_then_it_is_a_400_invalid_json() {
+            let _guard = test_guard();
+            let (status, body) = dispatch_symbol("fortuna_version", "{}\0");
+            assert_eq!(FORTUNA_STATUS_BAD_REQUEST, status, "{body}");
+            let envelope: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(Value::Bool(false), envelope["success"]);
+            assert_eq!(
+                Value::String(INVALID_JSON.to_owned()),
+                envelope["errors"][0]
+            );
+            assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
+        }
+    }
+
     #[test]
     fn given_confirmed_local_owner_when_erased_then_identity_data_and_mapping_are_gone_but_audit_remains()
      {
@@ -1884,7 +2098,7 @@ mod tests {
             local_auth_enabled: true,
             token_lifetime_seconds: i64::MAX,
             sessions: Mutex::new(HashMap::new()),
-            workers: Mutex::new(Vec::new()),
+            workers: Workers::default(),
         });
         *core_slot().lock().unwrap() = Some(broken);
         let failed = call(fortuna_api_local_accounts_recover_post, &recover);
@@ -4111,6 +4325,36 @@ mod tests {
         drop(connection);
         let _ = std::fs::remove_file(path);
     }
+
+    #[cfg(single_connection)]
+    #[test]
+    fn given_single_connection_mode_when_a_personal_archive_is_queued_then_it_is_complete_when_first_polled()
+     {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+
+        let queued = call(
+            fortuna_api_me_data_export_post,
+            &serde_json::json!({"token": token}).to_string(),
+        );
+        assert_eq!(FORTUNA_STATUS_ACCEPTED, queued.status, "{}", queued.body);
+        let job_id = body_of(&queued)["data"]["jobId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let polled = call(
+            fortuna_api_me_data_export_by_job_id_get,
+            &serde_json::json!({"token": token, "route": {"jobId": job_id}}).to_string(),
+        );
+
+        // The job ran inline, on the one connection, before the request returned.
+        assert_eq!(3, body_of(&polled)["data"]["status"], "{}", polled.body);
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn given_transactions_when_searched_then_filters_sorting_and_totals_follow_http() {
         let _guard = test_guard();

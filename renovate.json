@@ -35,6 +35,14 @@
       "matchCurrentValue": "/^1\\.89-bookworm$/",
       "matchUpdateTypes": ["major", "minor"],
       "enabled": false
+    },
+    {
+      "description": "native-web's Playwright image (yggdrasil.yml) carries the browsers of the Playwright version native/fortuna-core/web/smoke/package.json and package-lock.json pin, and npm is not enabled here: never move its version on its own, or the smoke test finds no browsers. Digest updates still come through. Moving Playwright means changing the image tag in yggdrasil.yml and web/smoke/package.json and package-lock.json together.",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": ["yggdrasil.yml"],
+      "matchDepNames": ["mcr.microsoft.com/playwright"],
+      "matchUpdateTypes": ["major", "minor", "patch"],
+      "enabled": false
     }
   ]
 }

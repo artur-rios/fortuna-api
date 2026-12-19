@@ -40,6 +40,88 @@ ls native/fortuna-core/target/android/jniLibs/*/libfortuna_core.so
 The `native-android` check runs it in the same Rust image as `native-build` and archives
 `native/fortuna-core/target/android/jniLibs/**`. Outside that image you need `rustup`, `curl` and `unzip`.
 
+### Web
+
+In the browser the core is WebAssembly (`wasm32-unknown-unknown`, through `wasm-bindgen` 0.2.130) running in a
+dedicated module worker, with its SQLite database in the origin's private file system (OPFS, through the `sahpool`
+VFS of `sqlite-wasm-vfs`). It is the same core: `rusqlite` and every route are unchanged, the store keeps one
+connection and runs jobs inline (single-connection mode), and no threads, `SharedArrayBuffer` or cross-origin
+isolation headers are needed. [The web-core decision](../docs/superpowers/specs/2026-12-18-web-core-decision.md) has
+why, and what each browser measured.
+
+The web app serves three files under `core/`, and fetches them only in local mode:
+
+| File | What it is |
+| --- | --- |
+| `core/worker.js` | The worker ([web/worker.js](fortuna-core/web/worker.js)): it loads the core and answers requests |
+| `core/fortuna_core.js` | The `wasm-bindgen` bindings: `installOpfs()` and `call(symbol, request)` |
+| `core/fortuna_core_bg.wasm` | The core, shrunk by `wasm-opt -Oz`: at most 2.5 MiB gzip -9 (NFR-29) |
+
+Build them with `ci/native-web.sh build <out-dir>`. It installs what is missing, each tool at a pinned version: rustup
+and Rust 1.99.1 where there is no rustup (its installer checked against its SHA-256), the `wasm32-unknown-unknown`
+target, clang, lld and llvm through apt (which needs root), `wasm-bindgen-cli` and binaryen's `wasm-opt`. The Rust
+image of the native checks has all it needs to run it:
+
+```bash
+docker run --rm --cpus 4 --memory 6g -v "$PWD:/src" -w /src rust:1.99.1-bookworm ci/native-web.sh build target/web
+ls target/web    # worker.js fortuna_core.js fortuna_core_bg.wasm
+```
+
+It prints the module's size line (`fortuna_core_bg.wasm: <raw> bytes, gzip -9 <n> bytes (budget 2621440)`) and fails
+over budget.
+
+#### The worker protocol
+
+The app posts one message per request, and the worker answers each with its `id`, one at a time:
+
+| Message | Shape |
+| --- | --- |
+| Request | `{id: number, symbol: string, request: string}`: the C ABI symbol and its request JSON, as `dart:ffi` passes them |
+| Reply | `{id, status: number, body: string}`: the core's status and response JSON |
+| Failure | `{id, error: {kind, message}}`, `kind` one of `openElsewhere`, `storageUnavailable`, `crashed` |
+
+The body stays a JSON **string**: it is never parsed in JavaScript, so an amount such as `123456789012345.6789` keeps
+every digit until the app's own decoder reads it. The failures:
+
+- **`openElsewhere`: one tab at a time.** OPFS's sync access handles are exclusive, so the worker holds the Web Lock
+  `fortuna-core` for its whole life. A worker that cannot take it (another tab of the same origin holds the core)
+  answers every request `openElsewhere` and never starts the core. Once the other tab closes, a new worker takes
+  it.
+- **`storageUnavailable`:** the browser has no Web Locks, or it refused OPFS (private browsing, storage turned off).
+  Every request answers it.
+- **`crashed`:** the core panicked, or its module did not load (a network failure while fetching `fortuna_core.js`
+  or the wasm, most often). On this target a panic aborts, which traps the instance, so that request and every later
+  one answer `crashed`, with the panic's (or the load failure's) message. The app terminates the worker, which
+  releases the lock and the OPFS handles, and starts a new one, which loads the module and initializes again; every
+  earlier commit is still there. A message
+  that is not a request (no data, or a symbol or request that is not a string) is answered `crashed` with the message
+  `bad request` too, but only for that message: the core goes on answering.
+
+The worker installs OPFS once, before its first request. The app then calls `fortuna_initialize` with
+`"databasePath": "fortuna.db"`, a name inside the OPFS pool. `PRAGMA journal_mode = WAL` has no effect there: SQLite
+uses a rollback journal, and each commit is durable when its call returns.
+
+#### The `native-web` check
+
+`ci/native-web.sh check` is the `native-web` check of `yggdrasil.yml`, run in Playwright's image (1.66.1), with the same
+`paths` as `native-build`:
+
+1. the worker's protocol tests (`node --test native/fortuna-core/web/`);
+2. a build with the `smoke-panic` feature, which adds `fortuna_smoke_panic`, a symbol that panics, reachable only
+   through `call` (it is not a C export and never in the header; release builds never enable the feature);
+3. the browser smoke test (`ci/native-web.sh smoke <dir>`, [web/smoke](fortuna-core/web/smoke/run.mjs)) on that
+   build in Chromium, Firefox and WebKit. It checks that 20 transactions survive a reload, that a second tab gets
+   `openElsewhere` while the first still answers, that a panic answers `crashed` and a new worker finds the data, and
+   that `123456789012345.6789` comes back with every digit;
+4. the build as shipped, without `smoke-panic`, and its size line.
+
+```bash
+ci-check native-web    # or: docker run --rm --cpus 4 --memory 6g -v "$PWD:/src" -w /src <the check's image> ci/native-web.sh check
+```
+
+The image's Playwright and [web/smoke/package-lock.json](fortuna-core/web/smoke/package-lock.json) must be the same
+version. Playwright's WebKit is its Linux build, not Safari: check Safari on a device before a release.
+
 ## ABI contract
 
 Every function except `fortuna_string_free` returns an HTTP-compatible numeric status and writes a
@@ -380,6 +462,12 @@ tables are never read by the builder.
 
 Local tokens are opaque, are stored only as SHA-256 hashes, expire at the configured lifetime, and
 are invalidated at shutdown. Credential-bearing request copies are zeroized and never logged.
+
+On the web this wiping (NFR-33) is best-effort: it covers the core's own copies only. The request
+reaches the core as a JavaScript string, and the app's Dart and JavaScript copies of it can never be
+wiped. wasm-bindgen copies it into linear memory, and when it holds non-ASCII characters it grows
+that buffer by reallocating, which leaves an earlier, unwiped copy in freed wasm memory. The core
+wipes the string it is handed once the export has read it (`call` in `src/web.rs`).
 
 ## Persistence boundary
 

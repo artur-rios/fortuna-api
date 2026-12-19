@@ -100,6 +100,21 @@ Cargo resolves and locks native dependencies in `native/fortuna-core/Cargo.lock`
 | **chrono / uuid / sha2 / zeroize** | versions pinned by `Cargo.lock` | UTC wire timestamps, public identifiers, hashed session tokens and clearing credential-bearing memory. |
 | **cbindgen** | `0.29.4` | Generates the committed public C header directly from exported Rust functions. |
 
+For the web target (`wasm32-unknown-unknown`), the same crate gains these, compiled only for that target (versions as
+`Cargo.lock` has them), and `ci/native-web.sh` builds it with the tools below them:
+
+| Crate or tool | Version selected | Role |
+| --- | --- | --- |
+| **wasm-bindgen** | `0.2.130`, pinned exactly (`=0.2.130`) so the CLI matches | The JavaScript glue: `installOpfs()` and the one `call(symbol, json)`, which dispatches by C ABI symbol. |
+| **wasm-bindgen-futures / js-sys** | `0.4.80` / `0.3.107` | `installOpfs()` as a promise; the panic hook that stores the message in `globalThis.fortunaPanic`. |
+| **rusqlite** `wasm-bindgen` feature | `0.44.0` | Builds SQLite for the browser through `sqlite-wasm-rs` `0.7.1` (`libsqlite3-sys` `0.41.0`), with no change to the SQL or persistence code. |
+| **sqlite-wasm-vfs** | `0.3.1`, `sahpool` | A Rust port of SQLite's `opfs-sahpool` VFS: the database lives in OPFS and each commit is flushed before the call returns. |
+| **chrono / getrandom / uuid** | `0.4.46` `wasmbind` / `0.4.3` `wasm_js` / `1.29.3` `js` | The browser's clock and randomness (without them `Utc::now()` and random generation fail on this target). |
+| **clang, lld, llvm** | the distribution's packages (Debian bookworm's in the Rust image), installed by `ci/native-web.sh` when missing | Compile SQLite's C for wasm32 (`CC_wasm32_unknown_unknown=clang`). |
+| **wasm-bindgen-cli** | `0.2.130`, `cargo install --locked` | Generates `fortuna_core.js` (`--target web`); it must be the crate's version. |
+| **wasm-opt** (binaryen) | `version_134.a`, the release tarball pinned by its SHA-256 in `ci/native-web.sh` | Shrinks the `.wasm` (`-Oz`, with the WebAssembly features rustc enables listed explicitly, never `--all-features`) to fit the 2.5 MB gzip budget. |
+| **Playwright** | `1.66.1`, the `native-web` check's image (`mcr.microsoft.com/playwright:v1.66.1-noble`) pinned by digest | Runs the web core in Chromium, Firefox and WebKit. |
+
 ---
 
 ## 4. Data Storage
