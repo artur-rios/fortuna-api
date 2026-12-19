@@ -248,7 +248,7 @@ public sealed class UserDataPurgeTests
         var candidates = await new EfSubscriptionStore(context).ListRunCandidatesAsync(CancellationToken.None);
 
         Assert.Equal(
-            new[] { grantWithEnd.Id, paidCancelling.Id, paidPastDue.Id, endedPending.Id }.Order(),
+            new[] { grantWithEnd.Id, paidActive.Id, paidCancelling.Id, paidPastDue.Id, endedPending.Id }.Order(),
             candidates.Select(item => item.UserId).Order());
         Assert.Empty(context.ChangeTracker.Entries<Subscription>());
     }

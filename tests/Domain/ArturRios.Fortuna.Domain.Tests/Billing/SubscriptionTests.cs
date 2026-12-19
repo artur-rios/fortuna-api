@@ -395,4 +395,42 @@ public sealed class SubscriptionTests
         Assert.False(paid.IsRivalOf(Snapshot(SubscriptionState.Ended) with { SubscriptionId = "sub_B" }));
         Assert.False(paid.IsRivalOf(Snapshot(null) with { SubscriptionId = "sub_B" }));
     }
+    [UnitFact]
+    public void GivenPaidEndedOnProviderWord_WhenStaleCancellingSnapshotArrives_ThenStaysEnded()
+    {
+        var subscription = Paid();
+        var runAt = T0.AddDays(31);
+
+        var ended = subscription.End(runAt, 30, providerConfirmed: true);
+        var stale = subscription.Apply(
+            Snapshot() with { CancelsAtPeriodEnd = true }, T0.AddDays(20), runAt.AddMinutes(5), 30);
+
+        Assert.True(ended.Ended);
+        Assert.Equal(runAt, subscription.LastEventAt);
+        Assert.False(stale.Changed);
+        Assert.Equal(SubscriptionState.Ended, subscription.State);
+        Assert.Equal(runAt.AddDays(30), subscription.DataDeletesAt);
+    }
+
+    [UnitFact]
+    public void GivenLaterLastEvent_WhenEndedOnProviderWord_ThenLastEventKept()
+    {
+        var subscription = Paid();
+        subscription.Apply(Snapshot(SubscriptionState.PastDue), T0.AddDays(5), T0.AddDays(5), 30);
+
+        subscription.End(T0.AddDays(4), 30, providerConfirmed: true);
+
+        Assert.Equal(T0.AddDays(5), subscription.LastEventAt);
+    }
+
+    [UnitFact]
+    public void GivenGrant_WhenEnded_ThenLastEventNotMoved()
+    {
+        var subscription = Subscription.ForUser(1);
+        subscription.Grant(Plan.Sync, T0.AddDays(1), T0);
+
+        subscription.End(T0.AddDays(1), 30);
+
+        Assert.Null(subscription.LastEventAt);
+    }
 }

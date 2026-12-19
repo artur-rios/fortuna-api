@@ -68,10 +68,7 @@ public sealed class EfSubscriptionStore(AppDbContext context) : ISubscriptionSto
                            ((item.State == SubscriptionState.Ended && item.DataDeletedAt == null) ||
                             (item.State != SubscriptionState.Ended &&
                              ((item.Source == SubscriptionSource.Grant && item.CurrentPeriodEndsAt != null) ||
-                              (item.Source == SubscriptionSource.Paid &&
-                               (item.CancelsAtPeriodEnd ||
-                                item.State == SubscriptionState.PastDue ||
-                                item.State == SubscriptionState.Suspended))))))
+                              item.Source == SubscriptionSource.Paid))))
             .OrderBy(item => item.UserId)
             .ToListAsync(cancellationToken);
 

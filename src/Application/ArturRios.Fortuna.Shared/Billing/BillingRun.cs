@@ -48,7 +48,8 @@ public sealed class BillingRun(
             },
             cancellationToken);
 
-        // 2. Paid subscriptions cancelling, past due or suspended, a day past their period: ended on Moneta's word.
+        // 2. Paid subscriptions a day past their period (cancelling, past due, suspended, or an Active one whose
+        //    renewal never moved the period end, as when Moneta's end event was lost): ended on Moneta's word.
         await EachAsync(
             "end lapsed paid subscriptions Moneta ended",
             candidates.Where(item => IsLapsedPaid(item, now)).Select(item => item.UserId),
@@ -66,7 +67,7 @@ public sealed class BillingRun(
                 return state.Outcome switch
                 {
                     BillingOutcomes.Ok when state.Value == SubscriptionCancellationStates.Canceled =>
-                        await EndAsync(subscription, now, ct),
+                        await EndAsync(subscription, now, ct, providerConfirmed: true),
                     BillingOutcomes.Ok => Outcome.Skipped,
                     _ => Outcome.Deferred
                 };
@@ -129,20 +130,30 @@ public sealed class BillingRun(
         subscription.State != SubscriptionState.Ended &&
         endsAt <= now;
 
+    /// <summary>
+    ///     A live paid subscription a day past its period's end: a renewal always moves the end forward, so one that
+    ///     did not may have ended at Moneta. One without a period end is asked only while cancelling, past due or
+    ///     suspended.
+    /// </summary>
     private static bool IsLapsedPaid(Subscription subscription, DateTimeOffset now) =>
         subscription is { Source: SubscriptionSource.Paid, ProviderSubscriptionId: not null } &&
         subscription.State != SubscriptionState.Ended &&
-        (subscription.CancelsAtPeriodEnd ||
-         subscription.State is SubscriptionState.PastDue or SubscriptionState.Suspended) &&
-        (subscription.CurrentPeriodEndsAt is not { } endsAt || endsAt + EventGrace < now);
+        (subscription.CurrentPeriodEndsAt is { } endsAt
+            ? endsAt + EventGrace < now
+            : subscription.CancelsAtPeriodEnd ||
+              subscription.State is SubscriptionState.PastDue or SubscriptionState.Suspended);
 
     private static bool IsEndedWithData(Subscription subscription) =>
         subscription is { Source: not null, State: SubscriptionState.Ended, DataDeletedAt: null, DataDeletesAt: not null };
 
     /// <summary>Ends a subscription and revokes its connections; the email and Pluggy come in the later steps.</summary>
-    private async Task<Outcome> EndAsync(Subscription subscription, DateTimeOffset now, CancellationToken cancellationToken)
+    private async Task<Outcome> EndAsync(
+        Subscription subscription,
+        DateTimeOffset now,
+        CancellationToken cancellationToken,
+        bool providerConfirmed = false)
     {
-        if (!subscription.End(now, options.RetentionDays).Ended)
+        if (!subscription.End(now, options.RetentionDays, providerConfirmed).Ended)
         {
             return Outcome.Skipped;
         }

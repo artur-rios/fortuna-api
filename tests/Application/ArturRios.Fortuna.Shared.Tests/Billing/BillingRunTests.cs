@@ -73,17 +73,57 @@ public sealed class BillingRunTests
     }
 
     [UnitFact]
-    public async Task GivenPeriodEndWithinTheDayOfGraceOrActive_WhenRun_ThenMonetaNotAsked()
+    public async Task GivenPeriodEndWithinTheDayOfGrace_WhenRun_ThenMonetaNotAsked()
     {
         var world = new BillingWorld();
         world.Paid(1, Plan.Sync, SubscriptionState.Active, Now.AddHours(-12), cancels: true);
-        world.Paid(2, Plan.Sync, SubscriptionState.Active, Now.AddDays(-5));
+        world.Paid(2, Plan.Sync, SubscriptionState.Active, Now.AddHours(-12));
+        world.Paid(3, Plan.Sync, SubscriptionState.Active, Now.AddDays(20));
         world.Provider.States["sub_1"] = Canceled();
         world.Provider.States["sub_2"] = Canceled();
+        world.Provider.States["sub_3"] = Canceled();
 
         await world.Run().ExecuteAsync(Now, CancellationToken.None);
 
         Assert.Empty(world.Provider.Reads);
+    }
+
+    [UnitFact]
+    public async Task GivenActiveNotCancellingADayPastPeriodEnd_WhenRun_ThenMonetaAskedAndEndedIfEnded()
+    {
+        var world = new BillingWorld();
+        var lost = world.Paid(1, Plan.SyncOpenFinance, SubscriptionState.Active, Now.AddDays(-5));
+        var renewed = world.Paid(2, Plan.Sync, SubscriptionState.Active, Now.AddDays(-5));
+        world.Provider.States["sub_1"] = Canceled();
+        world.Provider.States["sub_2"] =
+            BillingResult<SubscriptionCancellationStates>.Ok(SubscriptionCancellationStates.NotCanceled);
+
+        await world.Run().ExecuteAsync(Now, CancellationToken.None);
+
+        Assert.Equal(["sub_1", "sub_2"], world.Provider.Reads.Order());
+        Assert.Equal(SubscriptionState.Ended, lost.State);
+        Assert.Equal(Now.AddDays(30), lost.DataDeletesAt);
+        Assert.Equal(SubscriptionState.Active, renewed.State);
+    }
+
+    [UnitFact]
+    public async Task GivenEndedOnMonetaWord_WhenStaleCancellingEventArrives_ThenStaysEnded()
+    {
+        var world = new BillingWorld();
+        var cancelled = world.Paid(1, Plan.Sync, SubscriptionState.Active, Now.AddDays(-2), cancels: true);
+        world.Provider.States["sub_1"] = Canceled();
+
+        await world.Run().ExecuteAsync(Now, CancellationToken.None);
+        var stale = cancelled.Apply(
+            new SubscriptionSnapshot("sub_1", "cus_1", SubscriptionState.Active, Plan.Sync, BillingPeriod.Monthly,
+                Now.AddDays(-2), true, null, null, null),
+            Now.AddDays(-3),
+            Now.AddMinutes(5),
+            30);
+
+        Assert.Equal(Now, cancelled.LastEventAt);
+        Assert.False(stale.Changed);
+        Assert.Equal(SubscriptionState.Ended, cancelled.State);
     }
 
     [UnitFact]

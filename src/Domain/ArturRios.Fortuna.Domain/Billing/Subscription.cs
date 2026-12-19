@@ -208,7 +208,13 @@ public sealed class Subscription
     }
 
     /// <summary>Ends the subscription and schedules the deletion of the server data; ending twice is harmless.</summary>
-    public SubscriptionChange End(DateTimeOffset now, int retentionDays)
+    /// <param name="now">The time of the end.</param>
+    /// <param name="retentionDays">How long the server data is kept after the end.</param>
+    /// <param name="providerConfirmed">
+    /// Moneta said the paid subscription is cancelled: every event about it that occurred before now is older
+    /// news, so <see cref="LastEventAt" /> moves to now and such a late event cannot resume it.
+    /// </param>
+    public SubscriptionChange End(DateTimeOffset now, int retentionDays, bool providerConfirmed = false)
     {
         if (Source is null || State == SubscriptionState.Ended)
         {
@@ -218,6 +224,10 @@ public sealed class Subscription
         var hadOpenFinance = IncludesOpenFinance;
         State = SubscriptionState.Ended;
         MarkEnded(now, retentionDays);
+        if (providerConfirmed && (LastEventAt is not { } last || last < now))
+        {
+            LastEventAt = now;
+        }
         UpdatedAt = now;
 
         return new SubscriptionChange(true, hadOpenFinance, true, false);
