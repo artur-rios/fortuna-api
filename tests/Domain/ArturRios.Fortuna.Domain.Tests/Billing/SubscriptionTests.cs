@@ -232,4 +232,65 @@ public sealed class SubscriptionTests
         Assert.Equal(T0.AddDays(2), subscription.EndEmailSentAt);
         Assert.Equal(T0.AddDays(25), subscription.WarningEmailSentAt);
     }
+
+    [UnitFact]
+    public void GivenLiveGrant_WhenEndedPaidSnapshotArrives_ThenGrantKept()
+    {
+        var subscription = Subscription.ForUser(1);
+        subscription.Grant(Plan.Sync, null, T0);
+
+        var change = subscription.Apply(
+            Snapshot(SubscriptionState.Ended), T0.AddDays(1), T0.AddDays(1), 30);
+
+        Assert.False(change.Changed);
+        Assert.False(change.Ended);
+        Assert.Equal(SubscriptionSource.Grant, subscription.Source);
+        Assert.Equal(SubscriptionState.Active, subscription.State);
+        Assert.Null(subscription.DataDeletesAt);
+    }
+
+    [UnitFact]
+    public void GivenPaidSubscriptionB_WhenEndedSnapshotForOldSubscriptionA_ThenNothingChanges()
+    {
+        var subscription = Subscription.ForUser(1);
+        subscription.Apply(Snapshot() with { SubscriptionId = "sub_B" }, T0, T0, 30);
+
+        var change = subscription.Apply(
+            Snapshot(SubscriptionState.Ended) with { SubscriptionId = "sub_A" },
+            T0.AddDays(1), T0.AddDays(1), 30);
+
+        Assert.False(change.Changed);
+        Assert.Equal("sub_B", subscription.ProviderSubscriptionId);
+        Assert.Equal(SubscriptionState.Active, subscription.State);
+        Assert.Equal(T0, subscription.LastEventAt);
+    }
+
+    [UnitFact]
+    public void GivenNoSubscription_WhenEndedSnapshotArrives_ThenNoChange()
+    {
+        var subscription = Subscription.ForUser(1);
+
+        var change = subscription.Apply(Snapshot(SubscriptionState.Ended), T0, T0, 30);
+
+        Assert.False(change.Changed);
+        Assert.False(change.Ended);
+        Assert.Null(subscription.Source);
+        Assert.Null(subscription.DataDeletesAt);
+    }
+
+    [UnitFact]
+    public void GivenEndDeleteResumeEnd_WhenEndedAgain_ThenNewDeletionDateAndDataDeletedAtCleared()
+    {
+        var subscription = Paid();
+        subscription.End(T0.AddDays(2), 30);
+        subscription.MarkDataDeleted(T0.AddDays(32));
+        subscription.Apply(Snapshot(), T0.AddDays(40), T0.AddDays(40), 30);
+        Assert.Null(subscription.DataDeletedAt);
+
+        var change = subscription.End(T0.AddDays(50), 30);
+
+        Assert.True(change.Ended);
+        Assert.Null(subscription.DataDeletedAt);
+        Assert.Equal(T0.AddDays(80), subscription.DataDeletesAt);
+    }
 }

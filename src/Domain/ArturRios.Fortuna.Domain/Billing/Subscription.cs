@@ -80,7 +80,15 @@ public sealed class Subscription
             return SubscriptionChange.None;
         }
 
-        var plan = snapshot.Plan ?? (Source is null ? null : Plan);
+        var sameSubscription = Source == SubscriptionSource.Paid &&
+                               ProviderSubscriptionId == snapshot.SubscriptionId?.Trim();
+        if (!sameSubscription && state == SubscriptionState.Ended)
+        {
+            // An end only concerns the paid subscription held; never a grant, none, or another one.
+            return SubscriptionChange.None;
+        }
+
+        var plan = snapshot.Plan ?? (sameSubscription ? Plan : null);
         if (plan is not { } newPlan || !Enum.IsDefined(newPlan))
         {
             return SubscriptionChange.None;
@@ -218,6 +226,7 @@ public sealed class Subscription
     {
         EndedAt = null;
         DataDeletesAt = null;
+        DataDeletedAt = null;
         EndEmailSentAt = null;
         WarningEmailSentAt = null;
     }
