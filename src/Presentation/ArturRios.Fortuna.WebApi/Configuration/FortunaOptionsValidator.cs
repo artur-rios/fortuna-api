@@ -104,20 +104,21 @@ public sealed class FortunaOptionsValidator : AbstractValidator<FortunaOptions>
                 .WithMessage(ConfigurationMessages.RatesCurrenciesTooFew);
         });
 
-        RuleFor(options => options.Billing.RetentionDays)
-            .InclusiveBetween(1, BillingOptions.MaximumRetentionDays)
-            .WithMessage(ConfigurationMessages.RetentionDaysRange(
-                "FORTUNA_SUBSCRIPTION_RETENTION_DAYS",
-                BillingOptions.MaximumRetentionDays));
-
-        RuleFor(options => options.Billing.WarningDays)
-            .Must((options, warning) => warning < options.Billing.RetentionDays)
-            .WithMessage(ConfigurationMessages.MustBeBelow(
-                "FORTUNA_SUBSCRIPTION_WARNING_DAYS",
-                "FORTUNA_SUBSCRIPTION_RETENTION_DAYS"));
-
+        // With payments off no billing setting is read or checked (FR-BL-01).
         When(options => options.Billing.PaymentsEnabled, () =>
         {
+            RuleFor(options => options.Billing.RetentionDays)
+                .InclusiveBetween(1, BillingOptions.MaximumRetentionDays)
+                .WithMessage(ConfigurationMessages.RetentionDaysRange(
+                    "FORTUNA_SUBSCRIPTION_RETENTION_DAYS",
+                    BillingOptions.MaximumRetentionDays));
+
+            RuleFor(options => options.Billing.WarningDays)
+                .Must((options, warning) => warning < options.Billing.RetentionDays)
+                .WithMessage(ConfigurationMessages.MustBeBelow(
+                    "FORTUNA_SUBSCRIPTION_WARNING_DAYS",
+                    "FORTUNA_SUBSCRIPTION_RETENTION_DAYS"));
+
             RuleFor(options => options.Billing.HermesBaseUri)
                 .NotNull()
                 .WithMessage(ConfigurationMessages.Required("FORTUNA_HERMES_BASE_URL"));

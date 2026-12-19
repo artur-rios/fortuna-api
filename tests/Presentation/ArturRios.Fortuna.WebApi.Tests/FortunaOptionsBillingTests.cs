@@ -51,11 +51,24 @@ public sealed class FortunaOptionsBillingTests
     }
 
     [UnitTheory]
+    [InlineData("FORTUNA_SUBSCRIPTION_WARNING_DAYS", "30")]
+    [InlineData("FORTUNA_SUBSCRIPTION_RETENTION_DAYS", "0")]
+    [InlineData("FORTUNA_SUBSCRIPTION_RETENTION_DAYS", "366")]
+    public void GivenPaymentsOff_WhenRetentionOrWarningOutOfRange_ThenStartsWithDefaults(string key, string days)
+    {
+        var result = FortunaOptions.Parse(Settings((key, days)).GetValueOrDefault);
+
+        Assert.True(result.IsValid, string.Join("; ", result.Errors));
+        Assert.Equal(30, result.Options.Billing.RetentionDays);
+        Assert.Equal(7, result.Options.Billing.WarningDays);
+    }
+
+    [UnitTheory]
     [InlineData("0")]
     [InlineData("366")]
     public void GivenRetentionOutOfRange_WhenParsed_ThenRefused(string days)
     {
-        var result = FortunaOptions.Parse(Settings(("FORTUNA_SUBSCRIPTION_RETENTION_DAYS", days)).GetValueOrDefault);
+        var result = FortunaOptions.Parse(PaymentsOn(("FORTUNA_SUBSCRIPTION_RETENTION_DAYS", days)).GetValueOrDefault);
 
         Assert.False(result.IsValid);
         Assert.Contains(result.Errors, error =>
@@ -65,7 +78,7 @@ public sealed class FortunaOptionsBillingTests
     [UnitFact]
     public void GivenWarningNotBelowRetention_WhenParsed_ThenRefused()
     {
-        var result = FortunaOptions.Parse(Settings(
+        var result = FortunaOptions.Parse(PaymentsOn(
             ("FORTUNA_SUBSCRIPTION_RETENTION_DAYS", "30"),
             ("FORTUNA_SUBSCRIPTION_WARNING_DAYS", "30")).GetValueOrDefault);
 
@@ -73,6 +86,14 @@ public sealed class FortunaOptionsBillingTests
         Assert.Contains(result.Errors, error =>
             error.Contains("FORTUNA_SUBSCRIPTION_WARNING_DAYS", StringComparison.Ordinal));
     }
+
+    private static Dictionary<string, string?> PaymentsOn(params (string Key, string Value)[] extra) =>
+        Settings([
+            ("FORTUNA_PAYMENTS_ENABLED", "true"),
+            ("FORTUNA_HERMES_BASE_URL", "https://hermes.example.test"),
+            ("FORTUNA_HERMES_API_KEY", "hermes-key"),
+            .. extra
+        ]);
 
     private static Dictionary<string, string?> Settings(params (string Key, string Value)[] extra)
     {

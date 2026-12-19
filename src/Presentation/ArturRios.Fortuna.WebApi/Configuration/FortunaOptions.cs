@@ -182,8 +182,13 @@ public sealed record FortunaOptions
             ForwardedKnownProxies = settings.Addresses("FORTUNA_FORWARDED_KNOWN_PROXIES"),
             Billing = new BillingOptions(
                 paymentsEnabled,
-                settings.PositiveInteger("FORTUNA_SUBSCRIPTION_RETENTION_DAYS", BillingOptions.DefaultRetentionDays),
-                settings.PositiveInteger("FORTUNA_SUBSCRIPTION_WARNING_DAYS", BillingOptions.DefaultWarningDays),
+                // Like Hermes', the retention settings are read only with payments on: off, nothing ends.
+                paymentsEnabled
+                    ? settings.PositiveInteger("FORTUNA_SUBSCRIPTION_RETENTION_DAYS", BillingOptions.DefaultRetentionDays)
+                    : BillingOptions.DefaultRetentionDays,
+                paymentsEnabled
+                    ? settings.PositiveInteger("FORTUNA_SUBSCRIPTION_WARNING_DAYS", BillingOptions.DefaultWarningDays)
+                    : BillingOptions.DefaultWarningDays,
                 paymentsEnabled ? settings.OptionalAbsoluteUri("FORTUNA_HERMES_BASE_URL") : null,
                 paymentsEnabled ? settings.OptionalText("FORTUNA_HERMES_API_KEY") : null),
             ApiPorts = settings.PortList("ASPNETCORE_HTTP_PORTS", "ASPNETCORE_HTTPS_PORTS")
