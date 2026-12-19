@@ -16,7 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     status and body, the body passed on as the core wrote it.
   - **One tab at a time:** the worker holds the Web Lock `fortuna-core`; another tab's requests answer
     `openElsewhere`, and a browser that refuses OPFS answers `storageUnavailable`, instead of hanging.
-  - **Crashes:** a panic answers `crashed` with its message, and a new worker finds every earlier commit.
+  - **Crashes:** a panic answers `crashed` with its message, and a new worker finds every earlier commit. A module
+    that fails to load (a network failure) answers `crashed` too, so the app retries with a new worker.
   - **`native-web` check:** in Playwright's image, a browser smoke test runs the core in Chromium, Firefox and
     WebKit (data kept across a reload, a second tab, a panic, an amount of `123456789012345.6789` kept to the last
     digit), then the build as shipped is held to its size budget. It runs once yggdrasil's catalog lists it.

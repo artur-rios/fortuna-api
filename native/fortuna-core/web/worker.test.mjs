@@ -96,22 +96,32 @@ test('given OPFS cannot be installed when a request arrives then it answers stor
   assert.equal(calls, 0, 'the core is never called without its storage');
 });
 
-test('given the core module cannot load when a request arrives then it answers storageUnavailable', async () => {
+test('given the core module cannot load when a request arrives then it answers crashed, and so does every later request', async () => {
+  let calls = 0;
   const handle = createHandler({
     lock: () => holdCoreLock(fakeLocks()),
     ...fakeCore({
       init: async () => {
         throw new TypeError('Failed to fetch dynamically imported module');
       },
+      call: () => {
+        calls += 1;
+        return [200, '{}'];
+      },
     }),
   });
 
   const reply = await handle({ id: 3, symbol: 'fortuna_version', request: '{}' });
+  const second = await handle({ id: 4, symbol: 'fortuna_version', request: '{}' });
 
+  // Not storageUnavailable: a network failure is not the browser refusing storage, and crashed makes the app start a
+  // fresh worker, which loads the module again, on the next call.
   assert.deepEqual(reply.error, {
-    kind: 'storageUnavailable',
+    kind: 'crashed',
     message: 'Failed to fetch dynamically imported module',
   });
+  assert.equal(second.error.kind, 'crashed');
+  assert.equal(calls, 0, 'a core that did not load is never called');
 });
 
 test('given the browser has no Web Locks when a request arrives then it answers storageUnavailable', async () => {

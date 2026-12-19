@@ -87,11 +87,13 @@ every digit until the app's own decoder reads it. The failures:
   `fortuna-core` for its whole life. A worker that cannot take it (another tab of the same origin holds the core)
   answers every request `openElsewhere` and never starts the core. Once the other tab closes, a new worker takes
   it.
-- **`storageUnavailable`:** the module did not load, the browser has no Web Locks, or it refused OPFS (private
-  browsing, storage turned off). Every request answers it.
-- **`crashed`:** the core panicked. On this target a panic aborts, which traps the instance, so that request and
-  every later one answer `crashed`, with the panic's message. The app terminates the worker, which releases the lock
-  and the OPFS handles, and starts a new one, which initializes again; every earlier commit is still there. A message
+- **`storageUnavailable`:** the browser has no Web Locks, or it refused OPFS (private browsing, storage turned off).
+  Every request answers it.
+- **`crashed`:** the core panicked, or its module did not load (a network failure while fetching `fortuna_core.js`
+  or the wasm, most often). On this target a panic aborts, which traps the instance, so that request and every later
+  one answer `crashed`, with the panic's (or the load failure's) message. The app terminates the worker, which
+  releases the lock and the OPFS handles, and starts a new one, which loads the module and initializes again; every
+  earlier commit is still there. A message
   that is not a request (no data, or a symbol or request that is not a string) is answered `crashed` with the message
   `bad request` too, but only for that message: the core goes on answering.
 

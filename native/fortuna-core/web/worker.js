@@ -10,10 +10,11 @@
 // needs no restart (unlike any other `crashed`).
 //
 // One tab at a time: the OPFS pool takes exclusive handles, so the worker holds the Web Lock `fortuna-core` for its
-// whole life, and a worker that cannot get it answers every request `openElsewhere`. If the core cannot start (its
-// module fails to load, or the browser refuses OPFS) every request answers `storageUnavailable`. A trap in the core (a
-// panic aborts on this target) leaves it in an unknown state, so that request and every later one answer `crashed`;
-// the app terminates this worker, which releases the lock and the handles, and starts another.
+// whole life, and a worker that cannot get it answers every request `openElsewhere`. If the browser refuses OPFS (or has
+// no Web Locks) every request answers `storageUnavailable`. If the core's module fails to load (a network failure,
+// most often), or a trap in the core (a panic aborts on this target) leaves it in an unknown state, that request and
+// every later one answer `crashed`; the app terminates this worker, which releases the lock and the handles, and
+// starts another.
 
 /** The Web Lock that keeps the core to one worker of the origin at a time. */
 export const CORE_LOCK = 'fortuna-core';
@@ -43,7 +44,8 @@ export function holdCoreLock(locks) {
  * Creates the worker's request handler. `lock()` resolves whether the core's lock was granted; `init()` loads the
  * core's module, `installOpfs()` installs its storage, and `call(symbol, request)` returns `[status, body]`. The
  * handler takes a request and resolves its reply; it never rejects, so every request gets one. A browser without Web
- * Locks (`lock()` throws) cannot keep the database to one tab, and is answered like one without OPFS.
+ * Locks (`lock()` throws) cannot keep the database to one tab, and is answered like one without OPFS. A module that
+ * fails to load (`init()` throws) is answered `crashed`, so that the app retries with a new worker.
  */
 export function createHandler({ lock, init, installOpfs, call }) {
   const ready = (async () => {
@@ -51,7 +53,17 @@ export function createHandler({ lock, init, installOpfs, call }) {
       if (!(await lock())) {
         return { kind: 'openElsewhere', message: OPEN_ELSEWHERE };
       }
+    } catch (error) {
+      return { kind: 'storageUnavailable', message: messageOf(error) };
+    }
+    try {
       await init();
+    } catch (error) {
+      // Not the browser's storage: a network failure, most often. `crashed` has the app start a new worker, which
+      // loads the module again, on the next call.
+      return { kind: 'crashed', message: messageOf(error) };
+    }
+    try {
       await installOpfs();
     } catch (error) {
       return { kind: 'storageUnavailable', message: messageOf(error) };
