@@ -207,13 +207,14 @@ Two properties of this picture matter more than the boxes:
 | F-11 | Tabular queries | Query any record set with filtering, sorting and pagination, shaped for a spreadsheet-style grid. |
 | F-12 | Chart aggregations with drill-down | Aggregate by period, category, account or counterparty, and resolve any aggregated figure into the finer breakdown — and ultimately the transactions — behind it. |
 | F-13 | Forward projections | Project cash flow and committed obligations forward from recurring rules, open installments and observed history. |
-| F-14 | Export and data portability | Render queried data sets to CSV, Excel or PDF, and give the owner a complete structured archive of all personal data and attachments without secrets. |
+| F-14 | Export and data portability | Render queried data sets to CSV, Excel or PDF, and give the owner a complete structured archive of all personal data and attachments without secrets, and restore such an archive into an empty or replaced account. |
 | F-15 | Attachments | File receipts and documents against a transaction, in filesystem or S3-compatible storage. |
 | F-16 | Budgets and goals | Set a spending ceiling per category and period, and a savings target with a date, each measured against actuals. |
 | F-17 | Identity and isolation | Authenticate through Heimdall, provision a local profile on first access, and guarantee that one user's data is unreachable by another. |
 | F-18 | Desktop offline account | Authenticate a desktop installation against a Fortuna-owned local account whose only recovery path is its recovery codes. |
 | F-19 | Asynchronous operations | Accept imports, synchronizations and exports as jobs that execute off the request thread and report progress, so no long operation blocks the API. |
 | F-20 | Two-stage deletion and audit | Soft-delete before hard-delete, restore from soft-deleted, and keep an append-only record of every significant action. |
+| F-21 | Plans and billing | Keep the data on the owner's server, synced between devices, and connect banks through Open Finance, sold as two plans through Moneta on a hosted instance that takes payments; everything else stays free on the device, and data moves between the device and the server whole through the personal-data archive. |
 
 ---
 
