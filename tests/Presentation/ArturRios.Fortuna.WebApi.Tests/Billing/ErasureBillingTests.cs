@@ -118,6 +118,55 @@ public sealed class ErasureBillingTests : IAsyncLifetime
     }
 
     [FunctionalFact]
+    public async Task GivenMonetaRefusesCancelOfOneItCancelled_WhenErased_ThenErased()
+    {
+        var fake = new FakeBillingProvider
+        {
+            CancelSubscriptionResult = BillingResult<bool>.Rejected("subscription_canceled"),
+            SubscriptionStateResult =
+                BillingResult<SubscriptionCancellationStates>.Ok(SubscriptionCancellationStates.Canceled)
+        };
+        await using var factory = Start(fake);
+        var user = await SeedUserAsync(factory, withPaid: true);
+        using var client = Admin(factory);
+
+        var response = await Erase(client, user.PublicId);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(["sub_erase"], fake.SubscriptionStateReads);
+        await using var scope = factory.Services.CreateAsyncScope();
+        Assert.False(await scope.ServiceProvider.GetRequiredService<AppDbContext>().UserProfiles
+            .AnyAsync(item => item.Id == user.Id));
+    }
+
+    [FunctionalTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GivenMonetaRefusesCancelAndCannotSayOrSaysLive_WhenErased_Then503AndNothingErased(bool live)
+    {
+        var fake = new FakeBillingProvider
+        {
+            CancelSubscriptionResult = BillingResult<bool>.Rejected("invalid_request"),
+            SubscriptionStateResult = live
+                ? BillingResult<SubscriptionCancellationStates>.Ok(SubscriptionCancellationStates.NotCanceled)
+                : BillingResult<SubscriptionCancellationStates>.Unavailable()
+        };
+        await using var factory = Start(fake);
+        var user = await SeedUserAsync(factory, withPaid: true);
+        using var client = Admin(factory);
+
+        var response = await Erase(client, user.PublicId);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        var root = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+        Assert.Equal("billing-unavailable", root.GetProperty("data").GetProperty("code").GetString());
+        Assert.Equal(["sub_erase"], fake.SubscriptionStateReads);
+        await using var scope = factory.Services.CreateAsyncScope();
+        Assert.True(await scope.ServiceProvider.GetRequiredService<AppDbContext>().UserProfiles
+            .AnyAsync(item => item.Id == user.Id));
+    }
+
+    [FunctionalFact]
     public async Task GivenGrant_WhenErased_ThenMonetaNotAskedAndErased()
     {
         var fake = new FakeBillingProvider();

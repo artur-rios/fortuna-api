@@ -114,6 +114,17 @@ public sealed class EraseUserCommandHandler(
             return null;
         }
 
+        // UC-78 AF-06 refuses only while Moneta cannot be reached: one it refuses to cancel because it already did
+        // (an end event Fortuna missed) is erased.
+        if (cancelled.Outcome == BillingOutcomes.Rejected)
+        {
+            return await SubscriptionBilling.AfterRefusedCancellationAsync(
+                provider, logger, "an erasure's cancellation", subscriptionId, cancelled, cancellationToken) ==
+                RefusedCancellation.AlreadyCancelled
+                ? null
+                : BillingMessages.BillingUnavailable;
+        }
+
         SubscriptionBilling.LogFailure(logger, "an erasure's cancellation", cancelled);
 
         return BillingMessages.BillingUnavailable;

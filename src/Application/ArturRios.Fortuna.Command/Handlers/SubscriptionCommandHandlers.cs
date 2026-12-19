@@ -37,6 +37,61 @@ internal static class SubscriptionBilling
             logger.LogWarning("The payment provider could not be reached for {Operation}.", operation);
         }
     }
+
+    /// <summary>
+    ///     What the provider says of a subscription whose cancellation it refused: a provider refuses to cancel one it
+    ///     already cancelled, and Fortuna may have missed that end's event (UC-78 AF-06, UC-87 AF-01). A subscription the
+    ///     provider reports live was refused for another reason, a configuration problem, and is logged at Error.
+    /// </summary>
+    public static async Task<RefusedCancellation> AfterRefusedCancellationAsync<T>(
+        IBillingProvider provider,
+        ILogger logger,
+        string operation,
+        string subscriptionId,
+        BillingResult<T> refusal,
+        CancellationToken cancellationToken)
+    {
+        var state = await provider.GetSubscriptionStateAsync(subscriptionId, cancellationToken);
+        if (state.Outcome != BillingOutcomes.Ok)
+        {
+            logger.LogWarning(
+                "The payment provider refused {Operation} ({ErrorCode}) and could not be asked whether subscription " +
+                "{SubscriptionId} is cancelled.",
+                operation, refusal.ErrorCode, subscriptionId);
+
+            return RefusedCancellation.Unknown;
+        }
+
+        if (state.Value == SubscriptionCancellationStates.Canceled)
+        {
+            logger.LogInformation(
+                "The payment provider refused {Operation} ({ErrorCode}) of subscription {SubscriptionId}, which it had " +
+                "already cancelled.",
+                operation, refusal.ErrorCode, subscriptionId);
+
+            return RefusedCancellation.AlreadyCancelled;
+        }
+
+        logger.LogError(
+            "The payment provider refused {Operation} ({ErrorCode}) of subscription {SubscriptionId}, which it reports " +
+            "live: check the provider's configuration.",
+            operation, refusal.ErrorCode, subscriptionId);
+
+        return RefusedCancellation.StillLive;
+    }
+}
+
+/// <summary>What the provider says of a subscription whose cancellation it refused.</summary>
+internal enum RefusedCancellation
+{
+    /// <summary>The provider had already cancelled it.</summary>
+    AlreadyCancelled,
+
+    /// <summary>The provider reports it live: the refusal had another cause.</summary>
+    StillLive,
+
+    /// <summary>The provider could not be asked.</summary>
+    Unknown
 }
 
 /// <summary>Handles <see cref="StartCheckoutCommand" /> (UC-84, FR-BL-05, FR-BL-21).</summary>
@@ -185,13 +240,18 @@ public sealed class ChangePlanCommandHandler(
     }
 }
 
-/// <summary>Handles <see cref="CancelSubscriptionCommand" /> (UC-87, FR-BL-08).</summary>
+/// <summary>
+///     Handles <see cref="CancelSubscriptionCommand" /> (UC-87, FR-BL-08). A cancellation the provider refuses for a
+///     subscription it already cancelled (its end event was missed) records the end here and answers, as AF-01 does,
+///     with the date the plan ends: the end just recorded.
+/// </summary>
 public sealed class CancelSubscriptionCommandHandler(
     BillingOptions billing,
     IRequestActorAccessor actors,
     IBillingProfiles profiles,
     ISubscriptionStore subscriptions,
     IBillingProvider provider,
+    ISubscriptionEffects effects,
     TimeProvider time,
     ILogger<CancelSubscriptionCommandHandler> logger)
     : ICommandHandlerAsync<CancelSubscriptionCommand, CancelSubscriptionCommandOutput>
@@ -234,7 +294,22 @@ public sealed class CancelSubscriptionCommandHandler(
                 SubscriptionCancellationTimings.AtPeriodEnd,
                 $"cancel:{subscriptionId}:{SubscriptionBilling.Minute(time)}",
                 cancellationToken);
-            if (result.Outcome != BillingOutcomes.Ok)
+            if (result.Outcome == BillingOutcomes.Rejected &&
+                await SubscriptionBilling.AfterRefusedCancellationAsync(
+                    provider, logger, "a cancellation", subscriptionId, result, cancellationToken) ==
+                RefusedCancellation.AlreadyCancelled)
+            {
+                var now = time.GetUtcNow();
+                var change = current.End(now, billing.RetentionDays, providerConfirmed: true);
+                await subscriptions.SaveAsync(cancellationToken);
+                await ChangeEffects.RunAsync(effects, logger, profile.UserId, change, cancellationToken);
+                endsAt = current.EndedAt ?? now;
+            }
+            else if (result.Outcome == BillingOutcomes.Rejected)
+            {
+                return output.WithError(BillingMessages.BillingUnavailable);
+            }
+            else if (result.Outcome != BillingOutcomes.Ok)
             {
                 SubscriptionBilling.LogFailure(logger, "a cancellation", result);
 
@@ -296,8 +371,8 @@ public sealed class OpenCustomerAreaCommandHandler(
     }
 }
 
-/// <summary>What the grant handlers share: the effects that follow a change, which never undo it.</summary>
-internal static class GrantEffects
+/// <summary>What the handlers that change a subscription share: the effects that follow, which never undo it.</summary>
+internal static class ChangeEffects
 {
     public static async Task RunAsync(
         ISubscriptionEffects effects,
@@ -313,7 +388,7 @@ internal static class GrantEffects
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             // The change is saved; the daily run finds what the effects left (FR-BL-15).
-            logger.LogError(exception, "The effects of a grant change failed after it was saved.");
+            logger.LogError(exception, "The effects of a subscription change failed after it was saved.");
         }
     }
 }
@@ -358,7 +433,7 @@ public sealed class GrantPlanCommandHandler(
 
         var change = subscription.Grant(command.Plan, command.Until, now);
         await subscriptions.SaveAsync(cancellationToken);
-        await GrantEffects.RunAsync(effects, logger, user.UserId, change, cancellationToken);
+        await ChangeEffects.RunAsync(effects, logger, user.UserId, change, cancellationToken);
 
         return output
             .WithData(new GrantPlanCommandOutput { Plan = command.Plan, Until = command.Until })
@@ -400,7 +475,7 @@ public sealed class RemoveGrantCommandHandler(
 
         var change = subscription.End(time.GetUtcNow(), billing.RetentionDays);
         await subscriptions.SaveAsync(cancellationToken);
-        await GrantEffects.RunAsync(effects, logger, user.UserId, change, cancellationToken);
+        await ChangeEffects.RunAsync(effects, logger, user.UserId, change, cancellationToken);
 
         return output
             .WithData(new RemoveGrantCommandOutput { DataDeletesAt = subscription.DataDeletesAt })

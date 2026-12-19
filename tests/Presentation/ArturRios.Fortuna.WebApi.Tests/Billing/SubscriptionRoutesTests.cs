@@ -397,6 +397,58 @@ public sealed class SubscriptionRoutesTests : IAsyncLifetime
     }
 
     [FunctionalFact]
+    public async Task GivenMonetaRefusesCancelOfOneItCancelled_WhenCancelled_ThenEndedHereAndAccepted()
+    {
+        var fake = new FakeBillingProvider
+        {
+            CancelSubscriptionResult = BillingResult<bool>.Rejected("subscription_canceled"),
+            SubscriptionStateResult =
+                BillingResult<SubscriptionCancellationStates>.Ok(SubscriptionCancellationStates.Canceled)
+        };
+        var subject = Guid.NewGuid();
+        await using var factory = Start(fake);
+        using var client = Signed(factory, subject);
+        await SeedPaidAsync(factory, client, subject, SubscriptionState.Active, Plan.Sync, BillingPeriod.Monthly);
+        var before = DateTimeOffset.UtcNow;
+
+        var response = await client.PostAsync("/api/subscription/cancellation", null);
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        var endsAt = Data(await response.Content.ReadAsStringAsync()).GetProperty("endsAt").GetDateTimeOffset();
+        Assert.InRange(endsAt, before.AddSeconds(-1), DateTimeOffset.UtcNow.AddSeconds(1));
+        Assert.Equal(["sub_1"], fake.SubscriptionStateReads);
+        var subscription = await SubscriptionAsync(factory, (await ProfileAsync(factory, subject)).Id);
+        Assert.Equal(SubscriptionState.Ended, subscription!.State);
+        Assert.Equal(endsAt, subscription.EndedAt!.Value, TimeSpan.FromSeconds(1));
+        Assert.NotNull(subscription.DataDeletesAt);
+    }
+
+    [FunctionalTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GivenMonetaRefusesCancelAndCannotSayOrSaysLive_WhenCancelled_Then503AndKept(bool live)
+    {
+        var fake = new FakeBillingProvider
+        {
+            CancelSubscriptionResult = BillingResult<bool>.Rejected("invalid_request"),
+            SubscriptionStateResult = live
+                ? BillingResult<SubscriptionCancellationStates>.Ok(SubscriptionCancellationStates.NotCanceled)
+                : BillingResult<SubscriptionCancellationStates>.Unavailable()
+        };
+        var subject = Guid.NewGuid();
+        await using var factory = Start(fake);
+        using var client = Signed(factory, subject);
+        await SeedPaidAsync(factory, client, subject, SubscriptionState.Active, Plan.Sync, BillingPeriod.Monthly);
+
+        var response = await client.PostAsync("/api/subscription/cancellation", null);
+
+        await AssertRefusalAsync(response, HttpStatusCode.ServiceUnavailable, "billing-unavailable");
+        Assert.Equal(["sub_1"], fake.SubscriptionStateReads);
+        var subscription = await SubscriptionAsync(factory, (await ProfileAsync(factory, subject)).Id);
+        Assert.Equal(SubscriptionState.Active, subscription!.State);
+    }
+
+    [FunctionalFact]
     public async Task GivenPaidOnce_WhenPortal_ThenUrlAnswered()
     {
         var fake = new FakeBillingProvider();
