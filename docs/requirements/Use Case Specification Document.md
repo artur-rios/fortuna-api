@@ -2880,8 +2880,8 @@ The answer may be cached by a client or a proxy for five minutes. It names no Mo
 2. Fortuna answers `200 OK` with `source` (`Paid`, `Grant` or none), `plan`, `period`, `state`
    (§4.13.2), `admitsServer`, `currentPeriodEndsAt` (a grant's end, or none for a grant with no end),
    `cancelsAtPeriodEnd`, the scheduled change (`plan`, `period`, `at`), `dataDeletesAt`,
-   `attachmentBytes` used against `attachmentBytesAllowed`, and `connections` used against
-   `connectionsAllowed`.
+   `attachmentBytes` used against `attachmentBytesAllowed`, `connections` used against
+   `connectionsAllowed`, and `holdsData`, whether the account holds any record but its profile.
 
 **Alternative Flows**
 
