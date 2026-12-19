@@ -1992,6 +1992,7 @@
       "ConfigurationMessages.HeimdallBaseUri",
       "ConfigurationMessages.HeimdallBaseUriUserInfo",
       "ConfigurationMessages.MetricsPortCollides",
+      "ConfigurationMessages.MustBeBelow",
       "ConfigurationMessages.MustDiffer",
       "ConfigurationMessages.NetworksInvalid",
       "ConfigurationMessages.NonEmptyGuid",
@@ -2002,6 +2003,7 @@
       "ConfigurationMessages.PositiveNumber",
       "ConfigurationMessages.RatesCurrenciesTooFew",
       "ConfigurationMessages.Required",
+      "ConfigurationMessages.RetentionDaysRange",
       "ConfigurationMessages.SecretTooShort",
       "ConfigurationMessages.SecretTooShortCharacters",
       "ConfigurationMessages.SpecificLocale",
@@ -2072,6 +2074,7 @@
       "ConfigurationMessages.HeimdallBaseUri",
       "ConfigurationMessages.HeimdallBaseUriUserInfo",
       "ConfigurationMessages.MetricsPortCollides",
+      "ConfigurationMessages.MustBeBelow",
       "ConfigurationMessages.MustDiffer",
       "ConfigurationMessages.NetworksInvalid",
       "ConfigurationMessages.NonEmptyGuid",
@@ -2082,6 +2085,7 @@
       "ConfigurationMessages.PositiveNumber",
       "ConfigurationMessages.RatesCurrenciesTooFew",
       "ConfigurationMessages.Required",
+      "ConfigurationMessages.RetentionDaysRange",
       "ConfigurationMessages.SecretTooShort",
       "ConfigurationMessages.SecretTooShortCharacters",
       "ConfigurationMessages.SpecificLocale",
@@ -2528,6 +2532,16 @@
       "TableReportMessages.UnknownRecordSet",
       "TableReportMessages.UnknownSortField"
     ],
+    "relayed": []
+  },
+  "Server.Get": {
+    "handlers": [
+      "GetServerQueryHandler"
+    ],
+    "maps": [
+      "Shared"
+    ],
+    "messages": [],
     "relayed": []
   },
   "Statements.Close": {

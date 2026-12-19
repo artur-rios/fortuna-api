@@ -439,6 +439,17 @@
         },
         "type": "object"
       },
+      "BillingPeriod": {
+        "enum": [
+          "Monthly",
+          "Yearly"
+        ],
+        "type": "string",
+        "x-enum-varnames": [
+          "Monthly",
+          "Yearly"
+        ]
+      },
       "BudgetCategoryCommandOutput": {
         "additionalProperties": false,
         "properties": {
@@ -7717,6 +7728,77 @@
         },
         "type": "object"
       },
+      "Plan": {
+        "enum": [
+          "Sync",
+          "SyncOpenFinance"
+        ],
+        "type": "string",
+        "x-enum-varnames": [
+          "Sync",
+          "SyncOpenFinance"
+        ]
+      },
+      "PlanOffer": {
+        "additionalProperties": false,
+        "properties": {
+          "attachmentBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "connections": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/Plan"
+          },
+          "prices": {
+            "items": {
+              "$ref": "#/components/schemas/PlanPrice"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PlanPrice": {
+        "additionalProperties": false,
+        "properties": {
+          "amounts": {
+            "items": {
+              "$ref": "#/components/schemas/PriceAmount"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "period": {
+            "$ref": "#/components/schemas/BillingPeriod"
+          }
+        },
+        "type": "object"
+      },
+      "PriceAmount": {
+        "additionalProperties": false,
+        "properties": {
+          "amount": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "currencyCode": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ProblemDetails": {
         "additionalProperties": {},
         "properties": {
@@ -10542,6 +10624,66 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/RevokeConnectionCommandOutput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "messages": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "success": {
+            "readOnly": true,
+            "type": "boolean"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ServerQueryOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "paymentsEnabled": {
+            "type": "boolean"
+          },
+          "plans": {
+            "items": {
+              "$ref": "#/components/schemas/PlanOffer"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ServerQueryOutputDataOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServerQueryOutput"
               },
               {
                 "type": "null"
@@ -34282,6 +34424,90 @@
         ]
       }
     },
+    "/api/server": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerQueryOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerQueryOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "Bad Request. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+          },
+          "401": {
+            "description": "Unauthorized. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body."
+          },
+          "408": {
+            "description": "Request Timeout. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
+          },
+          "414": {
+            "description": "URI Too Long. Kestrel refused the request before the API saw it: its request line is longer than the limit (8 KB by default). No body."
+          },
+          "431": {
+            "description": "Request Header Fields Too Large. Kestrel refused the request before the API saw it: its headers are larger than the limit (32 KB, or 100 headers, by default). No body."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "Internal Server Error. An unexpected failure: `errors` holds a generic message and nothing of the exception. As `application/json` only. A failure that escapes the exception handler itself (in the code that runs ahead of it, or while it writes) is answered by Kestrel with this status and no body."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
+          },
+          "504": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Gateway Timeout. Traefik, in front of the API where it is deployed behind it, could not connect to the API in time (30 s by default): `text/plain`, \"Gateway Timeout\"."
+          },
+          "505": {
+            "description": "HTTP Version Not Supported. Kestrel refused the request before the API saw it: it names an HTTP version Kestrel does not speak. No body."
+          }
+        },
+        "tags": [
+          "Server"
+        ]
+      }
+    },
     "/api/statements/{id}": {
       "get": {
         "parameters": [
@@ -38575,6 +38801,9 @@
     },
     {
       "name": "Reports"
+    },
+    {
+      "name": "Server"
     },
     {
       "name": "Statements"
