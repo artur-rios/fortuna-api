@@ -6,7 +6,8 @@
 //         or {id, error: {kind, message}}                   kind: openElsewhere | storageUnavailable | crashed
 //
 // A message that is not such a request (no data, or a symbol or request that is not a string) is answered
-// `{id, error: {kind: "crashed", message: "bad request"}}`; the core is not called and goes on answering.
+// `{id, error: {kind: "crashed", message: "bad request"}}`; the core is not called and goes on answering, so that reply
+// needs no restart (unlike any other `crashed`).
 //
 // One tab at a time: the OPFS pool takes exclusive handles, so the worker holds the Web Lock `fortuna-core` for its
 // whole life, and a worker that cannot get it answers every request `openElsewhere`. If the core cannot start (its

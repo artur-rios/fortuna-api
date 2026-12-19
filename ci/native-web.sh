@@ -153,7 +153,17 @@ install_wasm_opt() {
 # build <out-dir>: the three files the web app serves under core/, as shipped, then the size budget checked.
 build() {
   build_core "$1" single-connection
+  check_no_smoke_panic "$(from_root "$1")"
   check_size "$(from_root "$1")"
+}
+
+# check_no_smoke_panic <dir>: fails when <dir>/fortuna_core_bg.wasm holds the smoke test's panic message, i.e. it was
+# built with the smoke-panic feature, which no shipped build may have.
+check_no_smoke_panic() {
+  if grep -aq 'smoke panic' "$1/fortuna_core_bg.wasm"; then
+    echo "ci/native-web.sh: $1/fortuna_core_bg.wasm was built with the smoke-panic feature; it must not ship" >&2
+    exit 1
+  fi
 }
 
 # The tools, installed once (check builds twice).
