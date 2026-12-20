@@ -14443,7 +14443,6 @@ mod tests {
         }
 
         // Assigned ids by role, pinned by the fixture the server's tests pass too (Task 5).
-        // Assigned ids by role, pinned by the fixture the server's tests pass too (Task 5).
 
         mod roles {
             use super::*;
@@ -14845,15 +14844,32 @@ mod tests {
                 assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
             }
 
+            /// The fixture as a local copy's archive, its record `id` of `part` changed by
+            /// `change`.
+            fn fixture_changed(part: &str, id: &str, change: impl FnOnce(&mut Value)) -> Vec<u8> {
+                let mut files = entries(&archive_with_cursor("c-1", 77));
+                let name = format!("data/{part}.json");
+                let mut document = json_of(&files, &name);
+                change(
+                    document["records"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|record| record["publicId"] == id)
+                        .unwrap(),
+                );
+                files.insert(name, serde_json::to_vec_pretty(&document).unwrap());
+                zip_of(&files)
+            }
+
             /// The body, extra, deleted state and times the archive import derives for `id`
-            /// from the fixture.
-            fn archive_import_of(id: &str) -> (Value, Option<Value>, bool, String, String) {
-                let plan = archive_import::read(
-                    &archive_with_cursor("c-1", 77),
-                    &ReadLimits::DEFAULT,
-                    ReadMode::Replica,
-                )
-                .unwrap();
+            /// from the archive `content`.
+            fn archive_import_in(
+                content: &[u8],
+                id: &str,
+            ) -> (Value, Option<Value>, bool, String, String) {
+                let plan =
+                    archive_import::read(content, &ReadLimits::DEFAULT, ReadMode::Replica).unwrap();
                 let record = plan
                     .records
                     .iter()
@@ -14870,10 +14886,14 @@ mod tests {
             }
 
             fn assert_as_the_archive_import(path: &Path, ids: &[&str]) {
+                assert_as_the_import_of(&archive_with_cursor("c-1", 77), path, ids);
+            }
+
+            fn assert_as_the_import_of(content: &[u8], path: &Path, ids: &[&str]) {
                 for id in ids {
                     let stored = row(path, id).unwrap_or_else(|| panic!("{id} is not stored"));
                     assert_eq!(
-                        archive_import_of(id),
+                        archive_import_in(content, id),
                         (
                             stored.body,
                             stored.extra,
@@ -15348,6 +15368,200 @@ mod tests {
                 let leg = row(&path, OUTBOUND).unwrap().body;
                 assert_eq!(None, leg.get("isTransfer"), "{leg}");
                 assert_eq!(None, leg.get("transferId"), "{leg}");
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            /// The fixture's transfer from the checking account into an investment, funded
+            /// by a movement, its outbound leg, the movement and its investment.
+            const FUNDING: &str = "00000012-0000-4000-8000-000000000003";
+            const FUNDING_LEG: &str = "00000011-0000-4000-8000-000000000009";
+            const MOVEMENT: &str = "00000009-0000-4000-8000-000000000005";
+            const INVESTMENT: &str = "00000008-0000-4000-8000-000000000002";
+
+            #[test]
+            fn given_transfer_before_the_movement_it_funds_across_two_pages_then_figures_match_the_archive_import()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_empty_copy(&path);
+
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![
+                            upsert("transactions", record_of("transactions", FUNDING_LEG), 81),
+                            upsert("transfers", record_of("transfers", FUNDING), 82),
+                        ],
+                        "c-2",
+                        true,
+                    ),
+                ));
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![
+                            upsert("investments", record_of("investments", INVESTMENT), 83),
+                            upsert(
+                                "investment-movements",
+                                record_of("investment-movements", MOVEMENT),
+                                84,
+                            ),
+                        ],
+                        "c-3",
+                        false,
+                    ),
+                ));
+
+                assert_as_the_archive_import(&path, &[FUNDING]);
+                assert_eq!(
+                    INVESTMENT,
+                    row(&path, FUNDING).unwrap().body["destinationInvestmentId"]
+                );
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_movement_before_its_investment_across_two_pages_then_the_transfer_takes_its_currency()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_empty_copy(&path);
+
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![
+                            upsert("transactions", record_of("transactions", FUNDING_LEG), 81),
+                            upsert(
+                                "investment-movements",
+                                record_of("investment-movements", MOVEMENT),
+                                82,
+                            ),
+                            upsert("transfers", record_of("transfers", FUNDING), 83),
+                        ],
+                        "c-2",
+                        true,
+                    ),
+                ));
+                assert_eq!(
+                    None,
+                    row(&path, FUNDING).unwrap().body.get("inboundCurrencyCode")
+                );
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![upsert(
+                            "investments",
+                            record_of("investments", INVESTMENT),
+                            84,
+                        )],
+                        "c-3",
+                        false,
+                    ),
+                ));
+
+                assert_as_the_archive_import(&path, &[FUNDING]);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_transfer_before_the_statement_it_settles_across_two_pages_then_figures_match_the_archive_import()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_empty_copy(&path);
+                let settle = |statement: &mut Value| {
+                    statement["settlementTransactionId"] = json!(OUTBOUND);
+                    statement["status"] = json!("Settled");
+                };
+                let settled = fixture_changed("credit-card-statements", STATEMENT, settle);
+                let mut statement = record_of("credit-card-statements", STATEMENT);
+                settle(&mut statement);
+
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![
+                            upsert("transactions", record_of("transactions", OUTBOUND), 81),
+                            upsert("transactions", record_of("transactions", INBOUND), 82),
+                            upsert("transfers", record_of("transfers", TRANSFER), 83),
+                        ],
+                        "c-2",
+                        true,
+                    ),
+                ));
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![
+                            upsert("credit-cards", record_of("credit-cards", CARD), 84),
+                            upsert("credit-card-statements", statement, 85),
+                        ],
+                        "c-3",
+                        false,
+                    ),
+                ));
+
+                assert_as_the_import_of(&settled, &path, &[TRANSFER]);
+                assert_eq!(
+                    STATEMENT,
+                    row(&path, TRANSFER).unwrap().body["destinationStatementId"]
+                );
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_statement_whose_settlement_moves_away_from_a_transfer_then_the_transfer_no_longer_names_it()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_empty_copy(&path);
+                let mut statement = record_of("credit-card-statements", STATEMENT);
+                statement["settlementTransactionId"] = json!(OUTBOUND);
+                statement["status"] = json!("Settled");
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![
+                            upsert("transactions", record_of("transactions", OUTBOUND), 81),
+                            upsert("transactions", record_of("transactions", INBOUND), 82),
+                            upsert("transfers", record_of("transfers", TRANSFER), 83),
+                            upsert("credit-cards", record_of("credit-cards", CARD), 84),
+                            upsert("credit-card-statements", statement, 85),
+                        ],
+                        "c-2",
+                        false,
+                    ),
+                ));
+                assert_eq!(
+                    STATEMENT,
+                    row(&path, TRANSFER).unwrap().body["destinationStatementId"]
+                );
+
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![upsert(
+                            "credit-card-statements",
+                            record_of("credit-card-statements", STATEMENT),
+                            86,
+                        )],
+                        "c-3",
+                        false,
+                    ),
+                ));
+
+                assert_as_the_archive_import(&path, &[TRANSFER]);
+                let transfer = row(&path, TRANSFER).unwrap().body;
+                assert_eq!(None, transfer.get("destinationStatementId"), "{transfer}");
                 stop();
                 let _ = std::fs::remove_file(path);
             }

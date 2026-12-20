@@ -1297,14 +1297,35 @@ pub(crate) fn derive_leg(body: &mut Map<String, Value>, source: &impl DeriveSour
     }
 }
 
+/// A transfer's fields the core derives from its legs, its funding movement and the statement a
+/// leg settled (`docs/archive-format.md`, `transfers`, *derived, not archived*).
+const TRANSFER_DERIVED: [&str; 12] = [
+    "originFinancialAccountId",
+    "destinationFinancialAccountId",
+    "outboundAmount",
+    "outboundCurrencyCode",
+    "inboundAmount",
+    "inboundCurrencyCode",
+    "occurredOn",
+    "outboundIsDeleted",
+    "inboundIsDeleted",
+    "destinationStatementId",
+    "destinationCreditCardId",
+    "destinationInvestmentId",
+];
+
 /// Sets the transfer `body`'s figures from its legs, or from the investment movement its
-/// kept-aside `extra` names, and the statement a leg settled. A figure nothing gives is left as
-/// it is.
+/// kept-aside `extra` names, and the statement a leg settled. Its derived fields are dropped
+/// first, so a figure nothing gives any more (a statement no longer settled by a leg) is gone; an
+/// archive's transfer has none to drop.
 pub(crate) fn derive_transfer(
     body: &mut Map<String, Value>,
     extra: Option<&Value>,
     source: &impl DeriveSource,
 ) {
+    for field in TRANSFER_DERIVED {
+        body.remove(field);
+    }
     let leg = |side: &str| {
         body.get(side)
             .and_then(Value::as_str)

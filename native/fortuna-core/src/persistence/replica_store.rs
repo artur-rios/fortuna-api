@@ -475,6 +475,8 @@ const TRANSFERS: &str = "transfers";
 const STATEMENTS: &str = "statements";
 const ATTACHMENTS: &str = "attachments";
 const EXCHANGE_RATES: &str = "exchange-rates";
+const MOVEMENTS: &str = "investment-movements";
+const INVESTMENTS: &str = "investments";
 const LEG_SIDES: [&str; 2] = ["outboundTransactionId", "inboundTransactionId"];
 
 /// What applying records changed that other records derive from.
@@ -492,6 +494,14 @@ struct Applied {
     /// Statements upserted or purged, and those a transaction upserted or purged named before
     /// and after: their offsets are recomputed.
     statements: BTreeSet<String>,
+    /// The transactions a statement upserted or purged was settled by, before and after: the
+    /// transfers they are legs of take their statement again.
+    settlements: BTreeSet<String>,
+    /// Investment movements upserted or purged: the transfers they fund take their figures again.
+    movements: BTreeSet<String>,
+    /// Investments upserted or purged: the transfers funding their movements take their currency
+    /// again.
+    investments: BTreeSet<String>,
 }
 
 impl Applied {
@@ -521,6 +531,13 @@ impl Applied {
             }
             STATEMENTS => {
                 self.statements.insert(id.to_owned());
+                self.settlements.extend(named("settlementTransactionId"));
+            }
+            MOVEMENTS => {
+                self.movements.insert(id.to_owned());
+            }
+            INVESTMENTS => {
+                self.investments.insert(id.to_owned());
             }
             _ => {}
         }
@@ -990,10 +1007,37 @@ fn store_body(
     Ok(())
 }
 
+/// The owner's transfers that `condition` (SQL over a transfer's row, `?2` the value) holds for,
+/// for each of `values`.
+fn transfers_where<'a>(
+    connection: &Connection,
+    user: &str,
+    condition: &str,
+    values: impl IntoIterator<Item = &'a String>,
+) -> Result<BTreeSet<String>, StoreError> {
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT public_id FROM native_offline_record
+             WHERE user_id = ?1 AND resource = '{TRANSFERS}' AND ({condition})"
+        ))
+        .map_err(|_| StoreError)?;
+    let mut transfers = BTreeSet::new();
+    for value in values {
+        let naming = statement
+            .query_map(params![user, value], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|_| StoreError)?;
+        transfers.extend(naming);
+    }
+    Ok(transfers)
+}
+
 /// What the archive import derives, derived again from the stored records for what `applied`
-/// changed: the figures of the transfers it upserted or whose legs it changed, then the leg
-/// markers of the transactions it upserted and of the legs its transfers name. A feed is ordered
-/// by sequence, not by dependency, so a leg may come before its transfer, or after.
+/// changed: the figures of the transfers it upserted, or whose legs, funding movement (or its
+/// investment) or settled statement it changed, then the leg markers of the transactions it
+/// upserted and of the legs its transfers name. A feed is ordered by sequence, not by
+/// dependency, and one server write can span two pages: a transfer may come before or after
+/// what it derives from.
 fn derive_applied(
     connection: &Connection,
     user: &str,
@@ -1001,21 +1045,30 @@ fn derive_applied(
 ) -> Result<(), StoreError> {
     let source = StoredSource::new(connection, user);
     let mut transfers = applied.transfers.clone();
-    for transaction in &applied.transactions {
-        let mut statement = connection
-            .prepare(
-                "SELECT public_id FROM native_offline_record
-                 WHERE user_id = ?1 AND resource = ?2
-                   AND (json_extract(body_json, '$.outboundTransactionId') = ?3
-                        OR json_extract(body_json, '$.inboundTransactionId') = ?3)",
-            )
-            .map_err(|_| StoreError)?;
-        let naming = statement
-            .query_map(params![user, TRANSFERS, transaction], |row| row.get(0))
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<String>>>)
-            .map_err(|_| StoreError)?;
-        transfers.extend(naming);
-    }
+    transfers.extend(transfers_where(
+        connection,
+        user,
+        "json_extract(body_json, '$.outboundTransactionId') = ?2
+         OR json_extract(body_json, '$.inboundTransactionId') = ?2",
+        applied.transactions.union(&applied.settlements),
+    )?);
+    transfers.extend(transfers_where(
+        connection,
+        user,
+        "json_extract(archive_extra_json, '$.inboundInvestmentMovementId') = ?2",
+        &applied.movements,
+    )?);
+    transfers.extend(transfers_where(
+        connection,
+        user,
+        &format!(
+            "json_extract(archive_extra_json, '$.inboundInvestmentMovementId') IN (
+                 SELECT public_id FROM native_offline_record
+                 WHERE user_id = ?1 AND resource = '{MOVEMENTS}'
+                   AND json_extract(body_json, '$.investmentId') = ?2)"
+        ),
+        &applied.investments,
+    )?);
     for id in &transfers {
         if let Some((mut body, extra)) = stored(connection, user, TRANSFERS, id)? {
             archive_import::derive_transfer(&mut body, extra.as_ref(), &source);
