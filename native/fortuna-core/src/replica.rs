@@ -18,12 +18,15 @@ use super::archive_import;
 use super::operation::{
     self, IMPORT_ARCHIVE_NOT_BASE64, IMPORT_ARCHIVE_REQUIRED, archive_too_large,
 };
-use super::persistence::{ApplyOutcome, ReplicaMarker, ReplicaStart, RestoreMode, StoreError};
+use super::persistence::{
+    ApplyOutcome, ReplicaMarker, ReplicaStart, RestoreMode, SettleOutcome, StoreError,
+};
 use super::{
     Core, DataOutput, FORTUNA_STATUS_ACCEPTED, FORTUNA_STATUS_BAD_REQUEST, FORTUNA_STATUS_CONFLICT,
-    FORTUNA_STATUS_INTERNAL_ERROR, FORTUNA_STATUS_NOT_INITIALIZED, FORTUNA_STATUS_OK,
-    FORTUNA_STATUS_PAYLOAD_TOO_LARGE, FORTUNA_STATUS_UNAUTHORIZED, INTERNAL_ERROR, INVALID_JSON,
-    NOT_INITIALIZED, current_core, read_json, serialize, wire_timestamp,
+    FORTUNA_STATUS_INTERNAL_ERROR, FORTUNA_STATUS_NOT_FOUND, FORTUNA_STATUS_NOT_INITIALIZED,
+    FORTUNA_STATUS_OK, FORTUNA_STATUS_PAYLOAD_TOO_LARGE, FORTUNA_STATUS_UNAUTHORIZED,
+    INTERNAL_ERROR, INVALID_JSON, NOT_INITIALIZED, current_core, read_json, serialize,
+    wire_timestamp,
 };
 
 /// The core holds no local copy (409).
@@ -122,11 +125,9 @@ pub(crate) fn refuse_server_only(core: &Core, method: &str, path: &str) -> Optio
 
 /// A replica request: the common `{token, route, query, body}` of the exports.
 ///
-/// `route` is read by the operations the next tasks add. It is not `Debug`: the
-/// token and a body's `deviceKey` are never printed.
+/// It is not `Debug`: the token and a body's `deviceKey` are never printed.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 pub(crate) struct ReplicaRequest {
     #[serde(default)]
     pub(crate) token: String,
@@ -548,4 +549,73 @@ pub(crate) fn records(request_json: *const c_char) -> (c_int, String) {
         core.store.apply_records(&records),
         "The server's records were applied.",
     )
+}
+
+/// What the server answered for an outbox entry it accepted (contract section 4, settle): the
+/// `Fortuna-Versions` lists, the `Fortuna-Superseded` map, and the bodies of the observed ids
+/// the app read before settling. Every field may be left out; any other key (a `range` among
+/// them: the app turns a range into lists before it settles) is refused.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Settlement {
+    #[serde(default)]
+    pub(crate) versions: BTreeMap<Uuid, i64>,
+    #[serde(default)]
+    pub(crate) purged: Vec<Uuid>,
+    #[serde(default)]
+    pub(crate) superseded: BTreeMap<Uuid, Uuid>,
+    #[serde(default)]
+    pub(crate) records: Vec<Change>,
+}
+
+const SETTLEMENT_INVALID: &str = "The body must be the server's settlement: {versions, purged, \
+     superseded, records}, with GUID ids and positive whole versions.";
+const ENTRY_NOT_FOUND: &str = "The outbox entry was not found.";
+
+impl Settlement {
+    /// The settlement `body` holds, or `None` when it is not one: an unknown key, an id that is
+    /// not a GUID, or a version that is not a positive whole number.
+    fn of(body: Value) -> Option<Self> {
+        serde_json::from_value::<Self>(body)
+            .ok()
+            .filter(|settlement| settlement.versions.values().all(|version| *version > 0))
+    }
+}
+
+/// The route's `{sequence}`: a whole number, as a JSON number or text.
+fn route_sequence(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// `POST /api/replica/outbox/{sequence}/settle`: the pending entry the server accepted, settled
+/// with what it answered (see [`Settlement`]), in one transaction.
+pub(crate) fn settle(request_json: *const c_char) -> (c_int, String) {
+    let Some(core) = current_core() else {
+        return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
+    };
+    let Ok(mut request) = read_json::<ReplicaRequest>(request_json) else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON);
+    };
+    if let Err(refused) = copy_session(&core, &mut request) {
+        return refused;
+    }
+    let Some(settlement) = Settlement::of(request.body.take().unwrap_or(Value::Null)) else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, SETTLEMENT_INVALID);
+    };
+    let Some(sequence) = route_sequence(request.route.get("sequence")) else {
+        return failure(FORTUNA_STATUS_NOT_FOUND, ENTRY_NOT_FOUND);
+    };
+    match core.store.settle_entry(sequence, &settlement) {
+        Ok(SettleOutcome::Settled) => (
+            FORTUNA_STATUS_OK,
+            serialize(&DataOutput::success(Value::Null, "The change was settled.")),
+        ),
+        Ok(SettleOutcome::NotFound) => failure(FORTUNA_STATUS_NOT_FOUND, ENTRY_NOT_FOUND),
+        Ok(SettleOutcome::Refused(reason)) => failure(FORTUNA_STATUS_BAD_REQUEST, &reason),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
 }

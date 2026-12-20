@@ -207,6 +207,27 @@ int fortuna_replica_changes(const char *request_json, char **response_json);
 int fortuna_replica_records(const char *request_json, char **response_json);
 
 /**
+ * `POST /api/replica/outbox/{sequence}/settle`, core-only (not in `fortuna_capabilities`):
+ * settles the outbox entry the server accepted, in one transaction.
+ *
+ * Request: `{"token":"...","route":{"sequence":3},"body":{"versions":{"<id>":42},
+ * "purged":["<id>"],"superseded":{"<device id>":"<server id>"},"records":[Change]}}`: the
+ * server's `Fortuna-Versions` and `Fortuna-Superseded` answers, and the bodies of the observed
+ * ids read through `GET /api/sync/records`. In this order: each superseded device id is
+ * rewritten to the server's in every record and every other entry and conflict (its record
+ * removed when the server's is stored or carried in `records`, else re-keyed); `records` are
+ * applied verbatim; `versions` are stored and substituted into later entries' base versions,
+ * except for the ids in `records`; `purged` ids are removed; the entry's assigned ids neither
+ * versioned nor superseded are dropped; the entry is removed. Answers 200 with `data: null`;
+ * 400 for a body with an unknown key (a `range` included), an id that is not a GUID, a version
+ * that is not a positive whole number, or a refused record, changing nothing; 404 when no
+ * pending entry has that sequence; 409 `not-a-replica` in a core without a copy; 401 for a
+ * token that is not the copy's owner's. Nothing it writes is an outbox or audit entry. The
+ * response is library-owned and must be released with `fortuna_string_free`.
+ */
+int fortuna_replica_settle(const char *request_json, char **response_json);
+
+/**
  * Mirror `GET /api/accounts/{id}` for the authenticated native local account.
  *
  * Transport metadata and route values are carried in one JSON object:

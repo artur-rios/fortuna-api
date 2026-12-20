@@ -18,7 +18,7 @@ use crate::archive_import::{
 };
 use crate::capture::{CallCapture, WriteNotes};
 use crate::operation::{DEFAULT_CURRENCY, currency_supported, decimal_number, value_decimal};
-use crate::replica::{Change, FeedPage, Rate};
+use crate::replica::{Change, FeedPage, Rate, Settlement};
 
 /// The display name a copy's profile has until its archive's profile is restored.
 const STARTING_DISPLAY_NAME: &str = "Fortuna";
@@ -1244,6 +1244,511 @@ impl NativeStore {
             Ok(apply_records_on(&transaction, &user, records)?)
         })();
         settled(transaction, applied)
+    }
+}
+
+/// What [`NativeStore::settle_entry`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SettleOutcome {
+    /// The entry was settled and removed.
+    Settled,
+    /// No pending entry has that sequence: nothing changed.
+    NotFound,
+    /// A record of the settlement was refused, for the reason given: nothing changed.
+    Refused(String),
+}
+
+/// The tables whose rows are outbox entries: the pending ones and the conflicts.
+const ENTRY_TABLES: [&str; 2] = ["native_replica_outbox", "native_replica_conflict"];
+
+/// Replaces with `to` every string of `value` that is the id `from` (any case), at any depth:
+/// array items and object values, never object keys. Answers whether anything changed.
+fn rewrite_id(value: &mut Value, from: &str, to: &str) -> bool {
+    match value {
+        Value::String(text) if text.eq_ignore_ascii_case(from) => {
+            to.clone_into(text);
+            true
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |changed, item| rewrite_id(item, from, to) | changed),
+        Value::Object(fields) => fields
+            .values_mut()
+            .fold(false, |changed, item| rewrite_id(item, from, to) | changed),
+        _ => false,
+    }
+}
+
+/// Whether `text` holds the lowercase id `id` in any case.
+fn holds_id(text: &str, id: &str) -> bool {
+    text.to_ascii_lowercase().contains(id)
+}
+
+/// `text` with every occurrence of the lowercase id `from`, in any case, replaced by `to`.
+fn replace_id(text: &str, from: &str, to: &str) -> String {
+    // ASCII lowercasing keeps every byte where it was, so the offsets found hold in `text`.
+    let lowered = text.to_ascii_lowercase();
+    let mut replaced = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, _) in lowered.match_indices(from) {
+        replaced.push_str(&text[copied..start]);
+        replaced.push_str(to);
+        copied = start + from.len();
+    }
+    replaced.push_str(&text[copied..]);
+    replaced
+}
+
+/// The JSON `text` with the id `from` rewritten to `to` by [`rewrite_id`], or `text` itself
+/// when it does not hold it.
+fn rewritten_json(text: String, from: &str, to: &str) -> Result<String, StoreError> {
+    if !holds_id(&text, from) {
+        return Ok(text);
+    }
+    let mut value: Value = serde_json::from_str(&text).map_err(|_| StoreError)?;
+    Ok(if rewrite_id(&mut value, from, to) {
+        value.to_string()
+    } else {
+        text
+    })
+}
+
+/// The base versions `text` (`{id: version}`) with the key `from` renamed `to`. A base version
+/// the entry already holds for `to` is kept.
+fn rekeyed_base_versions(text: String, from: &str, to: &str) -> Result<String, StoreError> {
+    let mut base: Map<String, Value> = serde_json::from_str(&text).map_err(|_| StoreError)?;
+    let Some(key) = base
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case(from))
+        .cloned()
+    else {
+        return Ok(text);
+    };
+    let version = base.remove(&key).unwrap_or(Value::Null);
+    base.entry(to.to_owned()).or_insert(version);
+    Ok(Value::Object(base).to_string())
+}
+
+/// Rewrites the id `from` to `to` in every string of the owner's records, their bodies and
+/// kept-aside fields, at any depth. Only those columns change: a record's times and deleted
+/// state stay.
+fn rewrite_records(
+    connection: &Connection,
+    user: &str,
+    from: &str,
+    to: &str,
+) -> Result<(), StoreError> {
+    let holding = {
+        let mut statement = connection
+            .prepare(
+                "SELECT resource, public_id, body_json, archive_extra_json
+                 FROM native_offline_record
+                 WHERE user_id = ?1 AND (instr(lower(body_json), ?2) > 0
+                       OR instr(lower(COALESCE(archive_extra_json, '')), ?2) > 0)",
+            )
+            .map_err(|_| StoreError)?;
+        statement
+            .query_map(params![user, from], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|_| StoreError)?
+    };
+    for (resource, id, body, extra) in holding {
+        let body = rewritten_json(body, from, to)?;
+        let extra = extra
+            .map(|extra| rewritten_json(extra, from, to))
+            .transpose()?;
+        connection
+            .execute(
+                "UPDATE native_offline_record SET body_json = ?1, archive_extra_json = ?2
+                 WHERE user_id = ?3 AND resource = ?4 AND public_id = ?5",
+                params![body, extra, user, resource, id],
+            )
+            .map_err(|_| StoreError)?;
+    }
+    Ok(())
+}
+
+/// A stored entry's columns that may name a record.
+struct EntryIds {
+    route: String,
+    query: String,
+    body: Option<String>,
+    upload: Option<String>,
+    assigned: String,
+    base_versions: String,
+    target: Option<String>,
+    touched: String,
+}
+
+impl EntryIds {
+    /// Whether a column holds the lowercase id `id`, in any case.
+    fn hold(&self, id: &str) -> bool {
+        [
+            Some(&self.route),
+            Some(&self.query),
+            self.body.as_ref(),
+            self.upload.as_ref(),
+            Some(&self.assigned),
+            Some(&self.base_versions),
+            self.target.as_ref(),
+            Some(&self.touched),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|text| holds_id(text, id))
+    }
+
+    /// The columns with the id `from` rewritten to `to`: a substring of the route, a value of
+    /// the query, body, upload, assigned ids and touched records, a key of the base versions, and
+    /// the target.
+    fn rewritten(self, from: &str, to: &str) -> Result<Self, StoreError> {
+        let json = |text: String| rewritten_json(text, from, to);
+        Ok(Self {
+            route: replace_id(&self.route, from, to),
+            query: json(self.query)?,
+            body: self.body.map(json).transpose()?,
+            upload: self.upload.map(json).transpose()?,
+            assigned: json(self.assigned)?,
+            base_versions: rekeyed_base_versions(self.base_versions, from, to)?,
+            target: self.target.map(|target| {
+                if target.eq_ignore_ascii_case(from) {
+                    to.to_owned()
+                } else {
+                    target
+                }
+            }),
+            touched: json(self.touched)?,
+        })
+    }
+}
+
+/// Rewrites the id `from` to `to` in every entry of `table` (see [`ENTRY_TABLES`]) but the
+/// entry `settled`, as [`EntryIds::rewritten`] does.
+fn rewrite_entries(
+    connection: &Connection,
+    table: &str,
+    settled: i64,
+    from: &str,
+    to: &str,
+) -> Result<(), StoreError> {
+    let entries = {
+        let mut statement = connection
+            .prepare(&format!(
+                "SELECT sequence, route, query_json, body_json, upload_json, assigned_ids_json,
+                        base_versions_json, target_id, touched_json
+                 FROM {table} WHERE sequence <> ?1"
+            ))
+            .map_err(|_| StoreError)?;
+        statement
+            .query_map([settled], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    EntryIds {
+                        route: row.get(1)?,
+                        query: row.get(2)?,
+                        body: row.get(3)?,
+                        upload: row.get(4)?,
+                        assigned: row.get(5)?,
+                        base_versions: row.get(6)?,
+                        target: row.get(7)?,
+                        touched: row.get(8)?,
+                    },
+                ))
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|_| StoreError)?
+    };
+    for (sequence, ids) in entries.into_iter().filter(|(_, ids)| ids.hold(from)) {
+        let ids = ids.rewritten(from, to)?;
+        connection
+            .execute(
+                &format!(
+                    "UPDATE {table} SET route = ?1, query_json = ?2, body_json = ?3,
+                         upload_json = ?4, assigned_ids_json = ?5, base_versions_json = ?6,
+                         target_id = ?7, touched_json = ?8
+                     WHERE sequence = ?9"
+                ),
+                params![
+                    ids.route,
+                    ids.query,
+                    ids.body,
+                    ids.upload,
+                    ids.assigned,
+                    ids.base_versions,
+                    ids.target,
+                    ids.touched,
+                    sequence
+                ],
+            )
+            .map_err(|_| StoreError)?;
+    }
+    Ok(())
+}
+
+/// The device's record `from`, superseded by the server's `to` (its references already
+/// rewritten): removed when the server's record is stored or `carried` by the settlement's
+/// records, else re-keyed to `to` (its body's `id` already is), so nothing names a record the
+/// copy lacks until the feed brings the server's. What it did is noted in `applied`.
+fn supersede_record(
+    connection: &Connection,
+    user: &str,
+    from: &str,
+    to: &str,
+    carried: bool,
+    applied: &mut Applied,
+) -> Result<(), StoreError> {
+    let device = {
+        let mut statement = connection
+            .prepare(
+                "SELECT resource, body_json FROM native_offline_record
+                 WHERE user_id = ?1 AND public_id = ?2",
+            )
+            .map_err(|_| StoreError)?;
+        statement
+            .query_map(params![user, from], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|_| StoreError)?
+    };
+    let stored: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_offline_record
+                           WHERE user_id = ?1 AND public_id = ?2)",
+            params![user, to],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError)?;
+    for (resource, body) in device {
+        let body: Value = serde_json::from_str(&body).map_err(|_| StoreError)?;
+        let done = if stored || carried {
+            applied.note(&resource, to, Some(&body), None);
+            connection.execute(
+                "DELETE FROM native_offline_record
+                 WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+                params![user, resource, from],
+            )
+        } else {
+            applied.note(&resource, to, None, Some(&body));
+            connection.execute(
+                "UPDATE native_offline_record SET public_id = ?4
+                 WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+                params![user, resource, from, to],
+            )
+        };
+        done.map_err(|_| StoreError)?;
+    }
+    Ok(())
+}
+
+/// Puts each of `versions` (`id → version`) into the base versions of every pending entry
+/// after `settled` whose base versions or target name that id: a record this device created
+/// takes its first version, an edit the version the settled write left.
+fn substitute_base_versions(
+    connection: &Connection,
+    settled: i64,
+    versions: &BTreeMap<String, i64>,
+) -> Result<(), StoreError> {
+    let later = {
+        let mut statement = connection
+            .prepare(
+                "SELECT sequence, base_versions_json, target_id FROM native_replica_outbox
+                 WHERE sequence > ?1",
+            )
+            .map_err(|_| StoreError)?;
+        statement
+            .query_map([settled], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|_| StoreError)?
+    };
+    for (sequence, base, target) in later {
+        let mut base: Map<String, Value> = serde_json::from_str(&base).map_err(|_| StoreError)?;
+        let mut changed = false;
+        for (id, version) in versions {
+            if base.contains_key(id) || target.as_deref() == Some(id.as_str()) {
+                base.insert(id.clone(), Value::from(*version));
+                changed = true;
+            }
+        }
+        if changed {
+            connection
+                .execute(
+                    "UPDATE native_replica_outbox SET base_versions_json = ?1
+                     WHERE sequence = ?2",
+                    params![Value::Object(base).to_string(), sequence],
+                )
+                .map_err(|_| StoreError)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the owner's record `id`, whatever its resource, noting it in `applied`.
+fn remove_record(
+    connection: &Connection,
+    user: &str,
+    id: &str,
+    applied: &mut Applied,
+) -> Result<(), StoreError> {
+    purge_row(connection, user, None, id, applied).map_err(|_| StoreError)
+}
+
+/// See [`NativeStore::settle_entry`]: the settlement of the entry `sequence`, in `connection`'s
+/// transaction, which the caller commits only when it answers [`SettleOutcome::Settled`].
+fn settle_on(
+    connection: &Connection,
+    sequence: i64,
+    settlement: &Settlement,
+) -> Result<SettleOutcome, StoreError> {
+    let user: String = connection
+        .query_row(
+            "SELECT user_id FROM native_replica WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError)?;
+    let Some(assigned) = connection
+        .query_row(
+            "SELECT assigned_ids_json FROM native_replica_outbox WHERE sequence = ?1",
+            [sequence],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|_| StoreError)?
+    else {
+        return Ok(SettleOutcome::NotFound);
+    };
+    let assigned = serde_json::from_str::<BTreeMap<String, String>>(&assigned)
+        .map_err(|_| StoreError)?
+        .into_values()
+        .map(|id| Uuid::parse_str(&id).map_err(|_| StoreError))
+        .collect::<Result<Vec<_>, _>>()?;
+    let observed: BTreeSet<String> = settlement
+        .records
+        .iter()
+        .filter_map(|record| canonical_uuid(&record.id))
+        .collect();
+    let carried: BTreeSet<String> = settlement
+        .records
+        .iter()
+        .filter(|record| record.kind == UPSERT)
+        .filter_map(|record| canonical_uuid(&record.id))
+        .collect();
+    let mut applied = Applied::default();
+    // 1. Superseded: the server's id replaces the device's everywhere.
+    for (device, server) in &settlement.superseded {
+        if device == server {
+            continue;
+        }
+        let (from, to) = (device.to_string(), server.to_string());
+        rewrite_records(connection, &user, &from, &to)?;
+        for table in ENTRY_TABLES {
+            rewrite_entries(connection, table, sequence, &from, &to)?;
+        }
+        connection
+            .execute(
+                "UPDATE OR IGNORE native_replica_dirty_statement SET statement_id = ?2
+                 WHERE statement_id = ?1",
+                params![from, to],
+            )
+            .and_then(|_| {
+                connection.execute(
+                    "DELETE FROM native_replica_dirty_statement WHERE statement_id = ?1",
+                    [&from],
+                )
+            })
+            .map_err(|_| StoreError)?;
+        supersede_record(
+            connection,
+            &user,
+            &from,
+            &to,
+            carried.contains(&to),
+            &mut applied,
+        )?;
+    }
+    // 2. Records: the observed ids' bodies, verbatim, each at its own version.
+    if let ApplyOutcome::Refused(reason) = apply_records_on(connection, &user, &settlement.records)?
+    {
+        return Ok(SettleOutcome::Refused(reason));
+    }
+    // 3. Versions, but for the observed ids: a later edit made against an observed record's
+    // old body must still be refused by the server.
+    let versions: BTreeMap<String, i64> = settlement
+        .versions
+        .iter()
+        .map(|(id, version)| (id.to_string(), *version))
+        .filter(|(id, _)| !observed.contains(id))
+        .collect();
+    for (id, version) in &versions {
+        connection
+            .execute(
+                "UPDATE native_offline_record SET sync_version = ?1
+                 WHERE user_id = ?2 AND public_id = ?3",
+                params![version, user, id],
+            )
+            .map_err(|_| StoreError)?;
+    }
+    substitute_base_versions(connection, sequence, &versions)?;
+    // 4. Purged.
+    for id in &settlement.purged {
+        remove_record(connection, &user, &id.to_string(), &mut applied)?;
+    }
+    // 5. Dropped: what the device created for this write and the server did not keep.
+    for id in assigned {
+        if !settlement.versions.contains_key(&id) && !settlement.superseded.contains_key(&id) {
+            remove_record(connection, &user, &id.to_string(), &mut applied)?;
+        }
+    }
+    derive_applied(connection, &user, &applied)?;
+    recompute_statements(connection, &user, &applied.statements)?;
+    // 6. The entry.
+    connection
+        .execute(
+            "DELETE FROM native_replica_outbox WHERE sequence = ?1",
+            [sequence],
+        )
+        .map_err(|_| StoreError)?;
+    Ok(SettleOutcome::Settled)
+}
+
+impl NativeStore {
+    /// Settles the pending entry `sequence` with what the server answered when it accepted it
+    /// (contract section 4), in one transaction, all or nothing: (1) each superseded device id
+    /// is rewritten to the server's in every record and every other entry and conflict, and its
+    /// record removed when the server's is stored or carried by `records`, else re-keyed;
+    /// (2) `records` are applied verbatim; (3) `versions` are stored and substituted into later
+    /// entries' base versions, but for the ids in `records`; (4) `purged` ids are removed;
+    /// (5) the entry's assigned ids neither versioned nor superseded are dropped; (6) the entry
+    /// is removed. What derives from the records it changed is derived again, and the statements
+    /// they touched are recomputed. Nothing it writes is an outbox or audit entry.
+    pub(crate) fn settle_entry(
+        &self,
+        sequence: i64,
+        settlement: &Settlement,
+    ) -> Result<SettleOutcome, StoreError> {
+        let mut connection = self.open()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| StoreError)?;
+        let outcome = settle_on(&transaction, sequence, settlement)?;
+        if outcome == SettleOutcome::Settled {
+            transaction.commit().map_err(|_| StoreError)?;
+        }
+        Ok(outcome)
     }
 }
 

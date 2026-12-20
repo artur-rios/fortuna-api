@@ -889,6 +889,31 @@ pub extern "C" fn fortuna_replica_records(
     guarded_call(response_json, || replica::records(request_json))
 }
 
+/// `POST /api/replica/outbox/{sequence}/settle`, core-only (not in `fortuna_capabilities`):
+/// settles the outbox entry the server accepted, in one transaction.
+///
+/// Request: `{"token":"...","route":{"sequence":3},"body":{"versions":{"<id>":42},
+/// "purged":["<id>"],"superseded":{"<device id>":"<server id>"},"records":[Change]}}`: the
+/// server's `Fortuna-Versions` and `Fortuna-Superseded` answers, and the bodies of the observed
+/// ids read through `GET /api/sync/records`. In this order: each superseded device id is
+/// rewritten to the server's in every record and every other entry and conflict (its record
+/// removed when the server's is stored or carried in `records`, else re-keyed); `records` are
+/// applied verbatim; `versions` are stored and substituted into later entries' base versions,
+/// except for the ids in `records`; `purged` ids are removed; the entry's assigned ids neither
+/// versioned nor superseded are dropped; the entry is removed. Answers 200 with `data: null`;
+/// 400 for a body with an unknown key (a `range` included), an id that is not a GUID, a version
+/// that is not a positive whole number, or a refused record, changing nothing; 404 when no
+/// pending entry has that sequence; 409 `not-a-replica` in a core without a copy; 401 for a
+/// token that is not the copy's owner's. Nothing it writes is an outbox or audit entry. The
+/// response is library-owned and must be released with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_settle(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::settle(request_json))
+}
+
 /// Mirror `GET /api/accounts/{id}` for the authenticated native local account.
 ///
 /// Transport metadata and route values are carried in one JSON object:
@@ -1533,7 +1558,7 @@ mod tests {
         use super::*;
 
         /// The C exports written by hand in this file; every other export is generated per route.
-        const HAND_WRITTEN_EXPORTS: [&str; 13] = [
+        const HAND_WRITTEN_EXPORTS: [&str; 14] = [
             "fortuna_capabilities",
             "fortuna_initialize",
             "fortuna_shutdown",
@@ -1547,6 +1572,7 @@ mod tests {
             "fortuna_replica_outbox",
             "fortuna_replica_changes",
             "fortuna_replica_records",
+            "fortuna_replica_settle",
         ];
 
         /// Asserts that `symbol` reached an export: the answer is the core's own JSON envelope,
@@ -15837,6 +15863,772 @@ mod tests {
                 assert_eq!(json!("c-1"), cursor_of(&copy.token));
                 stop();
                 let _ = std::fs::remove_file(path);
+            }
+
+            // Settling an entry the server accepted (Task 7).
+
+            mod settlement {
+                use super::*;
+
+                const BUDGET: &str = "00000015-0000-4000-8000-000000000001";
+                /// The fixture's counterparty `Corner Market`.
+                const STORED_COUNTERPARTY: &str = "00000004-0000-4000-8000-000000000001";
+                /// The fixture's counterparty `Employer Inc`.
+                const OTHER_COUNTERPARTY: &str = "00000004-0000-4000-8000-000000000002";
+                const ENTRY_NOT_FOUND: &str = "The outbox entry was not found.";
+
+                fn settle_outbox(token: &str, sequence: Value, settlement: Value) -> Response {
+                    call(
+                        fortuna_replica_settle,
+                        &json!({"token": token, "route": {"sequence": sequence},
+                            "body": settlement})
+                        .to_string(),
+                    )
+                }
+
+                fn sequence_of(entry: &Value) -> Value {
+                    entry["sequence"].clone()
+                }
+
+                fn version_of(path: &Path, id: &str) -> Option<i64> {
+                    row(path, id).and_then(|row| row.version)
+                }
+
+                /// The raw outbox, every column, oldest first.
+                fn outbox_table(path: &Path) -> Vec<Vec<Option<String>>> {
+                    table(path, "native_replica_outbox", 12)
+                }
+
+                fn table(path: &Path, name: &str, columns: usize) -> Vec<Vec<Option<String>>> {
+                    let connection = Connection::open(path).unwrap();
+                    let mut statement = connection
+                        .prepare(&format!("SELECT * FROM {name} ORDER BY 1"))
+                        .unwrap();
+                    statement
+                        .query_map([], |row| {
+                            (0..columns)
+                                .map(|index| {
+                                    Ok(match row.get_ref(index)? {
+                                        rusqlite::types::ValueRef::Null => None,
+                                        rusqlite::types::ValueRef::Integer(value) => {
+                                            Some(value.to_string())
+                                        }
+                                        value => Some(value.as_str()?.to_owned()),
+                                    })
+                                })
+                                .collect::<rusqlite::Result<Vec<_>>>()
+                        })
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap()
+                }
+
+                /// Records a transaction in the fixture's account naming the new counterparty
+                /// `Corner Shop`: answers the transaction's id and the counterparty's, assigned
+                /// under `counterparty:CORNER SHOP`.
+                fn record_naming_a_new_counterparty(token: &str) -> (String, String) {
+                    let transaction = created_id(&write_as(
+                        fortuna_api_transactions_post,
+                        token,
+                        json!({}),
+                        json!({"occurredOn": "2026-01-10", "amount": "50.00", "direction": 1,
+                            "financialAccountId": FIXTURE_ACCOUNT,
+                            "categoryId": FIXTURE_CATEGORY, "description": "Groceries",
+                            "counterparty": "Corner Shop"}),
+                    ));
+                    let entries = entries_of(token);
+                    let counterparty =
+                        entries.last().unwrap()["assignedIds"]["counterparty:CORNER SHOP"]
+                            .as_str()
+                            .unwrap_or_else(|| panic!("{entries:?}"))
+                            .to_owned();
+                    assert_eq!(
+                        json!(counterparty),
+                        transaction_of(token, &transaction)["counterpartyId"]
+                    );
+                    (transaction, counterparty)
+                }
+
+                fn rename_counterparty(token: &str, id: &str) {
+                    let renamed = write_as(
+                        fortuna_api_counterparties_by_id_put,
+                        token,
+                        json!({"id": id}),
+                        json!({"name": "Corner Shop Ltd"}),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, renamed.status, "{}", renamed.body);
+                }
+
+                /// The server's counterparty `id`, named `Corner Shop`, in the archive's format.
+                fn server_counterparty(id: &str) -> Value {
+                    let mut record = record_of("counterparties", STORED_COUNTERPARTY);
+                    record["publicId"] = json!(id);
+                    record["name"] = json!("Corner Shop");
+                    record["normalizedName"] = json!("CORNER SHOP");
+                    record
+                }
+
+                /// Every stored row's body and kept-aside fields, and every outbox and conflict
+                /// row, as text.
+                fn everything(path: &Path) -> String {
+                    format!(
+                        "{:?}\n{:?}\n{:?}\n{:?}",
+                        all_rows(path),
+                        outbox_table(path),
+                        table(path, "native_replica_conflict", 18),
+                        table(path, "native_replica_dirty_statement", 1)
+                    )
+                }
+
+                #[test]
+                fn given_settled_create_then_version_stored_and_entry_gone() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let account = created_id(&write_as(
+                        fortuna_api_accounts_post,
+                        &copy.token,
+                        json!({}),
+                        new_account(),
+                    ));
+                    let entries = entries_of(&copy.token);
+                    let before = row(&path, &account).unwrap();
+                    let audited = rows(&path, "SELECT COUNT(*) FROM native_audit_entry");
+
+                    let settled = settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {account.clone(): 101}, "purged": [],
+                            "superseded": {}, "records": []}),
+                    );
+
+                    assert_applied(&settled);
+                    let after = row(&path, &account).unwrap();
+                    assert_eq!(Some(101), after.version);
+                    assert_eq!(before.body, after.body);
+                    assert_eq!(before.updated_at, after.updated_at);
+                    assert_eq!(0, outbox_rows(&path));
+                    assert_eq!(
+                        audited,
+                        rows(&path, "SELECT COUNT(*) FROM native_audit_entry")
+                    );
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_later_update_of_a_record_created_offline_when_its_create_settles_then_the_update_gets_that_base_version_and_if_match()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let account = created_id(&write_as(
+                        fortuna_api_accounts_post,
+                        &copy.token,
+                        json!({}),
+                        new_account(),
+                    ));
+                    let renamed = rename_account(&copy.token, &account);
+                    assert_eq!(FORTUNA_STATUS_OK, renamed.status, "{}", renamed.body);
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(json!({account.clone(): 0}), entries[1]["baseVersions"]);
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {account.clone(): 101}}),
+                    ));
+
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(1, entries.len(), "{entries:?}");
+                    assert_eq!(json!({account.clone(): 101}), entries[0]["baseVersions"]);
+                    assert_eq!(101, entries[0]["ifMatch"]);
+                    assert_eq!(Some(101), version_of(&path, &account));
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_two_updates_of_one_record_when_the_first_settles_then_the_second_base_version_is_substituted()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    for _ in 0..2 {
+                        let renamed = rename_account(&copy.token, FIXTURE_ACCOUNT);
+                        assert_eq!(FORTUNA_STATUS_OK, renamed.status, "{}", renamed.body);
+                    }
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(
+                        json!({FIXTURE_ACCOUNT: START_SEQUENCE}),
+                        entries[1]["baseVersions"]
+                    );
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {FIXTURE_ACCOUNT: 150}}),
+                    ));
+
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(1, entries.len(), "{entries:?}");
+                    assert_eq!(json!({FIXTURE_ACCOUNT: 150}), entries[0]["baseVersions"]);
+                    assert_eq!(150, entries[0]["ifMatch"]);
+                    assert_eq!(Some(150), version_of(&path, FIXTURE_ACCOUNT));
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_superseded_counterparty_named_in_tag_lists_budgets_and_a_later_entry_body_then_every_reference_is_rewritten()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (transaction, device) = record_naming_a_new_counterparty(&copy.token);
+                    // A later entry targets it (route, target, base version) ...
+                    rename_counterparty(&copy.token, &device);
+                    // ... and another names it in its body.
+                    let merged = write_as(
+                        fortuna_api_counterparties_by_id_merge_post,
+                        &copy.token,
+                        json!({"id": OTHER_COUNTERPARTY}),
+                        json!({"targetId": device}),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, merged.status, "{}", merged.body);
+                    // The id inside lists, at any depth, in a record's kept-aside fields, in a
+                    // conflict and among the statements to recompute.
+                    let connection = Connection::open(&path).unwrap();
+                    connection
+                        .execute(
+                            "UPDATE native_offline_record
+                             SET body_json = json_set(body_json, '$.tagIds',
+                                     json_array(?1, ?2)),
+                                 archive_extra_json = json_object('nested',
+                                     json_object('ids', json_array(?2)))
+                             WHERE public_id = ?3",
+                            params![TAG, device.to_uppercase(), FIXTURE_TRANSACTION],
+                        )
+                        .unwrap();
+                    connection
+                        .execute(
+                            "UPDATE native_offline_record
+                             SET body_json = json_set(body_json, '$.categoryIds',
+                                 json_array(?1, ?2))
+                             WHERE public_id = ?3",
+                            params![FIXTURE_CATEGORY, device, BUDGET],
+                        )
+                        .unwrap();
+                    connection
+                        .execute(
+                            "INSERT INTO native_replica_conflict(id, sequence, replay_id, method,
+                                 route, query_json, body_json, upload_json, assigned_ids_json,
+                                 base_versions_json, target_id, touched_json, made_at,
+                                 refused_at, status, message)
+                             VALUES (?1, 900, ?2, 'PUT', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                                 't', 't', 412, 'changed')",
+                            params![
+                                Uuid::new_v4().to_string(),
+                                Uuid::new_v4().to_string(),
+                                format!("/api/counterparties/{device}"),
+                                json!({"counterpartyId": device}).to_string(),
+                                json!({"ids": [device]}).to_string(),
+                                json!({"fileName": "f.pdf", "contentType": "application/pdf",
+                                    "content": "AAAA", "owner": device})
+                                .to_string(),
+                                json!({"id": device}).to_string(),
+                                json!({device.clone(): 0}).to_string(),
+                                device,
+                                json!([device]).to_string(),
+                            ],
+                        )
+                        .unwrap();
+                    connection
+                        .execute(
+                            "INSERT INTO native_replica_dirty_statement(statement_id)
+                             VALUES (?1)",
+                            [&device],
+                        )
+                        .unwrap();
+                    drop(connection);
+                    let server = Uuid::new_v4().to_string();
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(3, entries.len(), "{entries:?}");
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {transaction.clone(): 101, server.clone(): 60},
+                            "superseded": {device.clone(): server.clone()}}),
+                    ));
+
+                    let stored = everything(&path);
+                    assert!(!stored.contains(&device), "{stored}");
+                    assert!(!stored.contains(&device.to_uppercase()), "{stored}");
+                    assert_eq!(
+                        json!(server),
+                        row(&path, &transaction).unwrap().body["counterpartyId"]
+                    );
+                    let tagged = row(&path, FIXTURE_TRANSACTION).unwrap();
+                    assert_eq!(json!([TAG, server]), tagged.body["tagIds"]);
+                    assert_eq!(Some(json!({"nested": {"ids": [server]}})), tagged.extra);
+                    assert_eq!(
+                        json!([FIXTURE_CATEGORY, server]),
+                        row(&path, BUDGET).unwrap().body["categoryIds"]
+                    );
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(2, entries.len(), "{entries:?}");
+                    assert_eq!(format!("/api/counterparties/{server}"), entries[0]["route"]);
+                    assert_eq!(json!({"targetId": server}), entries[1]["body"]);
+                    assert_eq!(
+                        format!("/api/counterparties/{OTHER_COUNTERPARTY}/merge"),
+                        entries[1]["route"]
+                    );
+                    let conflict = &table(&path, "native_replica_conflict", 18)[0];
+                    assert_eq!(
+                        vec![
+                            Some(format!("/api/counterparties/{server}")),
+                            Some(json!({"counterpartyId": server}).to_string()),
+                            Some(json!({"ids": [server]}).to_string()),
+                            Some(
+                                json!({"fileName": "f.pdf", "contentType": "application/pdf",
+                                    "content": "AAAA", "owner": server})
+                                .to_string()
+                            ),
+                            Some(json!({"id": server}).to_string()),
+                            Some(json!({server.clone(): 0}).to_string()),
+                            Some(server.clone()),
+                            Some(json!([server]).to_string()),
+                        ],
+                        conflict[4..12].to_vec()
+                    );
+                    assert_eq!(
+                        vec![vec![Some(server.clone())]],
+                        table(&path, "native_replica_dirty_statement", 1)
+                    );
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_superseded_id_whose_server_record_is_absent_then_device_record_is_re_keyed()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (transaction, device) = record_naming_a_new_counterparty(&copy.token);
+                    let before = row(&path, &device).unwrap();
+                    let server = Uuid::new_v4().to_string();
+                    let entries = entries_of(&copy.token);
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {transaction.clone(): 101, server.clone(): 60},
+                            "superseded": {device.clone(): server.clone()}}),
+                    ));
+
+                    assert_eq!(None, row(&path, &device));
+                    let rekeyed = row(&path, &server).unwrap();
+                    let mut expected = before.body.clone();
+                    expected["id"] = json!(server);
+                    assert_eq!(expected, rekeyed.body);
+                    assert_eq!("counterparties", rekeyed.resource);
+                    assert_eq!(before.rowid, rekeyed.rowid);
+                    assert_eq!(Some(60), rekeyed.version);
+                    assert_eq!(
+                        json!(server),
+                        transaction_of(&copy.token, &transaction)["counterpartyId"]
+                    );
+                    assert_eq!(0, outbox_rows(&path));
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_superseded_id_whose_server_record_is_present_then_device_record_is_removed()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (transaction, device) = record_naming_a_new_counterparty(&copy.token);
+                    let server = row(&path, STORED_COUNTERPARTY).unwrap();
+                    let entries = entries_of(&copy.token);
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {transaction.clone(): 101, STORED_COUNTERPARTY: 80},
+                            "superseded": {device.clone(): STORED_COUNTERPARTY}}),
+                    ));
+
+                    assert_eq!(None, row(&path, &device));
+                    let kept = row(&path, STORED_COUNTERPARTY).unwrap();
+                    assert_eq!(server.body, kept.body);
+                    assert_eq!(Some(80), kept.version);
+                    assert_eq!(
+                        json!(STORED_COUNTERPARTY),
+                        transaction_of(&copy.token, &transaction)["counterpartyId"]
+                    );
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_observed_superseded_counterparty_when_a_later_entry_updates_it_then_its_base_version_is_not_substituted()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (transaction, device) = record_naming_a_new_counterparty(&copy.token);
+                    rename_counterparty(&copy.token, &device);
+                    let server = Uuid::new_v4().to_string();
+                    let entries = entries_of(&copy.token);
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {transaction.clone(): 101, server.clone(): 55},
+                            "superseded": {device.clone(): server.clone()},
+                            "records": [upsert("counterparties", server_counterparty(&server),
+                                55)]}),
+                    ));
+
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(1, entries.len(), "{entries:?}");
+                    assert_eq!(format!("/api/counterparties/{server}"), entries[0]["route"]);
+                    assert_eq!(json!({server.clone(): 0}), entries[0]["baseVersions"]);
+                    assert_eq!(0, entries[0]["ifMatch"]);
+                    assert_eq!(None, row(&path, &device));
+                    let observed = row(&path, &server).unwrap();
+                    assert_eq!("Corner Shop", observed.body["name"]);
+                    assert_eq!(Some(55), observed.version);
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_superseded_record_the_request_changed_when_a_later_entry_updates_it_then_its_base_version_and_if_match_are_that_version()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (transaction, device) = record_naming_a_new_counterparty(&copy.token);
+                    rename_counterparty(&copy.token, &device);
+                    let server = Uuid::new_v4().to_string();
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(json!({device.clone(): 0}), entries[1]["baseVersions"]);
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {transaction.clone(): 101, server.clone(): 55},
+                            "superseded": {device.clone(): server.clone()}}),
+                    ));
+
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(1, entries.len(), "{entries:?}");
+                    assert_eq!(format!("/api/counterparties/{server}"), entries[0]["route"]);
+                    assert_eq!(json!({server.clone(): 55}), entries[0]["baseVersions"]);
+                    assert_eq!(55, entries[0]["ifMatch"]);
+                    assert_eq!(Some(55), version_of(&path, &server));
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_entry_whose_assigned_id_the_settlement_neither_versions_nor_supersedes_then_that_id_is_dropped()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (transaction, device) = record_naming_a_new_counterparty(&copy.token);
+                    let entries = entries_of(&copy.token);
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {transaction.clone(): 101}}),
+                    ));
+
+                    assert_eq!(None, row(&path, &device));
+                    assert_eq!(Some(101), version_of(&path, &transaction));
+                    assert_eq!(0, outbox_rows(&path));
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_statement_settle_leaving_a_carry_when_versions_name_the_carry_statement_then_it_is_kept()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let card = create_card(&copy.token, "BRL");
+                    let purchase =
+                        charge(&copy.token, &card, FIXTURE_CATEGORY, 1, "300", "2026-01-01");
+                    let statement = transaction_of(&copy.token, &purchase)["statementId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    let closed = call(
+                        fortuna_api_statements_by_id_close_post,
+                        &routed(&copy.token, &statement),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, closed.status, "{}", closed.body);
+                    let settled = settle(
+                        &copy.token,
+                        &statement,
+                        json!({"financialAccountId": FIXTURE_ACCOUNT, "amount": "100",
+                            "paymentDate": "2026-01-10"}),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, settled.status, "{}", settled.body);
+                    let entries = entries_of(&copy.token);
+                    let entry = entries.last().unwrap();
+                    let assigned = entry["assignedIds"].as_object().unwrap();
+                    let (_, carry) = assigned
+                        .iter()
+                        .find(|(role, _)| role.starts_with(&format!("statement:{card}:")))
+                        .unwrap_or_else(|| panic!("{entry}"));
+                    let carry = carry.as_str().unwrap().to_owned();
+                    assert!(row(&path, &carry).is_some());
+                    let versions: serde_json::Map<String, Value> = assigned
+                        .values()
+                        .map(|id| (id.as_str().unwrap().to_owned(), json!(130)))
+                        .collect();
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(entry),
+                        json!({"versions": versions}),
+                    ));
+
+                    let kept = row(&path, &carry).unwrap();
+                    assert_eq!("statements", kept.resource);
+                    assert_eq!(Some(130), kept.version);
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_settlement_with_a_range_or_unknown_key_then_400_and_nothing_changes() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let account = created_id(&write_as(
+                        fortuna_api_accounts_post,
+                        &copy.token,
+                        json!({}),
+                        new_account(),
+                    ));
+                    let entries = entries_of(&copy.token);
+                    let before = everything(&path);
+
+                    for settlement in [
+                        json!({"versions": {account.clone(): 101},
+                            "range": {"after": "c-1", "through": 120}}),
+                        json!({"versions": {account.clone(): 101}, "observed": []}),
+                    ] {
+                        let refused =
+                            settle_outbox(&copy.token, sequence_of(&entries[0]), settlement);
+
+                        assert_eq!(
+                            FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                            "{}",
+                            refused.body
+                        );
+                        assert_eq!(false, body_of(&refused)["success"]);
+                        assert_eq!(before, everything(&path));
+                    }
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_malformed_versions_then_400_and_nothing_changes() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let account = created_id(&write_as(
+                        fortuna_api_accounts_post,
+                        &copy.token,
+                        json!({}),
+                        new_account(),
+                    ));
+                    let entries = entries_of(&copy.token);
+                    let before = everything(&path);
+
+                    for settlement in [
+                        json!({"versions": {"not-a-guid": 101}}),
+                        json!({"versions": {account.clone(): "101"}}),
+                        json!({"versions": {account.clone(): 0}}),
+                        json!({"versions": {account.clone(): -4}}),
+                        json!({"versions": {account.clone(): 1.5}}),
+                        json!({"versions": [account.clone()]}),
+                        json!({"versions": {account.clone(): 101}, "purged": ["nope"]}),
+                        json!({"versions": {account.clone(): 101},
+                            "superseded": {account.clone(): 7}}),
+                        json!(null),
+                    ] {
+                        let refused =
+                            settle_outbox(&copy.token, sequence_of(&entries[0]), settlement);
+
+                        assert_eq!(
+                            FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                            "{}",
+                            refused.body
+                        );
+                        assert_eq!(before, everything(&path));
+                    }
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_settlement_whose_record_is_refused_then_400_naming_it_and_nothing_changes()
+                {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (transaction, device) = record_naming_a_new_counterparty(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    let before = everything(&path);
+                    let mut refused_record = upsert("tags", record_of("tags", TAG), 140);
+                    refused_record["resource"] = json!("import-jobs");
+
+                    let refused = settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {transaction.clone(): 101},
+                            "superseded": {device.clone(): Uuid::new_v4().to_string()},
+                            "purged": [OTHER_TAG],
+                            "records": [refused_record]}),
+                    );
+
+                    assert_eq!(
+                        FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                        "{}",
+                        refused.body
+                    );
+                    assert!(
+                        body_of(&refused)["errors"][0]
+                            .as_str()
+                            .unwrap()
+                            .contains("Change 140"),
+                        "{}",
+                        refused.body
+                    );
+                    assert_eq!(before, everything(&path));
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_purged_ids_then_rows_are_removed() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let account = created_id(&write_as(
+                        fortuna_api_accounts_post,
+                        &copy.token,
+                        json!({}),
+                        new_account(),
+                    ));
+                    let entries = entries_of(&copy.token);
+                    let due_before = crate::operation::value_decimal(
+                        &statement_of(&copy.token, STATEMENT)["amountDue"],
+                    )
+                    .unwrap();
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {account.clone(): 101},
+                            "purged": [OTHER_TAG, CHARGE.to_uppercase()]}),
+                    ));
+
+                    assert_eq!(None, row(&path, OTHER_TAG));
+                    assert_eq!(None, row(&path, CHARGE));
+                    assert_eq!(Some(101), version_of(&path, &account));
+                    // The statement the purged charge belonged to keeps the server's figures.
+                    assert_eq!(
+                        due_before,
+                        crate::operation::value_decimal(
+                            &statement_of(&copy.token, STATEMENT)["amountDue"]
+                        )
+                        .unwrap()
+                    );
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_unknown_sequence_then_404() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let account = created_id(&write_as(
+                        fortuna_api_accounts_post,
+                        &copy.token,
+                        json!({}),
+                        new_account(),
+                    ));
+                    let before = everything(&path);
+
+                    for sequence in [json!(999), json!("999"), json!("first"), Value::Null] {
+                        let missing = settle_outbox(
+                            &copy.token,
+                            sequence,
+                            json!({"versions": {account.clone(): 101}}),
+                        );
+
+                        assert_eq!(FORTUNA_STATUS_NOT_FOUND, missing.status, "{}", missing.body);
+                        assert_eq!(json!([ENTRY_NOT_FOUND]), body_of(&missing)["errors"]);
+                        assert_eq!(before, everything(&path));
+                    }
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_core_without_copy_or_foreign_token_when_settled_then_409_or_401() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let token = create_local_user(&path);
+
+                    assert_refused(
+                        &settle_outbox(&token, json!(1), json!({})),
+                        FORTUNA_STATUS_CONFLICT,
+                        "not-a-replica",
+                        NOT_A_REPLICA_MESSAGE,
+                    );
+                    stop();
+                    let _ = std::fs::remove_file(&path);
+                    let path = temp_database();
+                    start_copy(&path);
+                    assert_eq!(
+                        FORTUNA_STATUS_UNAUTHORIZED,
+                        settle_outbox("nobody", json!(1), json!({})).status
+                    );
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
             }
         }
     }

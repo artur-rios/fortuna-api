@@ -36,5 +36,6 @@ include = [
   "fortuna_replica_outbox",
   "fortuna_replica_changes",
   "fortuna_replica_records",
+  "fortuna_replica_settle",
   "fortuna_string_free",
 ]
