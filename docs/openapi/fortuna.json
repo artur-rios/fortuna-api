@@ -4244,6 +4244,22 @@
           "Failed"
         ]
       },
+      "DataImportStatus": {
+        "enum": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "format": "int32",
+        "type": "integer",
+        "x-enum-varnames": [
+          "Pending",
+          "Running",
+          "Completed",
+          "Failed"
+        ]
+      },
       "DataSourceKind": {
         "enum": [
           1,
@@ -8050,6 +8066,98 @@
         },
         "type": "object"
       },
+      "PersonalDataImportQueryOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "counts": {
+            "additionalProperties": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": [
+              "null",
+              "object"
+            ]
+          },
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expiresAt": {
+            "format": "date-time",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "jobId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "mode": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "reason": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/DataImportStatus"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PersonalDataImportQueryOutputDataOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PersonalDataImportQueryOutput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "messages": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "success": {
+            "readOnly": true,
+            "type": "boolean"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "Plan": {
         "enum": [
           "Sync",
@@ -10611,6 +10719,67 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/RequestPersonalDataExportCommandOutput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "messages": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "null",
+              "array"
+            ]
+          },
+          "success": {
+            "readOnly": true,
+            "type": "boolean"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "RequestPersonalDataImportCommandOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "jobId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "mode": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/DataImportStatus"
+          }
+        },
+        "type": "object"
+      },
+      "RequestPersonalDataImportCommandOutputDataOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RequestPersonalDataImportCommandOutput"
               },
               {
                 "type": "null"
@@ -34462,6 +34631,365 @@
               }
             },
             "description": "Service Unavailable. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "504": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Gateway Timeout. Traefik, in front of the API where it is deployed behind it, could not connect to the API in time (30 s by default): `text/plain`, \"Gateway Timeout\"."
+          },
+          "505": {
+            "description": "HTTP Version Not Supported. Kestrel refused the request before the API saw it: it names an HTTP version Kestrel does not speak. No body."
+          }
+        },
+        "tags": [
+          "Me"
+        ]
+      }
+    },
+    "/api/me/data-import": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "encoding": {
+                "Archive": {
+                  "style": "form"
+                },
+                "Mode": {
+                  "style": "form"
+                }
+              },
+              "schema": {
+                "properties": {
+                  "Archive": {
+                    "format": "binary",
+                    "type": "string"
+                  },
+                  "Mode": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestPersonalDataImportCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestPersonalDataImportCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestPersonalDataImportCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestPersonalDataImportCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Bad Request. The request could not be bound: a body, form or query value is missing or malformed; `errors` names it. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. The form could not be read: it arrived slower than the minimum data rate, was badly framed or chunked, or is over the form's limits; `errors` says which. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+          },
+          "401": {
+            "description": "Unauthorized. No valid bearer token: none was sent, or it is malformed, expired or not signed by a trusted key. No body. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Sent with the challenge: `Bearer`, and the token's fault (`error=\"invalid_token\"`) when one was sent.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProcessOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProcessOutput"
+                }
+              }
+            },
+            "description": "Forbidden. The caller's role is not one the operation admits."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestPersonalDataImportCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestPersonalDataImportCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Not Found. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "408": {
+            "description": "Request Timeout. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestPersonalDataImportCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestPersonalDataImportCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Conflict. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payload Too Large. The upload's declared length is over the endpoint's limit. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "414": {
+            "description": "URI Too Long. Kestrel refused the request before the API saw it: its request line is longer than the limit (8 KB by default). No body."
+          },
+          "415": {
+            "description": "Unsupported Media Type. The request is not the form the operation reads (`multipart/form-data`). No body."
+          },
+          "431": {
+            "description": "Request Header Fields Too Large. Kestrel refused the request before the API saw it: its headers are larger than the limit (32 KB, or 100 headers, by default). No body."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestPersonalDataImportCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Internal Server Error. An unexpected failure: `errors` holds a generic message and nothing of the exception. As `application/json` only. A failure that escapes the exception handler itself (in the code that runs ahead of it, or while it writes) is answered by Kestrel with this status and no body."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestPersonalDataImportCommandOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestPersonalDataImportCommandOutputDataOutput"
+                }
+              }
+            },
+            "description": "Service Unavailable. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "504": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Gateway Timeout. Traefik, in front of the API where it is deployed behind it, could not connect to the API in time (30 s by default): `text/plain`, \"Gateway Timeout\"."
+          },
+          "505": {
+            "description": "HTTP Version Not Supported. Kestrel refused the request before the API saw it: it names an HTTP version Kestrel does not speak. No body."
+          }
+        },
+        "tags": [
+          "Me"
+        ]
+      }
+    },
+    "/api/me/data-import/{jobId}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "jobId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalDataImportQueryOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalDataImportQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalDataImportQueryOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalDataImportQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "Bad Request. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+          },
+          "401": {
+            "description": "Unauthorized. No valid bearer token: none was sent, or it is malformed, expired or not signed by a trusted key. No body. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body.",
+            "headers": {
+              "WWW-Authenticate": {
+                "description": "Sent with the challenge: `Bearer`, and the token's fault (`error=\"invalid_token\"`) when one was sent.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingRefusalDataOutput"
+                }
+              }
+            },
+            "description": "Payment Required. Only where the instance takes payments, for a Heimdall user: the caller has no subscription that admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or a running synchronization also answers `open-finance-required` or `payment-overdue` here. Not answered on the routes a person without a subscription can still call (`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, `/api/currencies`, `/healthcheck`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProcessOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProcessOutput"
+                }
+              }
+            },
+            "description": "Forbidden. The caller's role is not one the operation admits."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalDataImportQueryOutputDataOutput"
+                }
+              },
+              "text/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalDataImportQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "Not Found. The handler refused the request with a message the controller's status map answers with this status."
+          },
+          "408": {
+            "description": "Request Timeout. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
+          },
+          "414": {
+            "description": "URI Too Long. Kestrel refused the request before the API saw it: its request line is longer than the limit (8 KB by default). No body."
+          },
+          "431": {
+            "description": "Request Header Fields Too Large. Kestrel refused the request before the API saw it: its headers are larger than the limit (32 KB, or 100 headers, by default). No body."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalDataImportQueryOutputDataOutput"
+                }
+              }
+            },
+            "description": "Internal Server Error. An unexpected failure: `errors` holds a generic message and nothing of the exception. As `application/json` only. A failure that escapes the exception handler itself (in the code that runs ahead of it, or while it writes) is answered by Kestrel with this status and no body."
+          },
+          "502": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
           },
           "504": {
             "content": {
