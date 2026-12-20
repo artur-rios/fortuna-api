@@ -228,6 +228,7 @@ public static class FortunaDataServiceCollectionExtensions
         services.AddScoped<IPersonalDataExportStore>(provider =>
             provider.GetRequiredService<EfDataExportStore>());
         services.AddScoped<IPersonalDataArchiveBuilder, EfPersonalDataArchiveBuilder>();
+        services.AddScoped<IPersonalDataArchiveRestorer, EfPersonalDataArchiveRestorer>();
         services.AddScoped<IImportJobRetryStore, EfImportJobRetryStore>();
         services.AddScoped<EfBackgroundJobStore>();
         services.AddScoped<IBackgroundJobStore>(provider =>

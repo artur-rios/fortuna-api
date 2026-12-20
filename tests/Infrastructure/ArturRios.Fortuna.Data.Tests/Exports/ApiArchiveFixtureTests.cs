@@ -283,7 +283,7 @@ public sealed class ApiArchiveFixtureTests
         return result.Archive!.Content;
     }
 
-    private static string FixturePath()
+    internal static string FixturePath()
     {
         for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
         {
