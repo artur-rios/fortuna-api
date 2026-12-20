@@ -11923,15 +11923,8 @@ mod tests {
             let path = temp_database();
             let token = create_local_user(&path);
             let account = create_account(&token, "10");
-            let exported = call(
-                fortuna_api_me_data_export_post,
-                &serde_json::json!({"token": token}).to_string(),
-            );
-            assert_eq!(
-                FORTUNA_STATUS_ACCEPTED, exported.status,
-                "{}",
-                exported.body
-            );
+            // A finished export: replace refuses while one is still running.
+            archive(&token);
             // Job ids are unique on the installation: another local user's job already holds
             // the id of one of the archive's import jobs, so its insert fails after the purge.
             let other = Uuid::new_v4().to_string();
@@ -12076,6 +12069,72 @@ mod tests {
                 serde_json::json!(["An archive file is required."]),
                 body_of(&missing)["errors"]
             );
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_content_that_is_not_base64_when_imported_then_400_naming_it() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+
+            let refused = call(
+                fortuna_api_me_data_import_post,
+                &serde_json::json!({"token": token,
+                    "body": {"mode": "empty", "content": "not base64 at all!"}})
+                .to_string(),
+            );
+
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                "{}",
+                refused.body
+            );
+            assert_eq!(
+                serde_json::json!(["The archive is not valid base64."]),
+                body_of(&refused)["errors"]
+            );
+            assert_eq!((0, 0), counts_of(&path));
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_another_job_pending_when_a_replace_is_requested_then_409_and_nothing_changes() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let kept = create_account(&token, "10");
+            let connection = Connection::open(&path).unwrap();
+            let user: String = connection
+                .query_row("SELECT public_id FROM native_user_profile", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            // An Excel import whose worker has not finished: replace would delete its job
+            // under it.
+            connection
+                .execute(
+                    "INSERT INTO native_operation_job(public_id, user_id, kind, status, progress,
+                         request_json, created_at, updated_at)
+                     VALUES (?1, ?2, '/api/imports/excel', 2, 10, '{}', ?3, ?3)",
+                    params![Uuid::new_v4().to_string(), user, "2026-12-19T10:00:00Z"],
+                )
+                .unwrap();
+            drop(connection);
+
+            let refused = import(&token, "replace", &fixture());
+
+            assert_eq!(FORTUNA_STATUS_CONFLICT, refused.status, "{}", refused.body);
+            assert_eq!(
+                serde_json::json!([persistence::JOBS_RUNNING]),
+                body_of(&refused)["errors"]
+            );
+            let still = call(fortuna_api_accounts_by_id_get, &routed(&token, &kept));
+            assert_eq!(FORTUNA_STATUS_OK, still.status, "{}", still.body);
             stop();
             let _ = std::fs::remove_file(path);
         }

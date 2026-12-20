@@ -54,6 +54,7 @@ const IMPORT_EMPTY: &str = "empty";
 const IMPORT_REPLACE: &str = "replace";
 const IMPORT_MODE_INVALID: &str = "The mode must be empty or replace.";
 const IMPORT_ARCHIVE_REQUIRED: &str = "An archive file is required.";
+const IMPORT_ARCHIVE_NOT_BASE64: &str = "The archive is not valid base64.";
 const IMPORT_NOT_FOUND: &str = "The personal data archive import was not found.";
 const IMPORT_RESTORE_FAILED: &str = "The archive could not be restored.";
 /// Mirrors `LocalAccountInputLimits` in the HTTP host. Lengths count characters, not bytes.
@@ -514,11 +515,18 @@ fn request_data_import(
     if mode != IMPORT_EMPTY && mode != IMPORT_REPLACE {
         errors.push(IMPORT_MODE_INVALID.to_owned());
     }
-    let content = STANDARD.decode(encoded).unwrap_or_default();
+    let given = !encoded.is_empty();
+    let content = match STANDARD.decode(encoded) {
+        Ok(content) => content,
+        Err(_) => {
+            errors.push(IMPORT_ARCHIVE_NOT_BASE64.to_owned());
+            Vec::new()
+        }
+    };
     // The base64 text is a third larger than the archive; with an inline worker (the web
     // core) it would otherwise stay alive through the whole restore.
     drop(body);
-    if content.is_empty() {
+    if content.is_empty() && !given {
         errors.push(IMPORT_ARCHIVE_REQUIRED.to_owned());
     }
     if !errors.is_empty() {
@@ -539,6 +547,15 @@ fn request_data_import(
         }
         Ok(_) => {}
         Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+    // Replace deletes the owner's other jobs; one still running would write into the
+    // restored account. The restore checks again in its own transaction.
+    if replace {
+        match core.store.runs_jobs(user_id) {
+            Ok(true) => return failure(FORTUNA_STATUS_CONFLICT, persistence::JOBS_RUNNING),
+            Ok(false) => {}
+            Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+        }
     }
     let job = match core.store.create_job(
         user_id,

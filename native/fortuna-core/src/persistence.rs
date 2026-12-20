@@ -1147,6 +1147,11 @@ impl NativeStore {
         holds_records_on(&*self.open()?, &user_id.to_string()).map_err(|_| StoreError)
     }
 
+    /// Whether another of the owner's jobs is pending or running (see [`JOBS_RUNNING`]).
+    pub(crate) fn runs_jobs(&self, user_id: Uuid) -> Result<bool, StoreError> {
+        runs_jobs_on(&*self.open()?, &user_id.to_string()).map_err(|_| StoreError)
+    }
+
     /// Marks the owner's archive import `id` running.
     pub(crate) fn begin_data_import(
         &self,
@@ -1215,6 +1220,10 @@ impl NativeStore {
             .map_err(|_| StoreError)?;
         let user = user_id.to_string();
         if replace {
+            // Checked again in the write transaction: a job may have started since the request.
+            if runs_jobs_on(&transaction, &user).map_err(|_| StoreError)? {
+                return Ok(RestoreOutcome::Refused(JOBS_RUNNING.to_owned()));
+            }
             for resource in archived_resources_of(&transaction, &user).map_err(|_| StoreError)? {
                 transaction
                     .execute(
@@ -1457,6 +1466,18 @@ fn holds_records_on(connection: &Connection, user: &str) -> rusqlite::Result<boo
         "SELECT EXISTS(SELECT 1 FROM native_operation_job
                        WHERE user_id = ?1 AND kind LIKE '/api/imports/%')",
         params![user],
+        |row| row.get(0),
+    )
+}
+
+/// Whether one of the owner's jobs other than an archive import, and not restored from an
+/// archive (those are never run), is pending or running: its worker would go on writing.
+fn runs_jobs_on(connection: &Connection, user: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_operation_job
+                       WHERE user_id = ?1 AND kind <> ?2 AND status IN (1, 2)
+                         AND archive_extra_json IS NULL)",
+        params![user, DATA_IMPORT],
         |row| row.get(0),
     )
 }
@@ -2213,6 +2234,10 @@ const TRANSACTIONS: &str = "transactions";
 pub(crate) const DATA_IMPORT: &str = "/api/me/data-import";
 /// The code an `empty`-mode import of an account that holds records answers with.
 pub(crate) const ACCOUNT_NOT_EMPTY: &str = "account-not-empty";
+/// Why a replace is refused while another of the owner's jobs (an Excel or PDF import, a data
+/// export) is pending or running: replace deletes the jobs, and their workers would go on
+/// writing into the restored account.
+pub(crate) const JOBS_RUNNING: &str = "Another import or a data export of this account is still running; import the archive again once it has finished.";
 /// The reason a restore gives when the archive's ids are another account's (the API's
 /// `ArchiveImportMessages.ArchiveCollides`).
 const ARCHIVE_COLLIDES: &str =
@@ -2373,6 +2398,36 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn given_a_data_export_running_when_a_replace_restores_then_refused_and_its_job_kept() {
+        let path = temp_database();
+        let store = NativeStore::initialize(path.clone()).unwrap();
+        let running = seed_jobs(&path, &[(2, None)]);
+        let user: String = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT public_id FROM native_user_profile", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let user = Uuid::parse_str(&user).unwrap();
+
+        let outcome = store
+            .restore_archive(
+                user,
+                Uuid::new_v4(),
+                RestorePlan::default(),
+                true,
+                "2026-12-19T10:05:00Z",
+                "2026-12-20T10:05:00Z",
+            )
+            .unwrap();
+
+        assert_eq!(RestoreOutcome::Refused(JOBS_RUNNING.to_owned()), outcome);
+        assert_eq!((2, None), job_state(&path, &running[0]));
+        drop(store);
+        remove_database(&path);
     }
 
     #[test]
