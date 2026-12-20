@@ -171,6 +171,8 @@ fortuna-api/
 | IR-28 | In each environment, the email Heimdall sends Fortuna's people shall come from Fortuna: Fortuna's scope in Heimdall has the sender `Fortuna` at Fortuna's address on that environment's mail domain, an address that environment's Hermes lists for Heimdall's client ([6.1](#61-fortunas-scope-in-heimdall)) |
 | IR-29 | Fortuna shall reach Moneta only through `ArturRios.Billing.Moneta`, registered with `AddMonetaBilling(read, "FORTUNA", …)` and the plan codes `sync` and `sync-open-finance`, as Fortuna's own integration on the owner's one Moneta seller, with its own API key and webhook secret ([6.2](#62-payments-through-moneta)) |
 | IR-30 | Fortuna shall send its own email (FR-BL-17) through Hermes as Hermes' client `fortuna`, from the sender `Fortuna` at Fortuna's address on that environment's mail domain, keeping each email in a durable outbox that is retried until Hermes takes it |
+| IR-31 | The change journal (FR-SY-01) shall be written by an EF Core `SaveChanges` interceptor that reads the tracked entries of the synced entity types, in whichever transaction that `SaveChanges` runs in; a bulk statement (`ExecuteUpdate`, `ExecuteDelete`) against a synced table shall write its journal rows explicitly inside a transaction, and an architecture test shall fail on one that does not |
+| IR-32 | The removal of expired tombstones and replay receipts (FR-SY-22) shall run every day on every instance with local copies enabled, whether or not it takes payments — on its own schedule, or on the daily billing run's timer (UC-91) regardless of payments, as the plan decides; a missed day is caught up by the next run ([6.3](#63-local-copies)) |
 
 ---
 
@@ -213,6 +215,8 @@ process at startup rather than surfacing as a failure later (IR-08).
 | Archive import | `FORTUNA_ARCHIVE_IMPORT_MAX_BYTES` | The largest archive `POST /api/me/data-import` accepts; default 2 GiB, room for the plans' 1 GiB of attachments and the data. |
 | Archive import | `FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES` | The most bytes an archive's manifest and data parts may inflate to; default 128 MiB. |
 | Archive import | `FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS` | The most records an archive's restored parts may count, checked from the manifest before any part is parsed; default 500 000. |
+| Local copies | `FORTUNA_SYNC_ENABLED` | `false` by default: no sync routes (`404`), no change journal written. `true` only on Fortuna's hosted development, homologation and production instances; startup refuses it unless the database is PostgreSQL, Heimdall signs users in and `FORTUNA_LOCAL_AUTH_ENABLED` is off (FR-SY-19, IR-08). |
+| Local copies | `FORTUNA_SYNC_TOMBSTONE_DAYS`, `FORTUNA_SYNC_RECEIPT_DAYS` | Days a purged record's tombstone is kept in the change journal (default `180`; a device whose cursor is older takes a fresh copy, FR-SY-09) and days a replay receipt is kept (default `90`, FR-SY-16). The daily clean-up removes what is older (IR-32). |
 | Logging | `FORTUNA_LOG_DIRECTORY`, `FORTUNA_LOG_LEVEL` | The log directory is a mounted volume in a container. |
 
 No secret value appears in this document, in the repository, or in a log line. The `docker/*.env.example`
@@ -596,6 +600,21 @@ sets up, in each environment, homologation first:
 Moneta's events for the seller's other apps reach Fortuna's webhook too when they name no Fortuna profile;
 Fortuna answers them and records nothing (FR-BL-06).
 
+### 6.3 Local copies
+
+An instance offers local copies of its users' data only with `FORTUNA_SYNC_ENABLED` set to `true`
+(FR-SY-19), which startup accepts only on PostgreSQL, with Heimdall signing users in and local accounts
+off. `GET /api/server` reports it. While it is off the sync routes answer `404` and no change journal is
+written; turning it on later needs nothing more, because a device starts its copy from the archive anyway.
+The local environment, which signs in with the local account, and a self-hosted instance leave it off and
+stay server only (BR-62).
+
+**Before the release of local copies, the owner sets `FORTUNA_SYNC_ENABLED=true`** on the hosted
+development, homologation and production instances (`ygg vars set fortuna-api@<env>
+FORTUNA_SYNC_ENABLED=true`, then redeploy fortuna-api). The defaults of `FORTUNA_SYNC_TOMBSTONE_DAYS` (180)
+and `FORTUNA_SYNC_RECEIPT_DAYS` (90) hold unless set. The clean-up that removes expired tombstones and
+receipts runs every day on an instance with local copies enabled, even when payments are off (IR-32).
+
 ---
 
 ## 7. Build & Delivery
@@ -673,3 +692,4 @@ and a continuous integration run answer the same question, and so that raising i
 | Metrics | IR-27 | — |
 | Email sent as Fortuna | IR-28, IR-30 | UC-91 |
 | Payments through Moneta | IR-29 | UC-83 … UC-91 |
+| Local copies synced with the server | IR-31, IR-32 | UC-93 … UC-99 |
