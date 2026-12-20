@@ -6,22 +6,50 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::NaiveDate;
 use serde_json::Value;
 use uuid::Uuid;
 
 /// The role a created record plays in the write that created it (contract §2): the key of its
 /// id in the entry's `assignedIds`, which the server uses for the record it creates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Role {
+pub(crate) enum Role<'a> {
     /// The write's main record.
     Id,
+    /// A transfer's leg out of its origin.
+    Outbound,
+    /// A transfer's leg into its destination.
+    Inbound,
+    /// The transfer a statement settle records.
+    Transfer,
+    /// An installment plan's installment `n`, 1-based.
+    Charge(usize),
+    /// A card's statement for the cycle closing on `closing`.
+    Statement { card: Uuid, closing: NaiveDate },
+    /// A recurring rule's occurrence due on `date`.
+    Occurrence { rule: Uuid, date: NaiveDate },
+    /// A counterparty created by name, by its normalized name.
+    Counterparty(&'a str),
+    /// A category created by name, by its normalized path.
+    Category(&'a str),
+    /// The root `Transfers` category, created on first use.
+    CategoryTransfers,
 }
 
-impl Role {
+impl Role<'_> {
     /// The role as the contract spells it.
     pub(crate) fn key(&self) -> String {
         match self {
             Self::Id => "id".to_owned(),
+            Self::Outbound => "outbound".to_owned(),
+            Self::Inbound => "inbound".to_owned(),
+            Self::Transfer => "transfer".to_owned(),
+            Self::Charge(number) => format!("charge:{number}"),
+            Self::Statement { card, closing } => format!("statement:{card}:{closing}"),
+            Self::Occurrence { rule, date } => format!("occurrence:{rule}:{date}"),
+            Self::Counterparty(name) => format!("counterparty:{name}"),
+            Self::Category(path) => format!("category:{path}"),
+            Self::CategoryTransfers => "category:transfers".to_owned(),
         }
     }
 }
@@ -32,15 +60,6 @@ impl Role {
 pub(crate) struct WriteNotes {
     pub(crate) assigned: BTreeMap<String, Uuid>,
     pub(crate) touched: BTreeSet<Uuid>,
-}
-
-impl WriteNotes {
-    /// Adds what `other` wrote; a role `other` assigned again keeps its later id.
-    pub(crate) fn merge(&mut self, other: &Self) {
-        self.assigned
-            .extend(other.assigned.iter().map(|(role, id)| (role.clone(), *id)));
-        self.touched.extend(other.touched.iter().copied());
-    }
 }
 
 /// The request a captured call executed, as its outbox entry replays it.
@@ -57,25 +76,14 @@ pub(crate) struct CapturedRequest {
     pub(crate) target: Option<Uuid>,
 }
 
-/// A captured call: its request, its replay id, and what its committed transactions wrote.
+/// A captured call: its request and its replay id. The call's one write that touches records
+/// records its entry (`replica_store::record_entry`).
 #[derive(Debug)]
 pub(crate) struct CallCapture {
     pub(crate) request: CapturedRequest,
     pub(crate) replay_id: Uuid,
-    /// The call's outbox entry, once a transaction of the call committed one.
-    pub(crate) sequence: Option<i64>,
     /// The target and its `sync_version` (0 without one), read before the call's first write.
     pub(crate) base: Option<(Uuid, i64)>,
-    /// What the call's committed transactions wrote.
-    pub(crate) notes: WriteNotes,
-}
-
-impl CallCapture {
-    /// Takes in a transaction that committed the call's entry `sequence` with `notes`.
-    pub(crate) fn committed(&mut self, sequence: i64, notes: &WriteNotes) {
-        self.sequence = Some(sequence);
-        self.notes.merge(notes);
-    }
 }
 
 thread_local! {
@@ -99,9 +107,7 @@ pub(crate) fn begin(request: CapturedRequest) -> CaptureGuard {
         *call.borrow_mut() = Some(CallCapture {
             request,
             replay_id: Uuid::new_v4(),
-            sequence: None,
             base: None,
-            notes: WriteNotes::default(),
         });
     });
     CaptureGuard(())
@@ -157,21 +163,33 @@ mod tests {
     }
 
     #[test]
-    fn given_two_commits_when_taken_in_then_notes_merge_and_sequence_is_kept() {
-        let _guard = begin(request());
-        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
-        let mut created = WriteNotes::default();
-        created.assigned.insert(Role::Id.key(), first);
-        created.touched.insert(first);
-        let mut changed = WriteNotes::default();
-        changed.touched.insert(second);
+    fn given_each_role_when_keyed_then_it_is_spelled_as_the_contract_says() {
+        let (card, rule) = (Uuid::new_v4(), Uuid::new_v4());
+        let day = NaiveDate::from_ymd_opt(2026, 2, 20).unwrap();
+        let roles = [
+            (Role::Id, "id".to_owned()),
+            (Role::Outbound, "outbound".to_owned()),
+            (Role::Inbound, "inbound".to_owned()),
+            (Role::Transfer, "transfer".to_owned()),
+            (Role::Charge(3), "charge:3".to_owned()),
+            (
+                Role::Statement { card, closing: day },
+                format!("statement:{card}:2026-02-20"),
+            ),
+            (
+                Role::Occurrence { rule, date: day },
+                format!("occurrence:{rule}:2026-02-20"),
+            ),
+            (
+                Role::Counterparty("CORNER SHOP"),
+                "counterparty:CORNER SHOP".to_owned(),
+            ),
+            (Role::Category("GROCERIES"), "category:GROCERIES".to_owned()),
+            (Role::CategoryTransfers, "category:transfers".to_owned()),
+        ];
 
-        with_call(|call| call.committed(7, &created));
-        with_call(|call| call.committed(7, &changed));
-
-        let (sequence, notes) = with_call(|call| (call.sequence, call.notes.clone())).unwrap();
-        assert_eq!(Some(7), sequence);
-        assert_eq!(BTreeMap::from([("id".to_owned(), first)]), notes.assigned);
-        assert_eq!(BTreeSet::from([first, second]), notes.touched);
+        for (role, key) in roles {
+            assert_eq!(key, role.key());
+        }
     }
 }

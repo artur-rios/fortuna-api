@@ -176,7 +176,11 @@ fn materialize_rule(
                 "isPossibleDuplicate": possible_duplicate,
             });
             statement::assign(records, &mut transaction)?;
-            let stored = records.insert(Role::Id, TRANSACTIONS, transaction)?;
+            let role = Role::Occurrence {
+                rule: uuid(&rule_id).ok_or(StoreError)?,
+                date: due,
+            };
+            let stored = records.insert(role, TRANSACTIONS, transaction)?;
             occurrences.push(json!({
                 "occurredOn": due_text,
                 "transactionId": stored["id"],

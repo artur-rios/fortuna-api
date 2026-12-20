@@ -206,7 +206,11 @@ pub(crate) fn apply_counterparty_link(
                     });
             let counterparty = match existing {
                 Some(counterparty) => counterparty,
-                None => records.insert(Role::Id, COUNTERPARTIES, json!({ "name": name }))?,
+                None => records.insert(
+                    Role::Counterparty(&normalized),
+                    COUNTERPARTIES,
+                    json!({ "name": name }),
+                )?,
             };
             Value::String(record_id(&counterparty).ok_or(StoreError)?.to_string())
         }

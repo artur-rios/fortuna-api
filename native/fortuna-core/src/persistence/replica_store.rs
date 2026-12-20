@@ -120,30 +120,18 @@ pub(crate) fn sync_version(
         .map(|version| version.flatten().unwrap_or(0))
 }
 
-/// Records what one transaction of the captured `call` wrote (`notes`) in its outbox entry, in
-/// that transaction: the call's first such transaction inserts the entry, made at `timestamp`; a
-/// later one (a transaction update after its statement plan) adds its ids to it. Returns the
-/// entry's sequence.
+/// Records what the captured `call`'s write wrote (`notes`) as its outbox entry, made at
+/// `timestamp`, in that write's transaction. A call writes in one transaction, its entry's
+/// (the transaction PUT runs its statement plan in its update's): a second transaction of the
+/// same call that touches records is refused by the entry's unique replay id, and rolls back.
 pub(crate) fn record_entry(
     connection: &Connection,
     call: &CallCapture,
     notes: &WriteNotes,
     timestamp: &str,
-) -> Result<i64, StoreError> {
-    let mut merged = call.notes.clone();
-    merged.merge(notes);
-    let assigned = serde_json::to_string(&merged.assigned).map_err(|_| StoreError)?;
-    let touched = serde_json::to_string(&merged.touched).map_err(|_| StoreError)?;
-    if let Some(sequence) = call.sequence {
-        connection
-            .execute(
-                "UPDATE native_replica_outbox SET assigned_ids_json = ?1, touched_json = ?2
-                 WHERE sequence = ?3",
-                params![assigned, touched, sequence],
-            )
-            .map_err(|_| StoreError)?;
-        return Ok(sequence);
-    }
+) -> Result<(), StoreError> {
+    let assigned = serde_json::to_string(&notes.assigned).map_err(|_| StoreError)?;
+    let touched = serde_json::to_string(&notes.touched).map_err(|_| StoreError)?;
     let request = &call.request;
     let text = |value: &Value| serde_json::to_string(value).map_err(|_| StoreError);
     let base_versions = match request.target {
@@ -174,7 +162,7 @@ pub(crate) fn record_entry(
             ],
         )
         .map_err(|_| StoreError)?;
-    Ok(connection.last_insert_rowid())
+    Ok(())
 }
 
 /// The pending entries, oldest first, at most `limit` of them.

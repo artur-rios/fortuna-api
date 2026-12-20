@@ -14200,7 +14200,7 @@ mod tests {
         }
 
         #[test]
-        fn given_card_transaction_update_moving_it_to_a_new_cycle_then_one_entry_holds_both_commits()
+        fn given_card_transaction_update_moving_it_to_a_new_cycle_then_one_entry_assigns_the_new_statement()
          {
             let _guard = test_guard();
             stop();
@@ -14210,7 +14210,7 @@ mod tests {
             let purchase = charge(&copy.token, &card, FIXTURE_CATEGORY, 1, "100", "2026-03-01");
             let first_statement = transaction_of(&copy.token, &purchase)["statementId"].clone();
 
-            // The statement plan commits the next cycle's statement, then the update commits.
+            // The statement plan opens the next cycle's statement in the update's transaction.
             let moved = write_as(
                 fortuna_api_transactions_by_id_put,
                 &copy.token,
@@ -14234,6 +14234,11 @@ mod tests {
                 serde_json::json!({purchase.clone(): 0}),
                 entry["baseVersions"]
             );
+            // The statement the plan opened plays its cycle's role; the PUT creates no `id`.
+            assert_eq!(
+                serde_json::json!({format!("statement:{card}:2026-04-05"): next_statement}),
+                entry["assignedIds"]
+            );
             let touched: Vec<String> = serde_json::from_str(
                 &Connection::open(&path)
                     .unwrap()
@@ -14247,6 +14252,43 @@ mod tests {
             .unwrap();
             assert!(touched.contains(&purchase), "{touched:?}");
             assert!(touched.contains(&next_statement), "{touched:?}");
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_card_transaction_update_whose_update_fails_then_no_statement_and_no_entry() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+            let card = create_card(&copy.token, "BRL");
+            let purchase = charge(&copy.token, &card, FIXTURE_CATEGORY, 1, "100", "2026-03-01");
+            let statements =
+                "SELECT COUNT(*) FROM native_offline_record WHERE resource = 'statements'";
+            let statements_before = rows(&path, statements);
+            let entries_before = entries_of(&copy.token);
+            // The store refuses to rewrite the purchase, after the plan opened the next cycle.
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TRIGGER refuse_purchase_update BEFORE UPDATE ON native_offline_record
+                     WHEN OLD.public_id = '{purchase}'
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+                ))
+                .unwrap();
+
+            let moved = write_as(
+                fortuna_api_transactions_by_id_put,
+                &copy.token,
+                serde_json::json!({"id": purchase}),
+                serde_json::json!({"direction": 1, "amount": "100", "occurredOn": "2026-03-20",
+                    "categoryId": FIXTURE_CATEGORY}),
+            );
+
+            assert_eq!(FORTUNA_STATUS_BAD_REQUEST, moved.status, "{}", moved.body);
+            assert_eq!(statements_before, rows(&path, statements));
+            assert_eq!(entries_before, entries_of(&copy.token));
             stop();
             let _ = std::fs::remove_file(path);
         }
@@ -14330,6 +14372,282 @@ mod tests {
             assert_eq!(Value::Array(all), body_of(&widest)["data"]["entries"]);
             stop();
             let _ = std::fs::remove_file(path);
+        }
+
+        // Assigned ids by role, pinned by the fixture the server's tests pass too (Task 5).
+
+        mod roles {
+            use super::*;
+            use std::collections::{BTreeMap, BTreeSet};
+
+            use regex::Regex;
+
+            /// The core's copy of the shared fixture, and the server's (contract §2).
+            const FIXTURE: &str = "tests/fixtures/sync-roles.json";
+            const SERVER_FIXTURE: &str = "../../tests/Presentation/ArturRios.Fortuna.WebApi.Tests/Sync/Fixtures/sync-roles.json";
+
+            fn read(relative: &str) -> Vec<u8> {
+                std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(relative))
+                    .unwrap_or_else(|error| panic!("{relative}: {error}"))
+            }
+
+            fn cases() -> Vec<Value> {
+                let fixture: Value = serde_json::from_slice(&read(FIXTURE)).unwrap();
+                assert_eq!(1, fixture["schemaVersion"]);
+                fixture["cases"].as_array().unwrap().clone()
+            }
+
+            /// An account with nothing in it, as an instance with local copies archives it: the
+            /// fixture's profile, every other part empty, and the sync fields (F5: the cases
+            /// assume a fresh account).
+            fn empty_archive_with_cursor(cursor: &str, sequence: i64) -> Vec<u8> {
+                let mut files = entries(&fixture());
+                let mut manifest = json_of(&files, "manifest.json");
+                manifest["syncCursor"] = Value::from(cursor);
+                manifest["syncSequence"] = Value::from(sequence);
+                for part in manifest["parts"].as_array_mut().unwrap() {
+                    if part["name"] == "profile" {
+                        continue;
+                    }
+                    part["count"] = Value::from(0);
+                    let path = part["path"].as_str().unwrap().to_owned();
+                    let mut document = json_of(&files, &path);
+                    document["records"] = serde_json::json!([]);
+                    files.insert(path, serde_json::to_vec_pretty(&document).unwrap());
+                }
+                manifest["attachments"] = serde_json::json!([]);
+                files.retain(|name, _| !name.starts_with("attachments/"));
+                files.insert(
+                    "manifest.json".to_owned(),
+                    serde_json::to_vec_pretty(&manifest).unwrap(),
+                );
+                zip_of(&files)
+            }
+
+            /// One case on a fresh copy: the answers of its `given` steps, by their `as`.
+            struct CaseRun {
+                token: String,
+                answers: BTreeMap<String, Value>,
+                placeholder: Regex,
+            }
+
+            impl CaseRun {
+                fn new(token: String) -> Self {
+                    Self {
+                        token,
+                        answers: BTreeMap::new(),
+                        // The server's placeholder (`SyncRolesFixtureTests.Placeholder`).
+                        placeholder: Regex::new(r"\{[A-Za-z][A-Za-z0-9]*(\.[A-Za-z0-9]+)*\}")
+                            .unwrap(),
+                    }
+                }
+
+                /// `text` with each `{name}` replaced by the `data.id` of the step kept as
+                /// `name`, and each `{name.a.b}` by that path of its answer; a placeholder no
+                /// step answered stays as it is.
+                fn substitute(&self, text: &str) -> String {
+                    self.placeholder
+                        .replace_all(text, |found: &regex::Captures<'_>| {
+                            let whole = &found[0];
+                            let parts: Vec<&str> = whole[1..whole.len() - 1].split('.').collect();
+                            let Some(answer) = self.answers.get(parts[0]) else {
+                                return whole.to_owned();
+                            };
+                            let path = if parts.len() == 1 {
+                                vec!["data", "id"]
+                            } else {
+                                parts[1..].to_vec()
+                            };
+                            let value = path.iter().fold(answer, |value, part| &value[*part]);
+                            value
+                                .as_str()
+                                .unwrap_or_else(|| panic!("{whole}: {value}"))
+                                .to_owned()
+                        })
+                        .into_owned()
+                }
+
+                fn substitute_value(&self, value: &Value) -> Value {
+                    match value {
+                        Value::String(text) => Value::String(self.substitute(text)),
+                        Value::Array(items) => Value::Array(
+                            items
+                                .iter()
+                                .map(|item| self.substitute_value(item))
+                                .collect(),
+                        ),
+                        Value::Object(members) => Value::Object(
+                            members
+                                .iter()
+                                .map(|(name, member)| (name.clone(), self.substitute_value(member)))
+                                .collect(),
+                        ),
+                        other => other.clone(),
+                    }
+                }
+
+                /// The route values: `path`'s placeholders matched against the substituted
+                /// `route`'s segments.
+                fn route_values(&self, step: &Value) -> Value {
+                    let path = step["path"].as_str().unwrap();
+                    let route = self.substitute(step["route"].as_str().unwrap());
+                    let (templates, values): (Vec<&str>, Vec<&str>) =
+                        (path.split('/').collect(), route.split('/').collect());
+                    assert_eq!(templates.len(), values.len(), "{path} against {route}");
+                    let mut matched = serde_json::Map::new();
+                    for (template, value) in templates.iter().zip(&values) {
+                        match template
+                            .strip_prefix('{')
+                            .and_then(|name| name.strip_suffix('}'))
+                        {
+                            Some(name) => {
+                                matched.insert(name.to_owned(), Value::from(*value));
+                            }
+                            None => assert_eq!(template, value, "{path} against {route}"),
+                        }
+                    }
+                    Value::Object(matched)
+                }
+
+                /// Sends `step` through the export of its `(method, path)`.
+                fn send(&self, step: &Value) -> Response {
+                    let (method, path) = (
+                        step["method"].as_str().unwrap(),
+                        step["path"].as_str().unwrap(),
+                    );
+                    let operation = NATIVE_OPERATIONS
+                        .iter()
+                        .find(|operation| operation.method == method && operation.path == path)
+                        .unwrap_or_else(|| panic!("no export for {method} {path}"));
+                    let request = serde_json::json!({
+                        "token": self.token,
+                        "route": self.route_values(step),
+                        "body": self.substitute_value(&step["body"]),
+                    });
+                    let (status, body) = dispatch_symbol(operation.symbol, &request.to_string());
+                    Response { status, body }
+                }
+
+                fn strings(&self, list: &Value) -> BTreeSet<String> {
+                    list.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|role| self.substitute(role.as_str().unwrap()))
+                        .collect()
+                }
+            }
+
+            fn succeeded(response: &Response) -> bool {
+                (200..300).contains(&response.status)
+            }
+
+            /// Runs `case` in the copy whose database is `path`: its `given` steps, then its
+            /// request, whose entry must assign exactly `roles` + `deviceOnly`, each to a
+            /// stored record.
+            fn run_case(path: &Path, token: String, case: &Value) -> Result<(), String> {
+                let mut run = CaseRun::new(token);
+                for step in case["given"].as_array().unwrap() {
+                    let answer = run.send(step);
+                    if !succeeded(&answer) {
+                        return Err(format!("given {step}: {} {}", answer.status, answer.body));
+                    }
+                    if let Some(name) = step["as"].as_str() {
+                        run.answers.insert(name.to_owned(), body_of(&answer));
+                    }
+                }
+                let before = entries_of(&run.token).len();
+                let answer = run.send(&case["request"]);
+                if !succeeded(&answer) {
+                    return Err(format!("request: {} {}", answer.status, answer.body));
+                }
+                let entries = entries_of(&run.token);
+                if entries.len() != before + 1 {
+                    return Err(format!(
+                        "{} new entries: {entries:?}",
+                        entries.len() - before
+                    ));
+                }
+                let assigned = entries[before]["assignedIds"].as_object().unwrap().clone();
+                let roles: BTreeSet<String> = assigned.keys().cloned().collect();
+                let mut expected = run.strings(&case["roles"]);
+                expected.extend(run.strings(&case["deviceOnly"]));
+                if roles != expected {
+                    return Err(format!("assigned {roles:?}, expected {expected:?}"));
+                }
+                for (role, id) in &assigned {
+                    let stored = rows(
+                        path,
+                        &format!(
+                            "SELECT COUNT(*) FROM native_offline_record WHERE public_id = '{}'",
+                            id.as_str().unwrap()
+                        ),
+                    );
+                    if stored != 1 {
+                        return Err(format!("{role}: {id} is not a stored record"));
+                    }
+                }
+                Ok(())
+            }
+
+            #[test]
+            fn given_each_fixture_case_when_run_in_a_copy_then_assigned_roles_match() {
+                let _guard = test_guard();
+                let mut failures = Vec::new();
+                let mut run = 0;
+                for case in cases() {
+                    let request = &case["request"];
+                    let (method, route_path) = (
+                        request["method"].as_str().unwrap(),
+                        request["path"].as_str().unwrap(),
+                    );
+                    if crate::replica::server_only(method, route_path) {
+                        continue;
+                    }
+                    stop();
+                    let path = temp_database();
+                    assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+                    let copy = start_copy_of(&empty_archive_with_cursor("c-1", START_SEQUENCE));
+                    if let Err(failure) = run_case(&path, copy.token, &case) {
+                        failures.push(format!("{}: {failure}", case["name"]));
+                    }
+                    run += 1;
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+                assert!(run > 0);
+                assert!(failures.is_empty(), "{}", failures.join("\n"));
+            }
+
+            #[test]
+            fn given_server_and_core_roles_fixtures_when_compared_then_identical() {
+                assert!(
+                    read(SERVER_FIXTURE) == read(FIXTURE),
+                    "{FIXTURE} differs from the server's {SERVER_FIXTURE}"
+                );
+            }
+
+            #[test]
+            fn given_every_captured_route_then_the_fixture_has_a_case_for_it() {
+                let requested: BTreeSet<(String, String)> = cases()
+                    .iter()
+                    .map(|case| {
+                        let request = &case["request"];
+                        (
+                            request["method"].as_str().unwrap().to_owned(),
+                            request["path"].as_str().unwrap().to_owned(),
+                        )
+                    })
+                    .collect();
+                let missing: Vec<(&str, &str)> = NATIVE_OPERATIONS
+                    .iter()
+                    .filter(|operation| crate::replica::captured(operation.method, operation.path))
+                    .map(|operation| (operation.method, operation.path))
+                    .filter(|(method, path)| {
+                        !requested.contains(&((*method).to_owned(), (*path).to_owned()))
+                    })
+                    .collect();
+                assert!(missing.is_empty(), "no case for {missing:?}");
+            }
         }
     }
 }

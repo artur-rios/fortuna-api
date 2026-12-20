@@ -278,7 +278,7 @@ fn record(
                 .map_err(|_| StoreError)?;
             classification::apply_counterparty_link(records, &mut installment, link)?;
             statement::assign(records, &mut installment)?;
-            stored.push(records.insert(Role::Id, TRANSACTIONS, installment)?);
+            stored.push(records.insert(Role::Charge(index + 1), TRANSACTIONS, installment)?);
         }
         Ok(Ok(snapshot(&plan, &stored, &card_currency)))
     });

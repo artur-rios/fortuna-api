@@ -1388,20 +1388,15 @@ fn transact_on<T>(
         transaction, notes, ..
     } = records;
     let notes = notes.into_inner();
-    // The call's entry is written, or extended, by the transaction that wrote: the two commit
-    // together or not at all.
-    let recorded = if captured && !notes.touched.is_empty() {
+    // The call's entry is written by the transaction that wrote: the two commit together or not
+    // at all.
+    if captured && !notes.touched.is_empty() {
         capture::with_call(|call| {
             replica_store::record_entry(&transaction, call, &notes, timestamp)
         })
-        .transpose()?
-    } else {
-        None
-    };
-    transaction.commit().map_err(|_| StoreError)?;
-    if let Some(sequence) = recorded {
-        capture::with_call(|call| call.committed(sequence, &notes));
+        .transpose()?;
     }
+    transaction.commit().map_err(|_| StoreError)?;
     Ok(result)
 }
 
@@ -1774,7 +1769,7 @@ impl RecordTransaction<'_> {
     /// caller, the lifecycle fields never are.
     pub(crate) fn insert(
         &self,
-        role: Role,
+        role: Role<'_>,
         resource: &str,
         mut body: Value,
     ) -> Result<Value, StoreError> {
@@ -2765,7 +2760,8 @@ mod tests {
     }
 
     #[test]
-    fn given_failing_work_when_captured_then_no_entry_and_no_record() {
+    fn given_captured_call_when_written_failing_succeeding_and_again_then_one_record_and_one_entry()
+    {
         let path = temp_database();
         let store = NativeStore::initialize(path.clone()).unwrap();
         let user = Uuid::new_v4();
@@ -2816,6 +2812,12 @@ mod tests {
                 records.insert(Role::Id, "tags", serde_json::json!({"name": "Groceries"}))
             })
             .unwrap();
+        assert_eq!((1, 1), counts());
+        // A call writes its entry once: a second write that touches records is refused whole.
+        let again = store.write(user, "2026-12-20T10:00:02Z", |records| {
+            records.insert(Role::Id, "tags", serde_json::json!({"name": "Dining"}))
+        });
+        assert!(again.is_err());
         assert_eq!((1, 1), counts());
         drop(call);
         drop(store);

@@ -1045,7 +1045,7 @@ fn uncategorized(records: &RecordTransaction<'_>) -> Result<Value, StoreError> {
     match existing {
         Some(category) => Ok(category["id"].clone()),
         None => Ok(records.insert(
-            Role::Id,
+            Role::Category("UNCATEGORIZED"),
             CATEGORIES,
             json!({"name": "Uncategorized", "parentId": null}),
         )?["id"]
@@ -1252,7 +1252,7 @@ fn resolve_category(
         return Ok(found);
     }
     let created = records.insert(
-        Role::Id,
+        Role::Category(&upper(name.trim())),
         CATEGORIES,
         json!({"name": name, "parentId": null}),
     )?;

@@ -1121,20 +1121,6 @@ fn execute_record_operation(
                 Ok(Some(error)) => return failure(FORTUNA_STATUS_BAD_REQUEST, error),
                 Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
             }
-            let plan = core.store.write(user_id, timestamp, |records| {
-                statement::plan_update(records, id, &body)
-            });
-            match plan {
-                Ok(UpdatePlan::Keep) => {}
-                Ok(UpdatePlan::Frozen) => {
-                    return failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN);
-                }
-                Ok(UpdatePlan::Assign(statement_id, late)) => {
-                    body["statementId"] = Value::String(statement_id.to_string());
-                    body["isLateArriving"] = Value::Bool(late);
-                }
-                Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
-            }
         }
         if resource == "counterparties" {
             return rename_counterparty(core, operation, &body, user_id, id, timestamp);
@@ -1145,36 +1131,50 @@ fn execute_record_operation(
                 Err((status, error)) => return failure(status, error),
             };
             core.store.write(user_id, timestamp, |records| {
+                // A transaction's statement plan commits with its update, or neither does.
+                if resource == "transactions" {
+                    match statement::plan_update(records, id, &body)? {
+                        UpdatePlan::Keep => {}
+                        UpdatePlan::Frozen => return Ok(Err(statement::TRANSACTION_FROZEN)),
+                        UpdatePlan::Assign(statement_id, late) => {
+                            body["statementId"] = Value::String(statement_id.to_string());
+                            body["isLateArriving"] = Value::Bool(late);
+                        }
+                    }
+                }
                 // Nothing, not even a counterparty, is created for a record that is not live.
                 if matches!(link, CounterpartyLink::Unchanged) {
-                    return records.update_with(resource, id, |_| body);
+                    return records.update_with(resource, id, |_| body).map(Ok);
                 }
                 let live = records
                     .records(resource, false)?
                     .iter()
                     .any(|record| persistence::record_id(record) == Some(id));
                 if !live {
-                    return Ok(None);
+                    return Ok(Ok(None));
                 }
                 classification::apply_counterparty_link(records, &mut body, link)?;
-                records.update_with(resource, id, |_| body)
+                records.update_with(resource, id, |_| body).map(Ok)
             })
         } else {
             core.store
                 .update_record(user_id, resource, id, body, timestamp)
+                .map(Ok)
         };
-        let updated = updated.and_then(|record| {
-            record
-                .map(|record| named(core, user_id, resource, record))
-                .transpose()
+        let updated = updated.and_then(|updated| match updated {
+            Ok(Some(record)) => {
+                named(core, user_id, resource, record).map(|record| Ok(Some(record)))
+            }
+            other => Ok(other),
         });
         return match updated {
-            Ok(Some(record)) => success(
+            Ok(Ok(Some(record))) => success(
                 FORTUNA_STATUS_OK,
                 project_payload(operation.response_schema, &record),
                 format!("{} updated successfully.", operation.area),
             ),
-            Ok(None) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(Ok(None)) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(Err(frozen)) => failure(FORTUNA_STATUS_CONFLICT, frozen),
             Err(_) => failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_REQUEST),
         };
     }
