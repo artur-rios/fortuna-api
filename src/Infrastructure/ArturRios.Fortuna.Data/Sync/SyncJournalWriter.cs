@@ -187,11 +187,36 @@ public sealed class SyncJournalWriter
         }
     }
 
+    /// <summary>The exchange rates' last sequence (the counter with no user), 0 before the first rate is journaled.</summary>
+    public Task<long> RateSequenceAsync(DbContext context, CancellationToken cancellationToken) =>
+        ScalarAsync(
+            context,
+            $"SELECT last_sequence FROM {Accounts} WHERE user_id IS NULL",
+            _ => { },
+            cancellationToken);
+
     /// <summary>The record's version: its journal row's sequence, 0 when it has none (never journaled).</summary>
-    public async Task<long> CurrentVersionAsync(
+    public Task<long> CurrentVersionAsync(
         DbContext context,
         long userId,
         Guid publicId,
+        CancellationToken cancellationToken) =>
+        ScalarAsync(
+            context,
+            $"SELECT max(sequence) FROM {Changes} WHERE user_id = @user AND public_id = @id",
+            command =>
+            {
+                Parameter(command, "user", userId, DbType.Int64);
+                Parameter(command, "id", publicId, DbType.Guid);
+            },
+            cancellationToken);
+
+    // One number read on the context's connection (opened for the read when closed), in its transaction if one is
+    // open; 0 when the statement finds nothing.
+    private static async Task<long> ScalarAsync(
+        DbContext context,
+        string sql,
+        Action<DbCommand> parameters,
         CancellationToken cancellationToken)
     {
         var database = context.Database;
@@ -203,14 +228,10 @@ public sealed class SyncJournalWriter
 
         try
         {
-            await using var command = Command(
-                context,
-                database.CurrentTransaction?.GetDbTransaction(),
-                $"SELECT max(sequence) FROM {Changes} WHERE user_id = @user AND public_id = @id");
-            Parameter(command, "user", userId, DbType.Int64);
-            Parameter(command, "id", publicId, DbType.Guid);
+            await using var command = Command(context, database.CurrentTransaction?.GetDbTransaction(), sql);
+            parameters(command);
 
-            return await command.ExecuteScalarAsync(cancellationToken) is long sequence ? sequence : 0;
+            return await command.ExecuteScalarAsync(cancellationToken) is long value ? value : 0;
         }
         finally
         {

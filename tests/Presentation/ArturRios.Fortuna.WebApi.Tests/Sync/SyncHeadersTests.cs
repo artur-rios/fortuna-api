@@ -254,6 +254,13 @@ public sealed class SyncHeadersTests : IAsyncLifetime
         await using var factory = Start(syncOn: true, versionsLimit: 3);
         using var client = await SignedAsync(factory);
         var (sourceId, targetId, moved) = await SeedReassignmentAsync(client, 4);
+        await using (var seed = CreateContext())
+        {
+            // The exchange rates' counter, which the range's cursor carries.
+            await seed.Database.ExecuteSqlRawAsync(
+                "INSERT INTO fortuna.sync_account (user_id, last_sequence, removed_through) VALUES (NULL, 37, 0) " +
+                "ON CONFLICT (user_id) DO UPDATE SET last_sequence = 37");
+        }
 
         using var response = await client.PostAsJsonAsync(
             $"/api/categories/{sourceId}/reassign", new { TargetCategoryId = targetId });
@@ -261,10 +268,14 @@ public sealed class SyncHeadersTests : IAsyncLifetime
         Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
         var root = JsonDocument.Parse(Header(response, SyncHeaders.Versions)).RootElement;
         Assert.False(root.TryGetProperty("versions", out _));
-        var after = root.GetProperty("range").GetProperty("after").GetInt64();
+        Assert.True(SyncCursor.TryDecode(root.GetProperty("range").GetProperty("after").GetString(), out var cursor));
+        var after = cursor.AccountSequence;
         var through = root.GetProperty("range").GetProperty("through").GetInt64();
         await using var context = CreateContext();
         var user = await context.SyncAccounts.SingleAsync(item => item.UserId != null);
+        var profile = await context.UserProfiles.SingleAsync(item => item.Id == user.UserId);
+        Assert.Equal(profile.PublicId, cursor.AccountId);
+        Assert.Equal(37, cursor.RateSequence);
         Assert.Equal(user.LastSequence, through);
         var rows = await context.SyncChanges
             .Where(item => item.UserId == user.UserId && item.Sequence > after && item.Sequence <= through)

@@ -1,5 +1,7 @@
 using System.Text;
 using System.Text.Json;
+using ArturRios.Fortuna.Data.Configuration;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Shared.Sync;
 
 namespace ArturRios.Fortuna.WebApi.Sync;
@@ -22,8 +24,10 @@ public static class SyncHeaders
     ///     nothing): <c>{"versions":{"&lt;id&gt;":&lt;version&gt;,…},"purged":["&lt;id&gt;",…]}</c> with sync on, and
     ///     the superseded ids when there are any. Past <see cref="SyncOptions.VersionsHeaderLimit" /> records (a bulk
     ///     write) the versions name the request's range of the account's journal instead,
-    ///     <c>{"range":{"after":A,"through":B}}</c>: the request held the account's counter, so its changes are the
-    ///     feed's rows after A up to B, which the device reads from the feed. The superseded ids are never capped. Idempotent: a second call writes the request's state again, so a caller
+    ///     <c>{"range":{"after":"&lt;cursor&gt;","through":B}}</c>: the request held the account's counter, so its
+    ///     changes are the feed's rows after the cursor's account sequence up to B, which the device reads from the
+    ///     feed. The cursor carries the rate sequence <see cref="PrepareAsync" /> read. The superseded ids are never
+    ///     capped. Idempotent: a second call writes the request's state again, so a caller
     ///     may apply them before the answer starts (a receipt) and the response's start applies them once more.
     /// </summary>
     public static void Apply(HttpResponse response, SyncRequest request, SyncOptions sync)
@@ -42,11 +46,9 @@ public static class SyncHeaders
 
         if (sync.Enabled)
         {
-            response.Headers[Versions] =
-                request.ChangeCount > sync.VersionsHeaderLimit &&
-                request.Range is { } range
-                    ? RangeValue(range)
-                    : VersionsValue(request);
+            response.Headers[Versions] = NamesRange(response, request, sync)
+                ? RangeValue(request)
+                : VersionsValue(request);
         }
 
         if (request.AssignedIds.Superseded.Count > 0)
@@ -75,12 +77,36 @@ public static class SyncHeaders
         writer.WriteEndObject();
     });
 
-    private static string RangeValue(SyncRange range) => Json(writer =>
+    /// <summary>
+    ///     Reads what the answer's headers need beyond the request's state, before <see cref="Apply" />: the exchange
+    ///     rates' sequence, for an answer that names its range only.
+    /// </summary>
+    public static async Task PrepareAsync(HttpContext context, SyncRequest request, SyncOptions sync)
+    {
+        if (!NamesRange(context.Response, request, sync) || request.RangeRateSequence is not null)
+        {
+            return;
+        }
+
+        var services = context.RequestServices;
+        request.RangeRateSequence = await services.GetRequiredService<SyncJournalWriter>()
+            .RateSequenceAsync(services.GetRequiredService<AppDbContext>(), CancellationToken.None);
+    }
+
+    // A successful answer with sync on that changed more records than the header lists, on an account it can name.
+    private static bool NamesRange(HttpResponse response, SyncRequest request, SyncOptions sync) =>
+        sync.Enabled &&
+        response.StatusCode is >= StatusCodes.Status200OK and < StatusCodes.Status300MultipleChoices &&
+        request.ChangeCount > sync.VersionsHeaderLimit &&
+        request is { Range: not null, AccountId: not null };
+
+    private static string RangeValue(SyncRequest request) => Json(writer =>
     {
         writer.WriteStartObject();
         writer.WriteStartObject("range");
-        writer.WriteNumber("after", range.After);
-        writer.WriteNumber("through", range.Through);
+        writer.WriteString("after",
+            new SyncCursor(request.AccountId!.Value, request.Range!.After, request.RangeRateSequence ?? 0).Encode());
+        writer.WriteNumber("through", request.Range.Through);
         writer.WriteEndObject();
         writer.WriteEndObject();
     });

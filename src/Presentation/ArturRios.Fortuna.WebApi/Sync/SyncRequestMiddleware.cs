@@ -72,11 +72,10 @@ public sealed class SyncRequestMiddleware(RequestDelegate next)
         }
 
         var response = context.Response;
-        response.OnStarting(() =>
+        response.OnStarting(async () =>
         {
+            await SyncHeaders.PrepareAsync(context, request, sync);
             SyncHeaders.Apply(response, request, sync);
-
-            return Task.CompletedTask;
         });
 
         await next(context);

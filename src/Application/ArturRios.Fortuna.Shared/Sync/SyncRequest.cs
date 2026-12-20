@@ -52,6 +52,12 @@ public sealed class SyncRequest
     /// <summary>The account sequences the writes took, null when they journaled nothing on the account.</summary>
     public SyncRange? Range { get; private set; }
 
+    /// <summary>
+    ///     The exchange rates' sequence when the answer was written, read only for an answer that names its range: the
+    ///     range's feed cursor carries it.
+    /// </summary>
+    public long? RangeRateSequence { get; set; }
+
     /// <summary>Notes that a batch of the account's journal rows took the sequences <paramref name="first" /> to <paramref name="last" />.</summary>
     public void Sequenced(long first, long last) => Range = new SyncRange(Range?.After ?? first - 1, last);
 

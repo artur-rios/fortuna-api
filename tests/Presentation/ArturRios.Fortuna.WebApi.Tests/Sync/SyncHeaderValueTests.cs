@@ -101,16 +101,32 @@ public sealed class SyncHeaderValueTests
         var request = Request();
         request.Recorded(Guid.NewGuid(), 7, SyncChangeKind.Upsert);
         request.Sequenced(5, 7);
+        request.AccountId = Device;
+        request.RangeRateSequence = 9;
         Assert.True(AssignedIds.TryParse($$"""{"counterparty:ACME":"{{Device:D}}"}""", out var ids));
         ids.Supersede("counterparty:ACME", Server);
         request.AssignedIds = ids;
 
         SyncHeaders.Apply(response, request, On with { VersionsHeaderLimit = 2 });
 
-        Assert.Equal("{\"range\":{\"after\":4,\"through\":7}}", response.Headers[SyncHeaders.Versions].ToString());
+        Assert.Equal(
+            $"{{\"range\":{{\"after\":\"{new SyncCursor(Device, 4, 9).Encode()}\",\"through\":7}}}}",
+            response.Headers[SyncHeaders.Versions].ToString());
         Assert.Equal(
             "{\"11111111-2222-3333-4444-55555555aaaa\":\"66666666-7777-8888-9999-00000000bbbb\"}",
             response.Headers[SyncHeaders.Superseded].ToString());
+    }
+
+    [UnitFact]
+    public void GivenMoreRecordsThanTheLimitButNoAccount_WhenApplied_ThenVersionsListsThem()
+    {
+        var response = Response(StatusCodes.Status200OK);
+        var request = Request();
+        request.Sequenced(5, 6);
+
+        SyncHeaders.Apply(response, request, On with { VersionsHeaderLimit = 1 });
+
+        Assert.StartsWith("{\"versions\":", response.Headers[SyncHeaders.Versions].ToString(), StringComparison.Ordinal);
     }
 
     [UnitFact]
