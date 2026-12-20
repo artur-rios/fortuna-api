@@ -33,14 +33,12 @@ public sealed class EfInvestmentValuationStore(AppDbContext context, ISyncReques
 
         var ids = AssignedIds.Of(syncRequests);
         if (await AssignedIdentifiers.FindExistingAsync<InvestmentValuation>(
-                context, ids, investment.UserId, cancellationToken) is { } repeated)
+                context,
+                ids,
+                investment.UserId,
+                cancellationToken,
+                belongs: item => item.InvestmentId == investment.Id) is { } repeated)
         {
-            if (repeated.InvestmentId != investment.Id)
-            {
-                // The id names the account's valuation of another investment: another record, not this one.
-                throw new AssignedIdTakenException(repeated.PublicId);
-            }
-
             // A repeat of the create (FR-SY-12): the valuation as it is; nothing is written.
             return await AnswerAsync(investment, repeated, replacedExisting: false, cancellationToken);
         }

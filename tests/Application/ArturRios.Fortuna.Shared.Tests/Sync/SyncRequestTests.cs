@@ -20,6 +20,34 @@ public sealed class SyncRequestTests
     }
 
     [UnitFact]
+    public void GivenRecordNotWritten_WhenObserved_ThenItsVersionIsNamed()
+    {
+        var request = new SyncRequest();
+        var id = Guid.NewGuid();
+
+        request.Observed(id, 7);
+
+        Assert.Equal(7, request.Versions[id]);
+        Assert.Null(request.Range);
+    }
+
+    [UnitFact]
+    public void GivenRecordedVersion_WhenObservedHigherOrLower_ThenTheLargerIsKept()
+    {
+        var request = new SyncRequest();
+        var lower = Guid.NewGuid();
+        var higher = Guid.NewGuid();
+        request.Recorded(lower, 9, SyncChangeKind.Upsert);
+        request.Recorded(higher, 3, SyncChangeKind.Upsert);
+
+        request.Observed(lower, 4);
+        request.Observed(higher, 8);
+
+        Assert.Equal(9, request.Versions[lower]);
+        Assert.Equal(8, request.Versions[higher]);
+    }
+
+    [UnitFact]
     public void GivenRecordPurged_WhenRecorded_ThenRemovedFromVersionsAndListedOnce()
     {
         var request = new SyncRequest();

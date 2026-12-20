@@ -195,6 +195,148 @@ public sealed partial class AssignedIdTests : IAsyncLifetime
     }
 
     [FunctionalFact]
+    public async Task GivenSyncOff_WhenSameIdAgain_ThenTheFirstIsAnswered()
+    {
+        await using var factory = Start(syncOn: false);
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var assigned = Guid.NewGuid();
+        var body = await BodyAsync(client, "/api/accounts");
+        using var first = await PostAsync(client, "/api/accounts", body(1), Header(SyncRoles.Id, assigned));
+        var rows = await CountAsync("/api/accounts");
+
+        using var repeat = await PostAsync(client, "/api/accounts", body(2), Header(SyncRoles.Id, assigned));
+
+        Assert.Equal(HttpStatusCode.Created, repeat.StatusCode);
+        var answered = Data(await repeat.Content.ReadAsStringAsync());
+        Assert.Equal(assigned, answered.GetProperty("id").GetGuid());
+        Assert.Equal("Account 1", answered.GetProperty("name").GetString());
+        Assert.Equal(rows, await CountAsync("/api/accounts"));
+        Assert.False(repeat.Headers.Contains(SyncHeaders.Versions));
+    }
+
+    [FunctionalFact]
+    public async Task GivenSyncOff_WhenDerivedRoleOfAnotherAccount_Then409IdTaken()
+    {
+        // Only the filter reads a role the route does not use: it finds the actor's account with sync off too.
+        await using var factory = Start(syncOn: false);
+        using var owner = await SignedAsync(factory, Guid.NewGuid());
+        var held = await CreatedIdAsync(owner, "/api/categories", new { Name = "Theirs" });
+        using var stranger = await SignedAsync(factory, Guid.NewGuid());
+        var body = await BodyAsync(stranger, "/api/accounts");
+        var rows = await CountAsync("/api/accounts");
+
+        using var response = await PostAsync(stranger, "/api/accounts", body(1), Header(SyncRoles.Outbound, held));
+
+        await AssertIdTakenAsync(response, held);
+        Assert.Equal(rows, await CountAsync("/api/accounts"));
+    }
+
+    [FunctionalFact]
+    public async Task GivenRepeatReachingTheStore_WhenAnswered_ThenVersionsNamesTheRecord()
+    {
+        // No replay id, so no receipt answers the repeat: the store does, and the answer names the record's version
+        // so the device settles its create instead of dropping it (FR-SY-14).
+        await using var factory = Start(syncOn: true);
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var assigned = Guid.NewGuid();
+        var body = await BodyAsync(client, "/api/accounts");
+        using var first = await PostAsync(client, "/api/accounts", body(1), Header(SyncRoles.Id, assigned));
+        var version = await VersionAsync(assigned);
+        Assert.True(version > 0);
+
+        using var repeat = await PostAsync(client, "/api/accounts", body(2), Header(SyncRoles.Id, assigned));
+
+        Assert.Equal(HttpStatusCode.Created, repeat.StatusCode);
+        Assert.Equal(version, Versions(repeat)[assigned]);
+        Assert.False(repeat.Headers.Contains(SyncHeaders.Superseded));
+        Assert.Equal(version, await VersionAsync(assigned));
+    }
+
+    [FunctionalFact]
+    public async Task GivenCounterpartyNameExists_WhenCreatedWithAssignedId_ThenSupersededToIt()
+    {
+        await using var factory = Start(syncOn: true);
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var existing = await CreatedIdAsync(client, "/api/counterparties", new { Name = "Acme" });
+        var version = await VersionAsync(existing);
+        var assigned = Guid.NewGuid();
+
+        using var response = await PostAsync(
+            client, "/api/counterparties", new { Name = " acme " }, Header(SyncRoles.Id, assigned));
+
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        Assert.Equal(existing, Data(await response.Content.ReadAsStringAsync()).GetProperty("id").GetGuid());
+        Assert.True(response.Headers.TryGetValues(SyncHeaders.Superseded, out var superseded));
+        var mapping = JsonDocument.Parse(superseded.Single()).RootElement;
+        Assert.Equal(existing, mapping.GetProperty(assigned.ToString("D")).GetGuid());
+        Assert.Single(mapping.EnumerateObject());
+        Assert.Equal(version, Versions(response)[existing]);
+        Assert.Equal(1, await CountAsync("/api/counterparties"));
+    }
+
+    [FunctionalFact]
+    public async Task GivenIdOfAValuationOfAnotherInvestment_WhenRecorded_Then409()
+    {
+        await using var factory = Start(syncOn: true);
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var first = await CreateInvestmentAsync(client);
+        var second = await CreatedIdAsync(client, "/api/investments", new
+        {
+            Instrument = "Bonds",
+            InvestmentType = InvestmentType.FixedIncome,
+            CurrencyCode = "BRL"
+        });
+        var assigned = Guid.NewGuid();
+        using var held = await PostAsync(client, $"/api/investments/{first}/valuations",
+            new { Value = 100m, ValuedOn = new DateOnly(2026, 9, 4) }, Header(SyncRoles.Id, assigned));
+        Assert.True(held.IsSuccessStatusCode, await held.Content.ReadAsStringAsync());
+
+        using var response = await PostAsync(client, $"/api/investments/{second}/valuations",
+            new { Value = 200m, ValuedOn = new DateOnly(2026, 9, 5) }, Header(SyncRoles.Id, assigned));
+
+        await AssertIdTakenAsync(response, assigned);
+        await using var context = CreateContext();
+        var valuation = await context.InvestmentValuations.SingleAsync();
+        Assert.Equal(assigned, valuation.PublicId);
+        Assert.Equal(100m, valuation.Value);
+    }
+
+    [FunctionalFact]
+    public async Task GivenIdOfAnAttachmentOfAnotherTransaction_WhenUploaded_Then409AndObjectDeleted()
+    {
+        var storage = new MemoryStorage();
+        await using var factory = Start(syncOn: true, services =>
+        {
+            services.RemoveAll<IAttachmentStore>();
+            services.AddSingleton<IAttachmentStore>(storage);
+        });
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var firstTransaction = await CreateExpenseAsync(client);
+        using var read = await client.GetAsync($"/api/transactions/{firstTransaction}");
+        var first = Data(await read.Content.ReadAsStringAsync());
+        var secondTransaction = await CreatedIdAsync(client, "/api/transactions", new
+        {
+            OccurredOn = new DateOnly(2026, 9, 5),
+            Amount = 20m,
+            Direction = TransactionDirection.Expense,
+            FinancialAccountId = first.GetProperty("financialAccountId").GetGuid(),
+            CategoryId = first.GetProperty("categoryId").GetGuid(),
+            Description = "Fuel"
+        });
+        var assigned = Guid.NewGuid();
+        using var held = await UploadAsync(client, firstTransaction, "first.pdf", Header(SyncRoles.Id, assigned));
+        Assert.Equal(HttpStatusCode.Created, held.StatusCode);
+        var kept = storage.Keys.Single();
+
+        using var response = await UploadAsync(client, secondTransaction, "second.pdf", Header(SyncRoles.Id, assigned));
+
+        await AssertIdTakenAsync(response, assigned);
+        await using var context = CreateContext();
+        Assert.Equal(assigned, (await context.Attachments.SingleAsync()).PublicId);
+        Assert.Equal([kept], storage.Keys);
+    }
+
+    [FunctionalFact]
     public async Task GivenAssignedId_WhenValuationRecorded_ThenTheValuationHasIt()
     {
         await using var factory = Start(syncOn: true);
@@ -484,6 +626,24 @@ public sealed partial class AssignedIdTests : IAsyncLifetime
         Assert.Equal(id, record.GetProperty("id").GetGuid());
 
         return record;
+    }
+
+    /// <summary>The answer's <c>Fortuna-Versions</c> list: id → version.</summary>
+    private static Dictionary<Guid, long> Versions(HttpResponseMessage response)
+    {
+        Assert.True(response.Headers.TryGetValues(SyncHeaders.Versions, out var values));
+
+        return JsonDocument.Parse(values.Single()).RootElement.GetProperty("versions").EnumerateObject()
+            .ToDictionary(item => Guid.Parse(item.Name), item => item.Value.GetInt64());
+    }
+
+    /// <summary>The record's journal sequence, 0 without a row (read here, not through the server's reader).</summary>
+    private async Task<long> VersionAsync(Guid id)
+    {
+        await using var context = CreateContext();
+
+        return await context.SyncChanges.Where(item => item.PublicId == id)
+            .Select(item => (long?)item.Sequence).SingleOrDefaultAsync() ?? 0;
     }
 
     /// <summary>The route's records in the database, every account's.</summary>

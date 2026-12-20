@@ -76,14 +76,12 @@ public sealed class EfAttachmentMetadataStore(AppDbContext context, ISyncRequest
 
         var ids = AssignedIds.Of(syncRequests);
         if (await AssignedIdentifiers.FindExistingAsync<Attachment>(
-                context, ids, transaction.UserId, cancellationToken) is { } repeated)
+                context,
+                ids,
+                transaction.UserId,
+                cancellationToken,
+                belongs: item => item.TransactionId == transaction.Id) is { } repeated)
         {
-            if (repeated.TransactionId != transaction.Id)
-            {
-                // The id names the account's attachment of another transaction: another record, not this one.
-                throw new AssignedIdTakenException(repeated.PublicId);
-            }
-
             // A repeated upload (FR-SY-12): the attachment as it is; the caller drops the object it just wrote.
             return new AttachmentMetadataResult(
                 AttachmentMetadataOutcome.Succeeded,

@@ -42,6 +42,10 @@ public sealed class EfCounterpartyStore(AppDbContext context, ISyncRequestAccess
             cancellationToken);
         if (existing is not null)
         {
+            // The name's counterparty is the server's own (a natural key): the assigned id is superseded to it.
+            await AssignedIdentifiers.SupersedeAsync(
+                context, ids, SyncRoles.Id, user.Id, existing.PublicId, cancellationToken);
+
             return new CounterpartyCreationResult(
                 Snapshot(existing),
                 Reused: true,
@@ -59,6 +63,11 @@ public sealed class EfCounterpartyStore(AppDbContext context, ISyncRequestAccess
         {
             context.Entry(counterparty).State = EntityState.Detached;
             existing = await FindLiveByNameAsync(user.Id, creation.Name, cancellationToken);
+            if (existing is not null)
+            {
+                await AssignedIdentifiers.SupersedeAsync(
+                    context, ids, SyncRoles.Id, user.Id, existing.PublicId, cancellationToken);
+            }
 
             return new CounterpartyCreationResult(
                 existing is null ? null : Snapshot(existing),

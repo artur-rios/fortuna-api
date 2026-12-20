@@ -79,6 +79,14 @@ public sealed class SyncRequest
     /// <summary>Whether the request's writes journaled <paramref name="publicId" /> (changed or removed it).</summary>
     public bool Wrote(Guid publicId) => versions.ContainsKey(publicId) || purged.ContainsKey(publicId);
 
+    /// <summary>
+    ///     Names a record the answer reports without the request having changed it (a create answered as already
+    ///     applied, a natural key's server record) at its current <paramref name="version" />; the larger of it and a
+    ///     version the request recorded is kept.
+    /// </summary>
+    public void Observed(Guid publicId, long version) =>
+        versions[publicId] = versions.TryGetValue(publicId, out var recorded) ? Math.Max(recorded, version) : version;
+
     public void Recorded(Guid publicId, long sequence, SyncChangeKind kind)
     {
         if (kind == SyncChangeKind.Purge)

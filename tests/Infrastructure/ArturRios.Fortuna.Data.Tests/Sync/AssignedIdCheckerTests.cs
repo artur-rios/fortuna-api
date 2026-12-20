@@ -114,6 +114,21 @@ public sealed class AssignedIdCheckerTests
     }
 
     [FunctionalFact]
+    public async Task GivenMainHeldByTheUsersRecordThatDoesNotBelong_WhenFound_ThenTaken()
+    {
+        await using var database = await SqliteTestDatabase.CreateAsync();
+        await using var context = database.CreateContext();
+        var data = await StoreTestData.SeedAsync(context);
+        var mine = data.Account(context, "Mine");
+        await context.SaveChangesAsync();
+
+        await Assert.ThrowsAsync<AssignedIdTakenException>(() =>
+            AssignedIdentifiers.FindExistingAsync<FinancialAccount>(
+                context, Ids(SyncRoles.Id, mine.PublicId), data.User.Id, CancellationToken.None,
+                belongs: _ => false));
+    }
+
+    [FunctionalFact]
     public async Task GivenMainHeldByAnotherAccount_WhenFound_ThenTaken()
     {
         await using var database = await SqliteTestDatabase.CreateAsync();
