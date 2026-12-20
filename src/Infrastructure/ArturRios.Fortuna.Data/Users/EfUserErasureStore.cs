@@ -5,6 +5,7 @@ using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Domain.Ingestion;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Shared.Attachments;
+using ArturRios.Fortuna.Shared.Exports;
 using ArturRios.Fortuna.Shared.Users;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -163,6 +164,14 @@ public sealed class EfUserErasureStore(
                 "User erasure {SubjectReference} left {Count} stored objects that could not be deleted",
                 subjectReference,
                 deletion.Orphaned.Count);
+        }
+
+        // Files an archive import stored before its process stopped are named by no record: they go by their prefix.
+        if (!await attachments.DeleteObjectsUnderAsync(ArchiveImportFiles.UserPrefix(userId), CancellationToken.None))
+        {
+            logger.LogWarning(
+                "User erasure {SubjectReference} could not delete the files its archive imports left",
+                subjectReference);
         }
 
         return new UserErasureResult(

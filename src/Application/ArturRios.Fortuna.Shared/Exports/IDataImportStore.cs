@@ -20,6 +20,22 @@ public static class PersonalDataImportJob
 
 public sealed record PersonalDataImportJobPayload(Guid ImportId);
 
+/// <summary>
+///     Where a restore stores an attachment's file: one key per import and attachment, so a later run of the same
+///     import, or an erasure, can find what a run the process stopped left behind.
+/// </summary>
+public static class ArchiveImportFiles
+{
+    /// <summary>The prefix of every file an archive import stored for the user.</summary>
+    public static string UserPrefix(Guid userPublicId) => $"attachments/{userPublicId:N}/import-";
+
+    /// <summary>The prefix of every file one archive import stored.</summary>
+    public static string ImportPrefix(Guid userPublicId, Guid importId) => $"{UserPrefix(userPublicId)}{importId:N}-";
+
+    public static string Key(Guid userPublicId, Guid importId, Guid attachmentPublicId) =>
+        $"{ImportPrefix(userPublicId, importId)}{attachmentPublicId:N}";
+}
+
 /// <summary>The importing account: its key, and whether it holds any record but its profile (FR-EX-17).</summary>
 public sealed record DataImportOwner(long UserId, Guid UserPublicId, bool HoldsRecords);
 

@@ -12,17 +12,23 @@ public enum ArchiveImportMode
 
 /// <summary>
 ///     The outcome of a restore: the records restored per part, or the reason it was refused or failed, which names
-///     the part or file at fault. A restore that did not succeed left the account as it was.
+///     the part or file at fault. A restore that did not succeed left the account as it was. One that failed because
+///     the attachment store refused a file (<see cref="StorageFailed" />) says nothing about the archive: it may be
+///     run again once the store is back.
 /// </summary>
 public sealed record ArchiveRestoreResult(
     bool Succeeded,
     string? Reason,
-    IReadOnlyDictionary<string, int> Counts)
+    IReadOnlyDictionary<string, int> Counts,
+    bool StorageFailed = false)
 {
     public static ArchiveRestoreResult Restored(IReadOnlyDictionary<string, int> counts) => new(true, null, counts);
 
     public static ArchiveRestoreResult Refused(string reason) =>
         new(false, reason, new Dictionary<string, int>(StringComparer.Ordinal));
+
+    public static ArchiveRestoreResult StorageFailure(string reason) =>
+        new(false, reason, new Dictionary<string, int>(StringComparer.Ordinal), StorageFailed: true);
 }
 
 /// <summary>Restores a personal-data archive (docs/archive-format.md) into a user's account, all or nothing.</summary>

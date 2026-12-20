@@ -78,6 +78,12 @@ public interface IAttachmentLifecycleStore
     Task<AttachmentObjectDeletion> DeleteObjectsAsync(
         IReadOnlyCollection<string> storageKeys,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Deletes every stored object under <paramref name="prefix" />, after a committed deletion of the records that
+    /// could name them. A failure leaves them behind instead of failing the deletion: answers whether they went.
+    /// </summary>
+    Task<bool> DeleteObjectsUnderAsync(string prefix, CancellationToken cancellationToken);
 }
 
 public sealed record AttachmentRemoval(

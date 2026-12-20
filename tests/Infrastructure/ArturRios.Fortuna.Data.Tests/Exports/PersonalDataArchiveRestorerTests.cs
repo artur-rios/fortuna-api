@@ -1,8 +1,11 @@
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json.Nodes;
+using ArturRios.Fortuna.Data.Attachments;
+using ArturRios.Fortuna.Data.Billing;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Exports;
+using ArturRios.Fortuna.Data.Users;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Currencies;
 using ArturRios.Fortuna.Domain.Users;
@@ -137,11 +140,60 @@ public sealed class PersonalDataArchiveRestorerTests : IAsyncLifetime
         var result = await RestoreAsync(await FixtureAsync(), ArchiveImportMode.Empty, store);
 
         Assert.False(result.Succeeded);
+        Assert.True(result.StorageFailed);
         Assert.StartsWith("attachments: ", result.Reason, StringComparison.Ordinal);
         Assert.Equal(2, store.Writes);
         Assert.NotEmpty(objects.Deleted);
         Assert.Empty(objects.Keys);
         await AssertNothingWrittenAsync();
+    }
+
+    [FunctionalFact]
+    public async Task GivenRestoreKilledAfterItsFirstFile_WhenRerunIsRefusedAccountNotEmpty_ThenNoImportedFileRemains()
+    {
+        var fixture = await FixtureAsync();
+        var importId = Guid.NewGuid();
+        await KillRestoreAfterFirstFileAsync(fixture, importId);
+        Assert.NotEmpty(ImportedKeys());
+        await AddTagAsync("added meanwhile");
+
+        var result = await RestoreAsync(fixture, ArchiveImportMode.Empty, importId: importId);
+
+        Assert.Equal(ArchiveImportMessages.AccountNotEmpty, result.Reason);
+        Assert.Empty(ImportedKeys());
+    }
+
+    [FunctionalFact]
+    public async Task GivenRestoreKilledAfterItsFirstFile_WhenTheAccountIsErasedBeforeAnyRerun_ThenNoImportedFileRemains()
+    {
+        await KillRestoreAfterFirstFileAsync(await FixtureAsync(), Guid.NewGuid());
+        Assert.NotEmpty(ImportedKeys());
+
+        await using var context = CreateContext();
+        var erasure = await new EfUserErasureStore(
+                context,
+                new EfAttachmentLifecycleStore(context, objects),
+                NullLogger<EfUserErasureStore>.Instance)
+            .EraseAsync(userPublicId, Now, CancellationToken.None);
+
+        Assert.NotNull(erasure);
+        Assert.Empty(ImportedKeys());
+    }
+
+    [FunctionalFact]
+    public async Task GivenRestoreKilledAfterItsFirstFile_WhenTheServerDataIsPurgedBeforeAnyRerun_ThenNoImportedFileRemains()
+    {
+        await KillRestoreAfterFirstFileAsync(await FixtureAsync(), Guid.NewGuid());
+        Assert.NotEmpty(ImportedKeys());
+
+        await using var context = CreateContext();
+        await new EfUserDataPurge(
+                context,
+                new EfAttachmentLifecycleStore(context, objects),
+                NullLogger<EfUserDataPurge>.Instance)
+            .PurgeAsync(userId, Now, CancellationToken.None);
+
+        Assert.Empty(ImportedKeys());
     }
 
     [FunctionalFact]
@@ -612,6 +664,19 @@ public sealed class PersonalDataArchiveRestorerTests : IAsyncLifetime
         return await restorer.RestoreAsync(user, importId, new MemoryStream(archive), mode, cancellationToken);
     }
 
+    // The process dies after the first file is stored: the transaction is gone and nothing ran to delete the file.
+    private async Task KillRestoreAfterFirstFileAsync(byte[] archive, Guid importId)
+    {
+        var killing = new KilledAfterFirstWriteStore(objects);
+
+        await Assert.ThrowsAsync<ProcessKilledException>(() =>
+            RestoreAsync(archive, ArchiveImportMode.Empty, killing, importId: importId));
+    }
+
+    private string[] ImportedKeys() =>
+        objects.Keys.Where(key => key.StartsWith(ArchiveImportFiles.UserPrefix(userPublicId), StringComparison.Ordinal))
+            .ToArray();
+
     private async Task<(long Id, Guid PublicId)> AddUserAsync(string name)
     {
         await using var context = CreateContext();
@@ -772,6 +837,45 @@ public sealed class PersonalDataArchiveRestorerTests : IAsyncLifetime
         public Task DeleteAsync(string key, CancellationToken cancellationToken) =>
             inner.DeleteAsync(key, cancellationToken);
 
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken) =>
+            inner.DeleteByPrefixAsync(prefix, cancellationToken);
+
+        public Task<bool> IsHealthyAsync(CancellationToken cancellationToken) => Task.FromResult(true);
+
+        public Task<bool> IsReachableAsync(CancellationToken cancellationToken) => Task.FromResult(true);
+    }
+
+    // An abrupt stop: the restorer turns a storage failure into a refusal, but lets a cancellation through.
+    private sealed class ProcessKilledException() : OperationCanceledException("The process was killed.");
+
+    /// <summary>
+    ///     A store that keeps the first file and then dies with the process: the second write never returns and no
+    ///     delete reaches the store, so the first file stays behind as a killed host leaves it.
+    /// </summary>
+    private sealed class KilledAfterFirstWriteStore(RecordingAttachmentStore inner) : IAttachmentStore
+    {
+        private bool killed;
+
+        public async Task WriteAsync(string key, Stream content, CancellationToken cancellationToken)
+        {
+            if (killed)
+            {
+                throw new ProcessKilledException();
+            }
+
+            await inner.WriteAsync(key, content, cancellationToken);
+            killed = true;
+        }
+
+        public Task<AttachmentReadResult> OpenReadAsync(string key, CancellationToken cancellationToken) =>
+            inner.OpenReadAsync(key, cancellationToken);
+
+        public Task DeleteAsync(string key, CancellationToken cancellationToken) =>
+            killed ? throw new ProcessKilledException() : inner.DeleteAsync(key, cancellationToken);
+
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken) =>
+            killed ? throw new ProcessKilledException() : inner.DeleteByPrefixAsync(prefix, cancellationToken);
+
         public Task<bool> IsHealthyAsync(CancellationToken cancellationToken) => Task.FromResult(true);
 
         public Task<bool> IsReachableAsync(CancellationToken cancellationToken) => Task.FromResult(true);
@@ -797,6 +901,9 @@ public sealed class PersonalDataArchiveRestorerTests : IAsyncLifetime
 
         public Task DeleteAsync(string key, CancellationToken cancellationToken) =>
             inner.DeleteAsync(key, cancellationToken);
+
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken) =>
+            inner.DeleteByPrefixAsync(prefix, cancellationToken);
 
         public Task<bool> IsHealthyAsync(CancellationToken cancellationToken) => Task.FromResult(true);
 
@@ -880,6 +987,18 @@ public sealed class ArchiveRestoreConflictTests
         Assert.False(EfPersonalDataArchiveRestorer.IsTransient(Postgres("23505", "ix_tag_public_id")));
         Assert.False(EfPersonalDataArchiveRestorer.IsTransient(Postgres("23514", "ck_tag_deletion_state")));
         Assert.False(EfPersonalDataArchiveRestorer.IsTransient(new DbUpdateException("other")));
+    }
+
+    [UnitFact]
+    public void GivenALostConnection_WhenClassified_ThenItIsAConnectionFailureAndNotARuleBroken()
+    {
+        Assert.True(EfPersonalDataArchiveRestorer.IsConnectionFailure(
+            new DbUpdateException("failed", new Npgsql.NpgsqlException("Exception while reading from stream",
+                new IOException("reset")))));
+        Assert.True(EfPersonalDataArchiveRestorer.IsConnectionFailure(Postgres("57P01", null)));
+        Assert.False(EfPersonalDataArchiveRestorer.IsConnectionFailure(Postgres("40001", null)));
+        Assert.False(EfPersonalDataArchiveRestorer.IsConnectionFailure(Postgres("23505", "ix_tag_public_id")));
+        Assert.False(EfPersonalDataArchiveRestorer.IsConnectionFailure(new DbUpdateException("other")));
     }
 
     private static DbUpdateException Postgres(string state, string? constraint) =>

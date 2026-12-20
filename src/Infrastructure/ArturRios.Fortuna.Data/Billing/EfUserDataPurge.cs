@@ -5,6 +5,7 @@ using ArturRios.Fortuna.Domain.Auditing;
 using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Billing;
+using ArturRios.Fortuna.Shared.Exports;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -56,6 +57,7 @@ public sealed class EfUserDataPurge(
     {
         string[] objectKeys;
         Guid subjectReference;
+        Guid userPublicId;
         await using (var transaction = await context.Database.BeginTransactionAsync(
                          IsolationLevel.Serializable,
                          cancellationToken))
@@ -76,6 +78,7 @@ public sealed class EfUserDataPurge(
             }
 
             subjectReference = auditSubject.SubjectReference;
+            userPublicId = user.PublicId;
 
             // A connection still live (its removal at Pluggy failed to be queued) is queued now, before its row goes.
             await EfBillingConnectionStore.RevokeLiveConnectionsAsync(context, userId, now, cancellationToken);
@@ -109,6 +112,16 @@ public sealed class EfUserDataPurge(
                 "Deleting the server data of {SubjectReference} left {Count} stored objects that could not be deleted",
                 subjectReference,
                 deletion.Orphaned.Count);
+        }
+
+        // Files an archive import stored before its process stopped are named by no record: they go by their prefix.
+        if (!await attachments.DeleteObjectsUnderAsync(
+                ArchiveImportFiles.UserPrefix(userPublicId),
+                CancellationToken.None))
+        {
+            logger.LogWarning(
+                "Deleting the server data of {SubjectReference} could not delete the files its archive imports left",
+                subjectReference);
         }
 
         return true;

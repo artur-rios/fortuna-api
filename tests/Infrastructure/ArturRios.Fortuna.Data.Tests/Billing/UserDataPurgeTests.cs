@@ -399,6 +399,16 @@ public sealed class UserDataPurgeTests
             return Task.CompletedTask;
         }
 
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken)
+        {
+            foreach (var key in objects.Keys.Where(key => key.StartsWith(prefix, StringComparison.Ordinal)).ToArray())
+            {
+                objects.Remove(key);
+            }
+
+            return Task.CompletedTask;
+        }
+
         public Task<bool> IsReachableAsync(CancellationToken cancellationToken) => Task.FromResult(true);
 
         public Task<bool> IsHealthyAsync(CancellationToken cancellationToken) => Task.FromResult(true);

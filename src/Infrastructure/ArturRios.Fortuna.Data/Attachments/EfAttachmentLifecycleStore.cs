@@ -151,6 +151,20 @@ public sealed class EfAttachmentLifecycleStore(
         return new AttachmentObjectDeletion(storageKeys.Count - orphaned.Count, orphaned);
     }
 
+    public async Task<bool> DeleteObjectsUnderAsync(string prefix, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await storage.DeleteByPrefixAsync(prefix, cancellationToken);
+
+            return true;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
     private Task<Attachment?> FindOwnedAsync(
         Guid userId,
         Guid attachmentId,

@@ -831,6 +831,16 @@ public sealed class DataImportEndpointsTests : IAsyncLifetime
             return Task.CompletedTask;
         }
 
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken)
+        {
+            foreach (var key in Keys(prefix))
+            {
+                values.TryRemove(key, out _);
+            }
+
+            return Task.CompletedTask;
+        }
+
         public Task<bool> IsHealthyAsync(CancellationToken cancellationToken) => Task.FromResult(true);
 
         public Task<bool> IsReachableAsync(CancellationToken cancellationToken) => Task.FromResult(true);

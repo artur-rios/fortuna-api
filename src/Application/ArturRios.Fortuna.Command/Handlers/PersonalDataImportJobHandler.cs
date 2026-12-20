@@ -14,7 +14,9 @@ namespace ArturRios.Fortuna.Command.Handlers;
 ///     Runs an archive import (UC-92): claims it exclusively, checks the archive's attachments against the plan's
 ///     allowance (FR-BL-14), restores it all or nothing (<see cref="IPersonalDataArchiveRestorer" />), records the
 ///     outcome and deletes the uploaded archive. A run the process stopped is claimed again and starts over; a
-///     serialization failure or deadlock is retried a bounded number of times.
+///     serialization failure or deadlock is retried a bounded number of times. A store that cannot be reached or a
+///     lost database connection leaves the import running and asks for the job to be retried
+///     (<see cref="BackgroundJobRetryException" />): each retry is a claim, so <see cref="MaximumClaims" /> bounds them.
 /// </summary>
 public sealed class PersonalDataImportJobHandler(
     IDataImportStore imports,
@@ -47,7 +49,17 @@ public sealed class PersonalDataImportJobHandler(
             return ProcessOutput.New.WithError(BackgroundJobMessages.PayloadInvalid);
         }
 
-        await using var claim = await imports.ClaimAsync(job.ImportId, timeProvider.GetUtcNow(), cancellationToken);
+        DataImportClaim claim;
+        try
+        {
+            claim = await imports.ClaimAsync(job.ImportId, timeProvider.GetUtcNow(), cancellationToken);
+        }
+        catch (Exception exception) when (IsConnectionFailure(exception) && !cancellationToken.IsCancellationRequested)
+        {
+            throw Retry(job.ImportId, "claiming it lost the database connection", exception);
+        }
+
+        await using var held = claim;
         switch (claim.Outcome)
         {
             case DataImportClaimOutcome.NotFound:
@@ -83,6 +95,15 @@ public sealed class PersonalDataImportJobHandler(
             // again from its stored archive.
             throw;
         }
+        catch (BackgroundJobRetryException)
+        {
+            // The import stays running with its stored archive; the next claim runs it again.
+            throw;
+        }
+        catch (Exception exception) when (IsConnectionFailure(exception) && !cancellationToken.IsCancellationRequested)
+        {
+            throw Retry(work.ImportId, "the restore lost the database connection", exception);
+        }
         catch (Exception exception)
         {
             logger.LogError(exception, "Archive import {ImportId} failed", work.ImportId);
@@ -95,21 +116,41 @@ public sealed class PersonalDataImportJobHandler(
 
     /// <summary>
     ///     An import claimed more often than <see cref="MaximumClaims" /> is not restored again, but the last run may
-    ///     have committed before it stopped: its commit marker completes the import instead of failing it.
+    ///     have committed before it stopped: its commit marker completes the import instead of failing it. Otherwise
+    ///     the files its stopped runs stored, which no record names, are deleted before it fails.
     /// </summary>
-    private async Task<ImportOutcome> InterruptedAsync(DataImportWorkItem work, CancellationToken cancellationToken) =>
-        await imports.IsRestoredAsync(work.ImportId, cancellationToken)
-            ? ImportOutcome.Completed(null)
-            : ImportOutcome.Failed(ArchiveImportMessages.ImportInterrupted);
+    private async Task<ImportOutcome> InterruptedAsync(DataImportWorkItem work, CancellationToken cancellationToken)
+    {
+        if (await imports.IsRestoredAsync(work.ImportId, cancellationToken))
+        {
+            return ImportOutcome.Completed(null);
+        }
+
+        var prefix = ArchiveImportFiles.ImportPrefix(work.UserPublicId, work.ImportId);
+        try
+        {
+            await storage.DeleteByPrefixAsync(prefix, CancellationToken.None);
+        }
+        catch (Exception exception)
+        {
+            // Best effort: an erasure or the deletion of the account's data removes them later.
+            logger.LogWarning(exception, "Could not delete the files under {Prefix} of an interrupted import", prefix);
+        }
+
+        return ImportOutcome.Failed(ArchiveImportMessages.ImportInterrupted);
+    }
 
     private async Task<ImportOutcome> RunAsync(DataImportWorkItem work, CancellationToken cancellationToken)
     {
         var read = await storage.OpenReadAsync(work.StorageKey, cancellationToken);
+        if (read.Status == AttachmentReadStatus.NotFound)
+        {
+            return ImportOutcome.Failed(ArchiveImportMessages.ArchiveMissing);
+        }
+
         if (!read.IsFound)
         {
-            return ImportOutcome.Failed(read.Status == AttachmentReadStatus.NotFound
-                ? ArchiveImportMessages.ArchiveMissing
-                : ArchiveImportMessages.StorageUnavailable);
+            throw Retry(work.ImportId, "its stored archive could not be read");
         }
 
         await using var archive = await SeekableAsync(read.Content, cancellationToken);
@@ -146,6 +187,11 @@ public sealed class PersonalDataImportJobHandler(
             if (result.Succeeded)
             {
                 return ImportOutcome.Completed(result.Counts);
+            }
+
+            if (result.StorageFailed)
+            {
+                throw Retry(work.ImportId, $"the store refused a file ({result.Reason})");
             }
 
             // A run committed the restore and stopped before it recorded so: the import is done, its counts unknown.
@@ -262,6 +308,28 @@ public sealed class PersonalDataImportJobHandler(
         }
 
         return false;
+    }
+
+    // A lost connection (Npgsql marks it transient), not the serialization failure or deadlock the restore retries.
+    private static bool IsConnectionFailure(Exception exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is DbException { IsTransient: true } failure &&
+                (failure.SqlState is null || !TransientStates.Contains(failure.SqlState)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private BackgroundJobRetryException Retry(Guid importId, string cause, Exception? exception = null)
+    {
+        logger.LogWarning(exception, "Archive import {ImportId} will be retried: {Cause}", importId, cause);
+
+        return new BackgroundJobRetryException($"Archive import {importId} will be retried: {cause}.", exception);
     }
 
     private async Task TryDeleteAsync(string storageKey)

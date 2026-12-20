@@ -103,6 +103,35 @@ public sealed class FilesystemAttachmentStore : IAttachmentStore
         return Task.CompletedTask;
     }
 
+    public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(prefix) || prefix.StartsWith('/') || prefix.Contains("..", StringComparison.Ordinal))
+        {
+            throw new ArgumentException("A key prefix must be a safe relative key.", nameof(prefix));
+        }
+
+        // Keys are paths: the folder the prefix names is listed, and its files whose key starts with it deleted.
+        var slash = prefix.LastIndexOf('/');
+        var folder = slash < 0 ? root : Resolve(prefix[..slash]);
+        if (!Directory.Exists(folder))
+        {
+            return Task.CompletedTask;
+        }
+
+        foreach (var path in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).ToList())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var key = Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/');
+            if (key.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                File.Delete(path);
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
     public async Task<bool> IsHealthyAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

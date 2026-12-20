@@ -299,6 +299,16 @@ public sealed class PersonalDataExportEndpointsTests : IAsyncLifetime
 
             return Task.CompletedTask;
         }
+
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken)
+        {
+            foreach (var key in values.Keys.Where(key => key.StartsWith(prefix, StringComparison.Ordinal)).ToArray())
+            {
+                values.Remove(key);
+            }
+
+            return Task.CompletedTask;
+        }
         public Task<bool> IsReachableAsync(CancellationToken cancellationToken) => Task.FromResult(true);
 
         public Task<bool> IsHealthyAsync(CancellationToken cancellationToken) => Task.FromResult(true);

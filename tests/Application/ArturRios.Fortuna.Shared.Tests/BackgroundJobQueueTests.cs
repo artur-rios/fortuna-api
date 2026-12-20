@@ -112,6 +112,21 @@ public sealed class BackgroundJobProcessorTests
     }
 
     [UnitFact]
+    public async Task GivenHandlerAsksForARetry_WhenProcessed_ThenJobIsRequeuedNotFailedAndTheRetryPropagates()
+    {
+        var job = BackgroundJob.Create("import", "{}", "request", null, DateTimeOffset.UtcNow);
+        var store = new StubStore(job);
+        var processor = Processor(store, new StubHandler(new BackgroundJobRetryException("storage is down")));
+
+        await Assert.ThrowsAsync<BackgroundJobRetryException>(() =>
+            processor.ProcessAsync(job.Id, CancellationToken.None));
+
+        Assert.Equal(BackgroundJobState.Pending, job.State);
+        Assert.Null(job.FailureReason);
+        Assert.Equal(2, store.SaveCount);
+    }
+
+    [UnitFact]
     public async Task GivenHandlerReturnsErrors_WhenProcessed_ThenJobFailsWithJoinedErrors()
     {
         var job = BackgroundJob.Create("import", "{}", "request", null, DateTimeOffset.UtcNow);

@@ -88,7 +88,7 @@ public sealed partial class EfPersonalDataArchiveRestorer(
 
     /// <summary>The key a restored attachment's file is stored under: one per import and attachment.</summary>
     internal static string StorageKey(Guid userPublicId, Guid importId, Guid attachmentPublicId) =>
-        $"attachments/{userPublicId:N}/import-{importId:N}-{attachmentPublicId:N}";
+        ArchiveImportFiles.Key(userPublicId, importId, attachmentPublicId);
 
     // ----- Reading and checking: nothing is written until the whole archive has passed. -----
 
@@ -570,6 +570,10 @@ public sealed partial class EfPersonalDataArchiveRestorer(
                 return await AbandonAsync(ArchiveImportMessages.ImportAlreadyRestored, written);
             }
 
+            // A run of this import that the process stopped may have stored files. They go now, before any refusal
+            // below, so a rerun that is refused (the account filled meanwhile) does not leave them for good.
+            await DeleteObjectsAsync(keys, "stopped-import");
+
             if (mode == ArchiveImportMode.Empty && await HoldsRecordsAsync(context, userId, cancellationToken))
             {
                 return await AbandonAsync(ArchiveImportMessages.AccountNotEmpty, written);
@@ -587,9 +591,6 @@ public sealed partial class EfPersonalDataArchiveRestorer(
             {
                 return await AbandonAsync(ArchiveImportMessages.ArchiveCollides, written);
             }
-
-            // A run of this import that the process stopped may have stored files: they go before this run writes.
-            await DeleteObjectsAsync(keys, "stopped-import");
 
             var entities = new Dictionary<(Type Type, object Key), object>();
             var deferred = new List<(EntityEntry Entry, PlannedReference Reference)>();
@@ -663,7 +664,14 @@ public sealed partial class EfPersonalDataArchiveRestorer(
         {
             return await AbandonAsync(refusal.Reason, written);
         }
-        catch (DbUpdateException exception) when (!IsTransient(exception))
+        catch (StoreFailedException failure)
+        {
+            // The store, not the archive, failed: the caller may run the import again once it is back.
+            await AbandonAsync(failure.Message, written);
+
+            return ArchiveRestoreResult.StorageFailure(failure.Message);
+        }
+        catch (DbUpdateException exception) when (!IsTransient(exception) && !IsConnectionFailure(exception))
         {
             logger.LogWarning(exception, "Restoring the archive part {Part} failed", currentPart);
 
@@ -806,7 +814,7 @@ public sealed partial class EfPersonalDataArchiveRestorer(
             }
 
             logger.LogWarning(exception, "Storing the restored attachment {Path} failed", record.ArchivePath);
-            throw Refusal(ArchiveImportMessages.AttachmentNotStored, record.ArchivePath);
+            throw new StoreFailedException(Format(ArchiveImportMessages.AttachmentNotStored, record.ArchivePath));
         }
 
         if (content.BytesRead != size)
@@ -941,6 +949,24 @@ public sealed partial class EfPersonalDataArchiveRestorer(
         {
             SqlState: PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected
         };
+
+    // A lost connection says nothing about the archive either: the error is rethrown for the caller to run it again.
+    internal static bool IsConnectionFailure(Exception exception)
+    {
+        for (var current = exception.InnerException; current is not null; current = current.InnerException)
+        {
+            if (current is DbException { IsTransient: true } failure &&
+                failure.SqlState is not (PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>The attachment store refused a file: the store failed, not the archive.</summary>
+    private sealed class StoreFailedException(string reason) : Exception(reason);
 
     // A unique public-id index refused the row: another account took the identifier meanwhile (a concurrent
     // restore of the same archive). PostgreSQL names the index; SQLite names the column.

@@ -50,6 +50,52 @@ public sealed class FilesystemAttachmentStoreTests : IDisposable
     }
 
     [UnitFact]
+    public async Task GivenObjectsUnderAPrefix_WhenDeletedByPrefix_ThenOnlyThoseAreDeleted()
+    {
+        var store = new FilesystemAttachmentStore(root);
+        string[] matching = ["attachments/u1/import-a1-x", "attachments/u1/import-a1-y"];
+        string[] kept = ["attachments/u1/import-b2-x", "attachments/u1/receipt", "attachments/u2/import-a1-x"];
+        foreach (var key in matching.Concat(kept))
+        {
+            await using var content = new MemoryStream([1, 2, 3]);
+            await store.WriteAsync(key, content, CancellationToken.None);
+        }
+
+        await store.DeleteByPrefixAsync("attachments/u1/import-a1-", CancellationToken.None);
+
+        foreach (var key in matching)
+        {
+            Assert.False((await store.OpenReadAsync(key, CancellationToken.None)).IsFound, key);
+        }
+
+        foreach (var key in kept)
+        {
+            var result = await store.OpenReadAsync(key, CancellationToken.None);
+            Assert.True(result.IsFound, key);
+            await result.Content.DisposeAsync();
+        }
+    }
+
+    [UnitFact]
+    public async Task GivenPrefixOfAFolderThatDoesNotExist_WhenDeletedByPrefix_ThenDeletionSucceeds()
+    {
+        var store = new FilesystemAttachmentStore(root);
+
+        await store.DeleteByPrefixAsync("attachments/nobody/import-", CancellationToken.None);
+
+        Assert.False(Directory.Exists(Path.Combine(root, "attachments", "nobody")));
+    }
+
+    [UnitFact]
+    public async Task GivenPrefixThatLeavesTheRoot_WhenDeletedByPrefix_ThenInputIsRejected()
+    {
+        var store = new FilesystemAttachmentStore(root);
+
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            store.DeleteByPrefixAsync("../other/import-", CancellationToken.None));
+    }
+
+    [UnitFact]
     public async Task GivenMissingDirectory_WhenDeleted_ThenDeletionSucceeds()
     {
         var store = new FilesystemAttachmentStore(root);

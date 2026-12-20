@@ -19,6 +19,7 @@ public sealed class PersonalDataImportJobHandlerTests
     private const string Key = "imports/archives/user/import.zip";
     private const long Gibibyte = 1_073_741_824;
     private static readonly Guid ImportId = Guid.Parse("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee");
+    private static readonly Guid UserPublicId = Guid.Parse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-20T12:00:00Z");
     private static readonly TimeSpan Retention = TimeSpan.FromHours(24);
 
@@ -122,6 +123,96 @@ public sealed class PersonalDataImportJobHandlerTests
         Assert.Equal(0, world.Restorer.Calls);
         Assert.Equal(ArchiveImportMessages.ImportInterrupted, world.Imports.FailedReason);
         Assert.False(world.Storage.Contains(Key));
+    }
+
+    [UnitFact]
+    public async Task GivenInterruptedTooOften_WhenClaimedAgain_ThenTheFilesItsRunsStoredAreDeleted()
+    {
+        var world = new World { Attempt = PersonalDataImportJobHandler.MaximumClaims + 1 };
+        var stored = ArchiveImportFiles.Key(UserPublicId, ImportId, Guid.NewGuid());
+        var otherImport = ArchiveImportFiles.Key(UserPublicId, Guid.NewGuid(), Guid.NewGuid());
+        var otherUser = ArchiveImportFiles.Key(Guid.NewGuid(), ImportId, Guid.NewGuid());
+        foreach (var key in new[] { stored, otherImport, otherUser })
+        {
+            world.Storage.Put(key, [1]);
+        }
+
+        await world.RunAsync();
+
+        Assert.Equal(ArchiveImportMessages.ImportInterrupted, world.Imports.FailedReason);
+        Assert.False(world.Storage.Contains(stored));
+        Assert.True(world.Storage.Contains(otherImport));
+        Assert.True(world.Storage.Contains(otherUser));
+    }
+
+    [UnitFact]
+    public async Task GivenInterruptedTooOftenAfterItsRestoreCommitted_WhenClaimedAgain_ThenItsFilesAreKept()
+    {
+        var world = new World { Attempt = PersonalDataImportJobHandler.MaximumClaims + 1 };
+        world.Imports.Restored = true;
+        var stored = ArchiveImportFiles.Key(UserPublicId, ImportId, Guid.NewGuid());
+        world.Storage.Put(stored, [1]);
+
+        await world.RunAsync();
+
+        Assert.True(world.Imports.CompletedCalled);
+        Assert.True(world.Storage.Contains(stored));
+    }
+
+    [UnitFact]
+    public async Task GivenStorageUnavailableAtStart_WhenJobRuns_ThenARetryIsAskedAndTheImportIsLeftRunning()
+    {
+        var world = new World();
+        world.Storage.Unavailable = true;
+
+        await Assert.ThrowsAsync<BackgroundJobRetryException>(() => world.RunAsync());
+
+        Assert.Null(world.Imports.FailedReason);
+        Assert.False(world.Imports.CompletedCalled);
+        Assert.Equal(0, world.Restorer.Calls);
+        world.Storage.Unavailable = false;
+        Assert.True(world.Storage.Contains(Key));
+    }
+
+    [UnitFact]
+    public async Task GivenStorageFailureWhileTheRestoreStoresFiles_WhenJobRuns_ThenARetryIsAskedAndTheArchiveKept()
+    {
+        var world = new World();
+        world.Restorer.Result = ArchiveRestoreResult.StorageFailure("attachments: a file could not be stored.");
+
+        await Assert.ThrowsAsync<BackgroundJobRetryException>(() => world.RunAsync());
+
+        Assert.Null(world.Imports.FailedReason);
+        Assert.False(world.Imports.CompletedCalled);
+        Assert.True(world.Storage.Contains(Key));
+    }
+
+    [UnitFact]
+    public async Task GivenConnectionLostDuringTheRestore_WhenJobRuns_ThenARetryIsAskedAndTheArchiveKept()
+    {
+        var world = new World();
+        world.Restorer.Throw = new DbUpdateException("The restore was abandoned.", new ConnectionLostException());
+
+        var retry = await Assert.ThrowsAsync<BackgroundJobRetryException>(() => world.RunAsync());
+
+        Assert.IsType<DbUpdateException>(retry.InnerException);
+        Assert.Equal(1, world.Restorer.Calls);
+        Assert.Null(world.Imports.FailedReason);
+        Assert.False(world.Imports.CompletedCalled);
+        Assert.True(world.Storage.Contains(Key));
+    }
+
+    [UnitFact]
+    public async Task GivenConnectionLostWhileClaiming_WhenJobRuns_ThenARetryIsAsked()
+    {
+        var world = new World();
+        world.Imports.Claim = () => throw new ConnectionLostException();
+
+        await Assert.ThrowsAsync<BackgroundJobRetryException>(() => world.RunAsync());
+
+        Assert.Equal(0, world.Restorer.Calls);
+        Assert.Null(world.Imports.FailedReason);
+        Assert.True(world.Storage.Contains(Key));
     }
 
     [UnitFact]
@@ -254,7 +345,7 @@ public sealed class PersonalDataImportJobHandlerTests
         {
             Imports.Claim ??= () => new DataImportClaim(
                 DataImportClaimOutcome.Claimed,
-                new DataImportWorkItem(ImportId, UserId, Guid.NewGuid(), Mode, Key, Attempt, Billed));
+                new DataImportWorkItem(ImportId, UserId, UserPublicId, Mode, Key, Attempt, Billed));
             var subscription = Subscription.ForUser(UserId);
             if (Granted)
             {
@@ -382,6 +473,12 @@ public sealed class PersonalDataImportJobHandlerTests
         public override string SqlState { get; } = sqlState;
     }
 
+    /// <summary>A dropped connection, as Npgsql reports one: transient, with no SQL state.</summary>
+    private sealed class ConnectionLostException() : DbException("Exception while reading from stream")
+    {
+        public override bool IsTransient => true;
+    }
+
     private sealed class FakeInspector : IPersonalDataArchiveInspector
     {
         public long? Declared { get; set; } = 0;
@@ -422,6 +519,8 @@ public sealed class PersonalDataImportJobHandlerTests
 
         public void Remove(string key) => values.Remove(key);
 
+        public bool Unavailable { get; set; }
+
         public bool Contains(string key) => values.ContainsKey(key);
 
         public async Task WriteAsync(string key, Stream content, CancellationToken cancellationToken)
@@ -432,13 +531,25 @@ public sealed class PersonalDataImportJobHandlerTests
         }
 
         public Task<AttachmentReadResult> OpenReadAsync(string key, CancellationToken cancellationToken) =>
-            Task.FromResult(values.TryGetValue(key, out var content)
-                ? AttachmentReadResult.Found(new MemoryStream(content, writable: false))
-                : AttachmentReadResult.NotFound);
+            Task.FromResult(Unavailable
+                ? AttachmentReadResult.Unavailable
+                : values.TryGetValue(key, out var content)
+                    ? AttachmentReadResult.Found(new MemoryStream(content, writable: false))
+                    : AttachmentReadResult.NotFound);
 
         public Task DeleteAsync(string key, CancellationToken cancellationToken)
         {
             values.Remove(key);
+
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken)
+        {
+            foreach (var key in values.Keys.Where(key => key.StartsWith(prefix, StringComparison.Ordinal)).ToArray())
+            {
+                values.Remove(key);
+            }
 
             return Task.CompletedTask;
         }
