@@ -17,6 +17,9 @@ public sealed class AssignedIds
     /// <summary>No assigned id: every role gets a fresh one.</summary>
     public static AssignedIds None { get; } = new(new Dictionary<string, Guid>(StringComparer.Ordinal));
 
+    /// <summary>A request's own empty set (no header): what it supersedes is its own, never shared.</summary>
+    public static AssignedIds CreateEmpty() => new(new Dictionary<string, Guid>(StringComparer.Ordinal));
+
     /// <summary>Every assigned role with its id, roles kept verbatim.</summary>
     public IReadOnlyDictionary<string, Guid> All => roles;
 
@@ -89,5 +92,11 @@ public sealed class AssignedIds
     }
 
     /// <summary>Forgets what an aborted attempt superseded (a deadlock retry).</summary>
-    internal void ForgetSuperseded() => superseded.Clear();
+    internal void ForgetSuperseded()
+    {
+        if (!ReferenceEquals(this, None))
+        {
+            superseded.Clear();
+        }
+    }
 }

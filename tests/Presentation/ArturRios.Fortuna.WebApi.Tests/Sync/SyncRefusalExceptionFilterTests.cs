@@ -20,6 +20,7 @@ public sealed class SyncRefusalExceptionFilterTests
     [InlineData("taken", StatusCodes.Status409Conflict, SyncRefusal.IdTaken, SyncMessages.IdTaken)]
     [InlineData("mismatch", StatusCodes.Status412PreconditionFailed, SyncRefusal.ChangedSince, SyncMessages.ChangedSince)]
     [InlineData("wrapped", StatusCodes.Status412PreconditionFailed, SyncRefusal.ChangedSince, SyncMessages.ChangedSince)]
+    [InlineData("aggregate", StatusCodes.Status409Conflict, SyncRefusal.IdTaken, SyncMessages.IdTaken)]
     public void GivenSyncRefusal_WhenThrown_ThenAnsweredWithItsCodeAndNoRecordNamed(
         string thrown,
         int status,
@@ -30,6 +31,9 @@ public sealed class SyncRefusalExceptionFilterTests
         {
             "taken" => new AssignedIdTakenException(Held),
             "mismatch" => new SyncVersionMismatchException(Held, 4),
+            "aggregate" => new AggregateException(
+                new InvalidOperationException("first"),
+                new AggregateException(new DbUpdateException("save failed", new AssignedIdTakenException(Held)))),
             _ => new DbUpdateException("save failed", new SyncVersionMismatchException(Held, 4))
         });
 

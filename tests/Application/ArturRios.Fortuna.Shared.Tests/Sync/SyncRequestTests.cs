@@ -53,6 +53,30 @@ public sealed class SyncRequestTests
     }
 
     [UnitFact]
+    public void GivenBatchesSequenced_WhenRead_ThenRangeFromBeforeTheFirstThroughTheLast()
+    {
+        var request = new SyncRequest();
+        Assert.Null(request.Range);
+
+        request.Sequenced(8, 10);
+        request.Sequenced(11, 11);
+
+        Assert.Equal(new SyncRange(7, 11), request.Range);
+    }
+
+    [UnitFact]
+    public void GivenAttemptSequenced_WhenNextAttemptBegins_ThenRangeForgotten()
+    {
+        var request = new SyncRequest();
+        request.Sequenced(3, 4);
+
+        request.BeginAttempt();
+        request.Sequenced(3, 3);
+
+        Assert.Equal(new SyncRange(2, 3), request.Range);
+    }
+
+    [UnitFact]
     public void GivenAttemptSuperseded_WhenNextAttemptBegins_ThenMappingsForgottenAndAssignedIdsKept()
     {
         var device = Guid.NewGuid();

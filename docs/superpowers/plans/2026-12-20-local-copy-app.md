@@ -185,7 +185,7 @@
   - `ReplicaState {serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh}`, where `toRefresh` is `List<String>`: ids a `refuse` answered that no `records` call has applied yet;
   - `OutboxEntry {sequence, replayId, method, route, query, body, upload, assignedIds, baseVersions, ifMatch, madeAt}`, where `upload` is `OutboxUpload {fileName, contentType, content(base64)}?`, `assignedIds` is `Map<String, String>`, `baseVersions` is `Map<String, int>`, and `ifMatch` is `int?`;
   - `ReplicaConflict {entry, id, refusedAt, status, code, message, dependsOn}`;
-  - `SettleHeaders {versions, purged, superseded}`, with `factory SettleHeaders.fromResponseHeaders(Headers)` (`Fortuna-Versions`, and `Fortuna-Superseded`, `{}` when absent) and `Map<String, Object?> toJson()`.
+  - `SettleHeaders {versions, purged, superseded}`, with `factory SettleHeaders.fromResponseHeaders(Headers)` (`Fortuna-Versions`, and `Fortuna-Superseded`, `{}` when absent) and `Map<String, Object?> toJson()`. `Fortuna-Versions` has two forms (contract §2). The list form fills `versions` and `purged`. The range form, `{"range":{"after":A,"through":B}}`, leaves them empty and sets `SettleRange? range` (`{after, through}`). Before `settle`, the sender reads the feed from A, page by page, up to B: each `upsert` goes into `versions` (`id` → `version`), each `purge` into `purged`. It then clears `range`, so `toJson()` and the core only ever see the list form.
 - Create: `lib/features/local_copy/data/replica_repository.dart`.
 - Test: `test/features/local_copy/data/replica_repository_test.dart`, with `test/support/api_stub.dart`.
 

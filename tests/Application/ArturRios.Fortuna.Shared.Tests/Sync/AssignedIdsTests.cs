@@ -98,6 +98,18 @@ public sealed class AssignedIdsTests
     }
 
     [UnitFact]
+    public void GivenTwoRequests_WhenEachCreatesEmptyIds_ThenEachHasItsOwnAndNeitherIsNone()
+    {
+        var first = AssignedIds.CreateEmpty();
+        var second = AssignedIds.CreateEmpty();
+
+        Assert.NotSame(first, second);
+        Assert.NotSame(AssignedIds.None, first);
+        Assert.Empty(first.All);
+        Assert.Null(first.Main);
+    }
+
+    [UnitFact]
     public void GivenRequestWithIds_WhenOf_ThenItsIdsElseNone()
     {
         Assert.True(AssignedIds.TryParse($$"""{"id":"{{First:D}}"}""", out var ids));

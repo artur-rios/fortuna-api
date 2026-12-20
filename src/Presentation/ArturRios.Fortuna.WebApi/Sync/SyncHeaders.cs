@@ -20,10 +20,13 @@ public static class SyncHeaders
     /// <summary>
     ///     Writes the answer's headers from <paramref name="request" /> on a 2xx (a refused or failed write changed
     ///     nothing): <c>{"versions":{"&lt;id&gt;":&lt;version&gt;,…},"purged":["&lt;id&gt;",…]}</c> with sync on, and
-    ///     the superseded ids when there are any. Idempotent: a second call writes the request's state again, so a caller
+    ///     the superseded ids when there are any. Past <see cref="SyncOptions.VersionsHeaderLimit" /> records (a bulk
+    ///     write) the versions name the request's range of the account's journal instead,
+    ///     <c>{"range":{"after":A,"through":B}}</c>: the request held the account's counter, so its changes are the
+    ///     feed's rows after A up to B, which the device reads from the feed. The superseded ids are never capped. Idempotent: a second call writes the request's state again, so a caller
     ///     may apply them before the answer starts (a receipt) and the response's start applies them once more.
     /// </summary>
-    public static void Apply(HttpResponse response, SyncRequest request, bool syncEnabled)
+    public static void Apply(HttpResponse response, SyncRequest request, SyncOptions sync)
     {
         if (response.HasStarted)
         {
@@ -37,9 +40,13 @@ public static class SyncHeaders
             return;
         }
 
-        if (syncEnabled)
+        if (sync.Enabled)
         {
-            response.Headers[Versions] = VersionsValue(request);
+            response.Headers[Versions] =
+                request.ChangeCount > sync.VersionsHeaderLimit &&
+                request.Range is { } range
+                    ? RangeValue(range)
+                    : VersionsValue(request);
         }
 
         if (request.AssignedIds.Superseded.Count > 0)
@@ -65,6 +72,16 @@ public static class SyncHeaders
         }
 
         writer.WriteEndArray();
+        writer.WriteEndObject();
+    });
+
+    private static string RangeValue(SyncRange range) => Json(writer =>
+    {
+        writer.WriteStartObject();
+        writer.WriteStartObject("range");
+        writer.WriteNumber("after", range.After);
+        writer.WriteNumber("through", range.Through);
+        writer.WriteEndObject();
         writer.WriteEndObject();
     });
 

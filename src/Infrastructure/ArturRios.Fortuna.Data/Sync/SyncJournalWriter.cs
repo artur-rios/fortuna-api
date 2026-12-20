@@ -179,6 +179,12 @@ public sealed class SyncJournalWriter
         {
             request?.Recorded(records[index].PublicId, first + index, records[index].Kind);
         }
+
+        // The account's sequences, not the exchange rates' counter: an answer too long to list names this range.
+        if (userId is not null)
+        {
+            request?.Sequenced(first, last);
+        }
     }
 
     /// <summary>The record's version: its journal row's sequence, 0 when it has none (never journaled).</summary>

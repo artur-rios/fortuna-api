@@ -6,6 +6,7 @@ using System.Text.Json;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Domain.Accounts;
 using ArturRios.Fortuna.Domain.Sync;
+using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Shared.Classification;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Security;
@@ -16,6 +17,7 @@ using ArturRios.Util.Test.Attributes;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 
@@ -246,6 +248,67 @@ public sealed class SyncHeadersTests : IAsyncLifetime
         Assert.False(response.Headers.Contains(SyncHeaders.Superseded));
     }
 
+    [FunctionalFact]
+    public async Task GivenReassignOverTheLimit_WhenAnswered_ThenVersionsNamesTheRangeOfExactlyItsJournalRows()
+    {
+        await using var factory = Start(syncOn: true, versionsLimit: 3);
+        using var client = await SignedAsync(factory);
+        var (sourceId, targetId, moved) = await SeedReassignmentAsync(client, 4);
+
+        using var response = await client.PostAsJsonAsync(
+            $"/api/categories/{sourceId}/reassign", new { TargetCategoryId = targetId });
+
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        var root = JsonDocument.Parse(Header(response, SyncHeaders.Versions)).RootElement;
+        Assert.False(root.TryGetProperty("versions", out _));
+        var after = root.GetProperty("range").GetProperty("after").GetInt64();
+        var through = root.GetProperty("range").GetProperty("through").GetInt64();
+        await using var context = CreateContext();
+        var user = await context.SyncAccounts.SingleAsync(item => item.UserId != null);
+        Assert.Equal(user.LastSequence, through);
+        var rows = await context.SyncChanges
+            .Where(item => item.UserId == user.UserId && item.Sequence > after && item.Sequence <= through)
+            .ToListAsync();
+        Assert.Equal(moved.Order(), rows.Select(row => row.PublicId).Order());
+        Assert.All(rows, row => Assert.Equal(SyncChangeKind.Upsert, row.Kind));
+        Assert.Equal(4, through - after);
+    }
+
+    [FunctionalFact]
+    public async Task GivenReassignAtTheLimit_WhenAnswered_ThenVersionsListsEveryRecord()
+    {
+        await using var factory = Start(syncOn: true, versionsLimit: 3);
+        using var client = await SignedAsync(factory);
+        var (sourceId, targetId, moved) = await SeedReassignmentAsync(client, 3);
+
+        using var response = await client.PostAsJsonAsync(
+            $"/api/categories/{sourceId}/reassign", new { TargetCategoryId = targetId });
+
+        Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+        Assert.Equal(moved.Order(), Versions(response).Versions.Keys.Order());
+    }
+
+    [FunctionalFact]
+    public async Task GivenNoAssignedIdsHeader_WhenWrite_ThenTheRequestHasItsOwnEmptyIds()
+    {
+        AssignedIds? seen = null;
+        await using var factory = Start(syncOn: true, services =>
+            CounterpartyStoreProxy.Decorate(services, (provider, _) =>
+            {
+                seen = AssignedIds.Of(provider.GetRequiredService<ISyncRequestAccessor>());
+
+                return Task.CompletedTask;
+            }));
+        using var client = await SignedAsync(factory);
+
+        using var response = await client.SendAsync(Counterparty("Acme"));
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        Assert.NotNull(seen);
+        Assert.NotSame(AssignedIds.None, seen);
+        Assert.Empty(seen.All);
+    }
+
     [FunctionalTheory]
     [InlineData("changed-since")]
     [InlineData("id-taken")]
@@ -270,11 +333,61 @@ public sealed class SyncHeadersTests : IAsyncLifetime
         Assert.False(response.Headers.Contains(SyncHeaders.Versions));
     }
 
-    private WebApplicationFactory<Program> Start(bool syncOn, Action<IServiceCollection>? configure = null) =>
+    private WebApplicationFactory<Program> Start(
+        bool syncOn,
+        Action<IServiceCollection>? configure = null,
+        int? versionsLimit = null) =>
         SyncTestHost.Start(
             database,
-            configure: configure,
+            configure: services =>
+            {
+                if (versionsLimit is { } limit)
+                {
+                    services.RemoveAll<SyncOptions>();
+                    services.AddSingleton(new SyncOptions(
+                        true, SyncOptions.DefaultTombstoneDays, SyncOptions.DefaultReceiptDays)
+                    {
+                        VersionsHeaderLimit = limit
+                    });
+                }
+
+                configure?.Invoke(services);
+            },
             settings: new Dictionary<string, string?> { ["FORTUNA_SYNC_ENABLED"] = syncOn ? "true" : "false" });
+
+    /// <summary>An account, two categories and <paramref name="count" /> expenses in the first; their ids.</summary>
+    private static async Task<(Guid Source, Guid Target, Guid[] Moved)> SeedReassignmentAsync(
+        HttpClient client,
+        int count)
+    {
+        var accountId = await CreatedIdAsync(client, "/api/accounts", Account("Checking"));
+        var sourceId = await CreatedIdAsync(client, "/api/categories", new { Name = "Source" });
+        var targetId = await CreatedIdAsync(client, "/api/categories", new { Name = "Target" });
+        var moved = new List<Guid>();
+        for (var index = 0; index < count; index++)
+        {
+            moved.Add(await CreatedIdAsync(client, "/api/transactions", new
+            {
+                OccurredOn = new DateOnly(2026, 9, 4),
+                Amount = 10m,
+                Direction = TransactionDirection.Expense,
+                FinancialAccountId = accountId,
+                CategoryId = sourceId,
+                Description = $"Expense {index}"
+            }));
+        }
+
+        return (sourceId, targetId, moved.ToArray());
+    }
+
+    private static async Task<Guid> CreatedIdAsync(HttpClient client, string path, object body)
+    {
+        using var response = await client.PostAsJsonAsync(path, body);
+        Assert.True(response.StatusCode is HttpStatusCode.Created or HttpStatusCode.OK,
+            await response.Content.ReadAsStringAsync());
+
+        return await DataIdAsync(response);
+    }
 
     /// <summary>A signed-in client whose profile is already provisioned, so a write's answer names its own records only.</summary>
     private static async Task<HttpClient> SignedAsync(WebApplicationFactory<Program> factory)

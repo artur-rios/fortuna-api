@@ -40,7 +40,7 @@ public sealed class SyncRequestMiddleware(RequestDelegate next)
         }
 
         var headers = context.Request.Headers;
-        var assigned = AssignedIds.None;
+        var assigned = AssignedIds.CreateEmpty();
         if (headers.TryGetValue(SyncHeaders.AssignedIds, out var assignedHeader) &&
             !AssignedIds.TryParse(assignedHeader.ToString(), out assigned))
         {
@@ -74,7 +74,7 @@ public sealed class SyncRequestMiddleware(RequestDelegate next)
         var response = context.Response;
         response.OnStarting(() =>
         {
-            SyncHeaders.Apply(response, request, sync.Enabled);
+            SyncHeaders.Apply(response, request, sync);
 
             return Task.CompletedTask;
         });

@@ -9,5 +9,15 @@ public sealed record SyncOptions(bool Enabled, int TombstoneDays, int ReceiptDay
     public const int DefaultTombstoneDays = 180;
     public const int DefaultReceiptDays = 90;
 
+    /// <summary>How many records a write's <c>Fortuna-Versions</c> may list before it names its journal range.</summary>
+    public const int DefaultVersionsHeaderLimit = 1000;
+
     public static SyncOptions Disabled { get; } = new(false, DefaultTombstoneDays, DefaultReceiptDays);
+
+    /// <summary>
+    ///     The most records (versions plus purged) a write's <c>Fortuna-Versions</c> lists; past it the header names
+    ///     the write's range of the account's journal instead, so a bulk write's answer stays a few bytes. Not a
+    ///     setting: tests lower it.
+    /// </summary>
+    public int VersionsHeaderLimit { get; init; } = DefaultVersionsHeaderLimit;
 }

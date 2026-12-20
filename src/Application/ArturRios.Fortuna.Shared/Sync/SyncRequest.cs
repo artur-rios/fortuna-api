@@ -6,6 +6,12 @@ namespace ArturRios.Fortuna.Shared.Sync;
 public sealed record SyncExpectation(Guid PublicId, long BaseVersion);
 
 /// <summary>
+///     The account sequences a request's journal rows took: every row after <see cref="After" />, up to and including
+///     <see cref="Through" />.
+/// </summary>
+public sealed record SyncRange(long After, long Through);
+
+/// <summary>
 ///     The sync state of one request or one background job's account: whose counter its writes lock, the replay it
 ///     carries, the version it expects, and the versions its writes got. A request keeps it in
 ///     <c>HttpContext.Items</c>, a job in <see cref="SyncAccountScope" />.
@@ -40,6 +46,15 @@ public sealed class SyncRequest
     public IReadOnlyCollection<Guid> Purged =>
         purged.OrderBy(removal => removal.Value).Select(removal => removal.Key).ToArray();
 
+    /// <summary>How many records the writes changed: versions plus purged, counted without ordering them.</summary>
+    public int ChangeCount => versions.Count + purged.Count;
+
+    /// <summary>The account sequences the writes took, null when they journaled nothing on the account.</summary>
+    public SyncRange? Range { get; private set; }
+
+    /// <summary>Notes that a batch of the account's journal rows took the sequences <paramref name="first" /> to <paramref name="last" />.</summary>
+    public void Sequenced(long first, long last) => Range = new SyncRange(Range?.After ?? first - 1, last);
+
     /// <summary>
     ///     Starts another attempt of the work (a deadlock retry): the aborted attempt's writes were rolled back, so
     ///     what they recorded is forgotten, the natural keys it superseded included.
@@ -50,6 +65,7 @@ public sealed class SyncRequest
         purged.Clear();
         ExpectationVerified = false;
         AssignedIds.ForgetSuperseded();
+        Range = null;
     }
 
     public void Recorded(Guid publicId, long sequence, SyncChangeKind kind)

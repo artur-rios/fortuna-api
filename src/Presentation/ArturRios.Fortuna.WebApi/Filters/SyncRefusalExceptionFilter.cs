@@ -10,14 +10,14 @@ namespace ArturRios.Fortuna.WebApi.Filters;
 ///     Answers the local copy refusals a write raises below its handler, wherever in the exception's chain they are:
 ///     an assigned id another record holds (<see cref="AssignedIdTakenException" />, 409 <c>id-taken</c>) and a record
 ///     that moved past the version the write expected (<see cref="SyncVersionMismatchException" />, 412
-///     <c>changed-since</c>). The body names no record: an id held by another account is never confirmed to exist.
+///     <c>changed-since</c>). An aggregate's exceptions are each looked through. The body names no record: an id held by another account is never confirmed to exist.
 ///     Registered globally by <c>AddSyncProtocol</c>.
 /// </summary>
 public sealed class SyncRefusalExceptionFilter : IExceptionFilter
 {
     public void OnException(ExceptionContext context)
     {
-        for (var exception = context.Exception; exception is not null; exception = exception.InnerException)
+        foreach (var exception in Chain(context.Exception))
         {
             var refusal = exception switch
             {
@@ -34,6 +34,24 @@ public sealed class SyncRefusalExceptionFilter : IExceptionFilter
 
                 return;
             }
+        }
+    }
+
+    /// <summary>The exception and every exception inside it: its inner one, or each of an aggregate's.</summary>
+    private static IEnumerable<Exception> Chain(Exception? exception)
+    {
+        if (exception is null)
+        {
+            yield break;
+        }
+
+        yield return exception;
+        var inner = exception is AggregateException aggregate
+            ? aggregate.Flatten().InnerExceptions
+            : (IEnumerable<Exception>)[exception.InnerException!];
+        foreach (var nested in inner.Where(item => item is not null).SelectMany(Chain))
+        {
+            yield return nested;
         }
     }
 
