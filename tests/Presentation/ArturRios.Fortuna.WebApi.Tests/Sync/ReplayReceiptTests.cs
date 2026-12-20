@@ -797,13 +797,13 @@ public sealed class ReplayReceiptTests : IAsyncLifetime
         }
 
         using (var changed = await client.PutAsJsonAsync($"/api/transactions/{carried[1]}", new
-               {
-                   OccurredOn = OnTheTenth,
-                   Amount = 75m,
-                   Direction = TransactionDirection.Expense,
-                   CategoryId = target,
-                   Description = "Changed elsewhere"
-               }))
+        {
+            OccurredOn = OnTheTenth,
+            Amount = 75m,
+            Direction = TransactionDirection.Expense,
+            CategoryId = target,
+            Description = "Changed elsewhere"
+        }))
         {
             Assert.True(changed.IsSuccessStatusCode, await changed.Content.ReadAsStringAsync());
         }
