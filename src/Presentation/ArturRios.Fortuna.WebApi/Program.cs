@@ -31,6 +31,7 @@ try
         .AddFortunaCommands()
         .AddFortunaQueries()
         .AddFortunaIntegrations(options)
+        .AddFortunaBilling(options, Environment.GetEnvironmentVariable)
         .AddFortunaWebApi(options);
 
     var app = builder.Build();

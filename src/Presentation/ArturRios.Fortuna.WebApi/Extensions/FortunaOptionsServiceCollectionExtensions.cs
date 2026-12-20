@@ -1,6 +1,8 @@
 using ArturRios.Fortuna.Command.Handlers;
+using ArturRios.Fortuna.Data.Exports;
 using ArturRios.Fortuna.Integration.Ingestion;
 using ArturRios.Fortuna.Shared.Attachments;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Classification;
 using ArturRios.Fortuna.Shared.Currencies;
 using ArturRios.Fortuna.Shared.Exports;
@@ -47,9 +49,14 @@ public static class FortunaOptionsServiceCollectionExtensions
         services.AddSingleton(new ExcelImportOptions(options.ExcelImportMaximumFileBytes));
         services.AddSingleton(new PdfInvoiceImportOptions(
             options.PdfInvoiceImportMaximumFileBytes));
+        services.AddSingleton(new ArchiveImportOptions(options.ArchiveImportMaximumBytes));
+        services.AddSingleton(new ArchiveReadLimits(
+            MaximumDataBytes: options.ArchiveImportMaximumDataBytes,
+            MaximumRecords: options.ArchiveImportMaximumRecords));
         services.AddSingleton(new AttachmentOptions(
             options.UploadMaximumBytes,
             options.UploadAllowedContentTypes));
+        services.AddSingleton(options.Billing);
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton(new UserProfileProvisioningOptions(
             options.DefaultDisplayCurrency,

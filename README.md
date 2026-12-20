@@ -20,6 +20,8 @@ Windows, Linux, the browser and mobile is a separate repository and a separate c
   the individual transactions behind any figure.
 - **Projects the future** from recurring commitments, unbilled installments and statements due.
 - **Exports** to CSV, Excel and PDF, and files **attachments** against transactions.
+- Sells **plans on a hosted instance** through Moneta (sync, and sync with Open Finance); payments are off
+  by default, and a local or self-hosted installation never needs one.
 - Runs **offline on a desktop**, or **multi-user on a shared instance**, with the same client-facing
   contracts across its native and managed cores.
 
@@ -147,7 +149,7 @@ the domain model; changing providers requires no application-code change.
 
 The desktop client can instead embed the native core without starting the HTTP host or opening a
 listening socket. It ships `fortuna_core.dll` on Windows or `libfortuna_core.so` on Linux together
-with the generated C header. It has 116 generated offline route exports. Capability discovery
+with the generated C header. It has 118 generated offline route exports. Capability discovery
 lists the ones the native core implements, the ones it exports but does not implement yet (file
 imports, data-set exports, reports, projections, transfers, installment plans, statements and a few
 computed views, which answer `501`), and the network-dependent routes that remain HTTP-only. The
@@ -211,6 +213,16 @@ one use case = one branch = one issue = one pull request.
 | [#175](https://github.com/artur-rios/fortuna-api/issues/175) | ✅ Resend an emailed second-factor code for an outstanding challenge | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
 | [#208](https://github.com/artur-rios/fortuna-api/issues/208) | ✅ UC-81: Register through the Fortuna API | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
 | [#279](https://github.com/artur-rios/fortuna-api/issues/279) | ✅ UC-82: Sign Up by Invitation through the Fortuna API | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
+|  | ✅ UC-83: Read the Plans and Prices | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
+|  | ✅ UC-84: Subscribe through Moneta's Checkout | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
+|  | ✅ UC-85: Read the Subscription | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
+|  | ✅ UC-86: Change the Plan or Period | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
+|  | ✅ UC-87: Cancel a Subscription | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
+|  | ✅ UC-88: Open Moneta's Customer Area | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
+|  | ✅ UC-89: Apply a Moneta Event | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
+|  | ✅ UC-90: Grant a Plan, Remove a Grant | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
+|  | ✅ UC-91: End a Subscription and Delete the Server Data | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
+|  | ✅ UC-92: Import a Personal-data Archive | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
 
 ### M-03 — Holdings
 

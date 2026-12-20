@@ -898,6 +898,9 @@ public sealed class AttachmentApiTests : IAsyncLifetime
             throw new NotSupportedException();
         public Task DeleteAsync(string key, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
+
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
     }
 
     private sealed class FailingDeleteAttachmentStore(string root) : IAttachmentStore
@@ -914,6 +917,9 @@ public sealed class AttachmentApiTests : IAsyncLifetime
         public Task<AttachmentReadResult> OpenReadAsync(string key, CancellationToken cancellationToken) =>
             inner.OpenReadAsync(key, cancellationToken);
         public Task DeleteAsync(string key, CancellationToken cancellationToken) =>
+            throw new IOException("delete unavailable");
+
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken) =>
             throw new IOException("delete unavailable");
     }
 

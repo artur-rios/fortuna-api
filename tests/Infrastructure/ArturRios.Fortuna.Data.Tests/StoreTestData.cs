@@ -129,6 +129,22 @@ internal sealed class RecordingAttachmentStore(AppDbContext? observer = null) : 
         return Task.CompletedTask;
     }
 
+    public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken)
+    {
+        if (FailDeletes)
+        {
+            throw new IOException("Injected object deletion failure.");
+        }
+
+        foreach (var key in objects.Keys.Where(key => key.StartsWith(prefix, StringComparison.Ordinal)).ToArray())
+        {
+            Deleted.Add(key);
+            objects.Remove(key);
+        }
+
+        return Task.CompletedTask;
+    }
+
     public Task<bool> IsReachableAsync(CancellationToken cancellationToken) => Task.FromResult(true);
 
     public Task<bool> IsHealthyAsync(CancellationToken cancellationToken) => Task.FromResult(true);

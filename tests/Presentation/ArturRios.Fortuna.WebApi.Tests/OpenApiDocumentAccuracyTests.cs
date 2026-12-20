@@ -50,7 +50,10 @@ public sealed partial class OpenApiDocumentAccuracyTests
         ["POST /api/investments"] = [201],
         ["POST /api/local-accounts"] = [201],
         ["POST /api/me/data-export"] = [202],
+        ["POST /api/me/data-import"] = [202],
         ["POST /api/recurring-transactions"] = [201],
+        ["POST /api/subscription/cancellation"] = [202],
+        ["POST /api/subscription/change"] = [202],
         ["POST /api/tags"] = [201],
         ["POST /api/transactions"] = [201],
         ["POST /api/transactions/{id}/attachments"] = [201],
@@ -74,6 +77,25 @@ public sealed partial class OpenApiDocumentAccuracyTests
         }
 
         Assert.All(NonDefaultSuccessStatuses.Keys, key => Assert.Contains(key, documented.Keys));
+    }
+
+    [UnitFact]
+    public void GivenDeclaredRefusalType_WhenDocumented_ThenTheErrorAnswersReferenceIt()
+    {
+        using var contract = Contract();
+        var operations = Operations(contract).ToDictionary(operation => operation.Key, operation => operation.Value);
+        var declared = new[] { "checkout", "change", "cancellation", "portal" }
+            .SelectMany(route => new[] { 409, 503 }.Select(status => ($"POST /api/subscription/{route}", status)))
+            .ToArray();
+
+        foreach (var (key, status) in declared)
+        {
+            var schema = operations[key].GetProperty("responses").GetProperty(status.ToString())
+                .GetProperty("content").GetProperty("application/json").GetProperty("schema")
+                .GetProperty("$ref").GetString();
+
+            Assert.EndsWith("/BillingRefusalDataOutput", schema, StringComparison.Ordinal);
+        }
     }
 
     [UnitFact]

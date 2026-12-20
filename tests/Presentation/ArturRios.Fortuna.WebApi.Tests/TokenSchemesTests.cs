@@ -721,6 +721,11 @@ public sealed class TokenSchemesTests : IDisposable
             return Task.FromResult(new UserProfileSnapshot(
                 Guid.NewGuid(), externalSubject, displayName, "BRL", false, now, now));
         }
+
+
+        public Task RecordEmailAsync(Guid subject, string email, CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task<bool> HasEmailAsync(Guid subject, CancellationToken cancellationToken) => Task.FromResult(false);
     }
 }
 

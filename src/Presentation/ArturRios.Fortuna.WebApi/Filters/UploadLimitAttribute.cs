@@ -16,8 +16,11 @@ public sealed class UploadLimitAttribute : TypeFilterAttribute
     public UploadLimitAttribute(UploadKind kind)
         : base(typeof(UploadLimitFilter))
     {
+        Kind = kind;
         Arguments = [kind];
     }
+
+    public UploadKind Kind { get; }
 }
 
 /// <summary>
@@ -33,8 +36,10 @@ public sealed class UploadLimitFilter(UploadKind kind, UploadLimits limits) : IR
         var httpContext = context.HttpContext;
         if (httpContext.Request.ContentLength > maximumRequestBytes)
         {
-            context.Result = new BadRequestObjectResult(
-                DataOutput<object?>.New.WithError(limits.FileTooLarge(kind)));
+            context.Result = new ObjectResult(DataOutput<object?>.New.WithError(limits.FileTooLarge(kind)))
+            {
+                StatusCode = UploadLimits.TooLargeStatus(kind)
+            };
 
             return;
         }

@@ -708,6 +708,15 @@ public static class PersonalDataArchiveCoverage
     {
         typeof(RecoveryCode),
         typeof(AuditSubject),
-        typeof(Domain.Jobs.BackgroundJob)
+        typeof(Domain.Jobs.BackgroundJob),
+        typeof(Domain.Billing.Subscription),
+        typeof(Domain.Billing.BillingEvent),
+        typeof(DataImport)
     };
+
+    /// <summary>Why the billing entities are not archive parts.</summary>
+    public const string BillingExclusionReason = "billing state, not the user's records";
+
+    /// <summary>Why an archive import's job record is not an archive part: it is the state of a restore, not a record.</summary>
+    public const string DataImportExclusionReason = "import job state";
 }

@@ -16,6 +16,12 @@ public interface IAttachmentStore
     Task DeleteAsync(string key, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Deletes every stored object whose key starts with <paramref name="prefix" />. Deleting none succeeds; a store
+    /// that cannot be reached throws, as <see cref="DeleteAsync" /> does.
+    /// </summary>
+    Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken);
+
+    /// <summary>
     /// Whether an object could be stored now. The filesystem store proves it by writing a file and
     /// removing it, so this is for callers who hold a credential or are about to use the store.
     /// </summary>

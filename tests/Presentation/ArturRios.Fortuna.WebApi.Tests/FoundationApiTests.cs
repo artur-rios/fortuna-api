@@ -132,6 +132,13 @@ public sealed class FoundationApiTests
     [InlineData("FORTUNA_UPLOAD_MAX_BYTES", "0")]
     [InlineData("FORTUNA_UPLOAD_MAX_BYTES", "invalid")]
     [InlineData("FORTUNA_UPLOAD_ALLOWED_CONTENT_TYPES", "not-a-mime-type")]
+    [InlineData("FORTUNA_ARCHIVE_IMPORT_MAX_BYTES", "0")]
+    [InlineData("FORTUNA_ARCHIVE_IMPORT_MAX_BYTES", "invalid")]
+    [InlineData("FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES", "0")]
+    [InlineData("FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES", "invalid")]
+    [InlineData("FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS", "0")]
+    [InlineData("FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS", "-5")]
+    [InlineData("FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS", "invalid")]
     public void GivenInvalidUploadPolicy_WhenConfigurationLoads_ThenStartupIsRejected(
         string key,
         string value)
@@ -143,6 +150,35 @@ public sealed class FoundationApiTests
             FortunaOptions.From(values.GetValueOrDefault));
 
         Assert.Contains(key, exception.Message, StringComparison.Ordinal);
+    }
+
+    [UnitFact]
+    public void GivenArchiveImportLimit_WhenConfigurationLoads_ThenItIsReadOrDefaultsToTwoGibibytes()
+    {
+        var values = ValidSettings();
+
+        Assert.Equal(2_147_483_648, FortunaOptions.From(values.GetValueOrDefault).ArchiveImportMaximumBytes);
+
+        values["FORTUNA_ARCHIVE_IMPORT_MAX_BYTES"] = "4294967296";
+
+        Assert.Equal(4_294_967_296, FortunaOptions.From(values.GetValueOrDefault).ArchiveImportMaximumBytes);
+    }
+
+    [UnitFact]
+    public void GivenArchiveReadLimits_WhenConfigurationLoads_ThenTheyAreReadOrDefaultTo128MebibytesAndHalfAMillionRecords()
+    {
+        var values = ValidSettings();
+
+        var defaults = FortunaOptions.From(values.GetValueOrDefault);
+        Assert.Equal(134_217_728, defaults.ArchiveImportMaximumDataBytes);
+        Assert.Equal(500_000, defaults.ArchiveImportMaximumRecords);
+
+        values["FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES"] = "268435456";
+        values["FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS"] = "1000";
+
+        var configured = FortunaOptions.From(values.GetValueOrDefault);
+        Assert.Equal(268_435_456, configured.ArchiveImportMaximumDataBytes);
+        Assert.Equal(1000, configured.ArchiveImportMaximumRecords);
     }
 
     [UnitFact]

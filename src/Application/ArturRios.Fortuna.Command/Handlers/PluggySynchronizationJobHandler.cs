@@ -1,3 +1,4 @@
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Ingestion;
 using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Messages;
@@ -8,6 +9,7 @@ namespace ArturRios.Fortuna.Command.Handlers;
 public sealed class PluggySynchronizationJobHandler(
     IPluggySynchronizationStore synchronizations,
     IPluggySynchronizationGateway pluggy,
+    SynchronizationGate gate,
     TimeProvider timeProvider) : IBackgroundJobHandler
 {
     public string JobType => PluggySynchronizationJob.Type;
@@ -26,6 +28,14 @@ public sealed class PluggySynchronizationJobHandler(
         if (context is null)
         {
             return ProcessOutput.New.WithError(ImportJobMessages.NotFound);
+        }
+
+        // FR-BL-13: a job queued before its owner's suspension, or before a move to a plan without Open Finance, fails
+        // rather than waiting: a pending job would hold its connection's one unfinished synchronization, and the
+        // failure shows why; once paid, the job is retried or a new synchronization asked.
+        if (await gate.RefuseOwnerAsync(context.UserId, cancellationToken) is { } refusal)
+        {
+            return await FailAsync(request.ImportJobId, refusal);
         }
 
         try

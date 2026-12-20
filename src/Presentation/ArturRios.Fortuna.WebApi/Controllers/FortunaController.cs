@@ -1,3 +1,4 @@
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Mediator.Command;
 using ArturRios.Mediator.Query;
 using ArturRios.Output;
@@ -55,7 +56,30 @@ public abstract class FortunaController : Controller
     protected virtual ActionResult<DataOutput<T?>> Respond<T>(
         DataOutput<T?> result,
         IReadOnlyDictionary<string, int>? statusMap = null) =>
-        result.ToActionResult(statusMap: statusMap ?? StatusMap);
+        WithRefusal(result, result.ToActionResult(statusMap: statusMap ?? StatusMap));
+
+    /// <summary>
+    ///     A billing refusal carries its code in the failure envelope's <c>data</c> (<see cref="BillingRefusal" />),
+    ///     whatever the handler's output type: the answer keeps its status, messages and errors. An output that
+    ///     carries its own refusal (<see cref="IBillingRefusalCarrier" />) gives it, with its byte counts.
+    /// </summary>
+    private static ActionResult<DataOutput<T?>> WithRefusal<T>(
+        DataOutput<T?> result,
+        ActionResult<DataOutput<T?>> answer)
+    {
+        if (result.Success ||
+            ((result.Data as IBillingRefusalCarrier)?.Refusal ??
+             BillingRefusal.ForMessage(result.Errors.FirstOrDefault())) is not { } refusal ||
+            answer.Result is not ObjectResult { StatusCode: { } status })
+        {
+            return answer;
+        }
+
+        var body = DataOutput<BillingRefusal?>.New.WithData(refusal).WithErrors(result.Errors);
+        body.AddMessages(result.Messages);
+
+        return new ObjectResult(body) { StatusCode = status };
+    }
 
     /// <summary>Resolves a page with the controller's map.</summary>
     protected ActionResult<PaginatedOutput<T>> Respond<T>(PaginatedOutput<T> result) =>

@@ -127,7 +127,8 @@ public sealed class EfPluggySynchronizationStore(AppDbContext context)
             job.Connection.PublicId,
             job.Connection.ExternalReference,
             job.PeriodStart,
-            job.PeriodEnd);
+            job.PeriodEnd,
+            job.UserId);
     }
 
     public async Task<ImportCompletionResult> CompleteAsync(

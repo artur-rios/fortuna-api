@@ -31,6 +31,7 @@ public sealed partial class OpenApiLayerAuditTests
         "UseAuthentication", // 401 challenge (ErrorSource.Challenge, through UseAuthorization)
         "UseMiddleware<AuthenticatedActorMiddleware>", // 401 with no body (ErrorSource.Identity)
         "UseMiddleware<UserProfileProvisioningMiddleware>", // 401 with no body (ErrorSource.Identity)
+        "UseMiddleware<SubscriptionGateMiddleware>", // 402 DataOutput<BillingRefusal> on every route that is not an open path (ErrorSource.SubscriptionGate)
         "UseAuthorization", // 401 challenge (ErrorSource.Challenge)
         "MapControllers" // MVC: the filters below, model binding, the handlers
     ];
@@ -41,10 +42,14 @@ public sealed partial class OpenApiLayerAuditTests
         typeof(ApiControllerAttribute), // 400 from model state, problem details for a client error (415, 403)
         typeof(ConsumesAttribute), // 415 with no body (ErrorSource.Consumes)
         typeof(ProducesResponseTypeAttribute), // nothing: metadata
+        typeof(ProducesResponseTypeAttribute<>), // nothing: metadata, typed
         typeof(RoleRequirementAttribute), // 403 ProcessOutput (ErrorSource.Role)
         typeof(InstallationAdministratorRequirementAttribute), // 403 problem details
+        typeof(BillingGateAttribute), // 402, 409, 413 DataOutput<BillingRefusal>, declared through IApiResponseMetadataProvider
         typeof(UploadLimitAttribute), // 400 DataOutput (ErrorSource.UploadLimit)
-        typeof(AllowedQueryAttribute) // 400 with the action's envelope (ErrorSource.AllowedQuery)
+        typeof(AllowedQueryAttribute), // 400 with the action's envelope (ErrorSource.AllowedQuery)
+        typeof(RequestSizeLimitAttribute), // nothing itself: Kestrel's 413 as the body is read (ErrorSource.RequestBody)
+        typeof(ResponseCacheAttribute) // nothing: a Cache-Control header on the answer
     ];
 
     [UnitFact]
@@ -66,6 +71,7 @@ public sealed partial class OpenApiLayerAuditTests
                 .Concat(action.Value.DeclaringType!.GetCustomAttributes(inherit: true)))
             .Where(attribute => attribute is IFilterMetadata or IFilterFactory)
             .Select(attribute => attribute.GetType())
+            .Select(type => type.IsGenericType ? type.GetGenericTypeDefinition() : type)
             .Distinct()
             .ToArray();
 

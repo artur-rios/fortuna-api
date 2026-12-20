@@ -1,10 +1,13 @@
 using System.Globalization;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.WebApi.Controllers;
 using ArturRios.Fortuna.WebApi.Filters;
+using ArturRios.Fortuna.WebApi.Requests;
 using ArturRios.Fortuna.WebApi.Security;
 using ArturRios.Output;
 using ArturRios.Util.WebApi.Security.Attributes;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
@@ -70,16 +73,24 @@ public enum ErrorSource
     RateLimit,
 
     /// <summary>
+    ///     <c>SubscriptionGateMiddleware</c>: a Heimdall user without a subscription that admits the server, on a
+    ///     route that is not one of its open paths; <c>DataOutput&lt;BillingRefusal&gt;</c>, code
+    ///     <c>subscription-required</c>.
+    /// </summary>
+    SubscriptionGate,
+
+    /// <summary>
     ///     The exception handler outside Development (<c>ApiErrorResponses.WriteErrorAsync</c>):
     ///     <c>DataOutput&lt;object?&gt;</c>, written as <c>application/json</c> whatever the request accepts.
     /// </summary>
     Exception,
 
     /// <summary>
-    ///     Kestrel refusing a <c>[FromBody]</c> body while the JSON input formatter reads it: a
-    ///     <c>BadHttpRequestException</c> that the body binder passes on and the exception handler answers with
-    ///     Kestrel's status (413 over <c>MaxRequestBodySize</c>, 408 below <c>MinRequestBodyDataRate</c>, 400
-    ///     malformed) and <c>DataOutput&lt;object?&gt;</c>, as <c>application/json</c> only.
+    ///     Kestrel refusing a <c>[FromBody]</c> body while the JSON input formatter reads it, or a raw body an
+    ///     action under <c>[RequestSizeLimit]</c> reads itself: a <c>BadHttpRequestException</c> that the body
+    ///     binder (or the action) passes on and the exception handler answers with Kestrel's status (413 over
+    ///     <c>MaxRequestBodySize</c>, 408 below <c>MinRequestBodyDataRate</c>, 400 malformed) and
+    ///     <c>DataOutput&lt;object?&gt;</c>, as <c>application/json</c> only.
     /// </summary>
     RequestBody,
 
@@ -175,6 +186,7 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
     {
         [StatusCodes.Status400BadRequest] = "Bad Request",
         [StatusCodes.Status401Unauthorized] = "Unauthorized",
+        [StatusCodes.Status402PaymentRequired] = "Payment Required",
         [StatusCodes.Status403Forbidden] = "Forbidden",
         [StatusCodes.Status404NotFound] = "Not Found",
         [StatusCodes.Status408RequestTimeout] = "Request Timeout",
@@ -211,8 +223,11 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             operation.Responses[status.ToString(CultureInfo.InvariantCulture)] = Response(
                 status,
                 kinds,
-                envelope,
+                kinds.Contains(ErrorSource.SubscriptionGate)
+                    ? typeof(DataOutput<BillingRefusal>)
+                    : Declared(context, status) ?? envelope,
                 context,
+                action.EndpointMetadata,
                 retryAfter: status == StatusCodes.Status429TooManyRequests && handler.RelaysRetryAfter);
         }
     }
@@ -242,9 +257,9 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             Add(StatusCodes.Status400BadRequest, ErrorSource.Binding);
         }
 
-        if (metadata.OfType<UploadLimitAttribute>().Any())
+        foreach (var upload in metadata.OfType<UploadLimitAttribute>())
         {
-            Add(StatusCodes.Status400BadRequest, ErrorSource.UploadLimit);
+            Add(UploadLimits.TooLargeStatus(upload.Kind), ErrorSource.UploadLimit);
         }
 
         if (metadata.OfType<AllowedQueryAttribute>().Any())
@@ -263,6 +278,12 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
         }
 
         Add(StatusCodes.Status401Unauthorized, ErrorSource.Identity);
+
+        // Only where payments are on, and for a Heimdall user; the path decides, as it does for the middleware.
+        if (SubscriptionGateMiddleware.IsGated(new PathString("/" + context.ApiDescription.RelativePath?.TrimStart('/'))))
+        {
+            Add(StatusCodes.Status402PaymentRequired, ErrorSource.SubscriptionGate);
+        }
 
         if (metadata.OfType<RoleRequirementAttribute>().Any())
         {
@@ -293,7 +314,9 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
 
         Add(StatusCodes.Status500InternalServerError, ErrorSource.Exception);
 
-        if (parameters.Any(parameter => parameter.Source == BindingSource.Body))
+        // An action that reads its raw body itself binds none, and declares the limit it reads it under.
+        if (parameters.Any(parameter => parameter.Source == BindingSource.Body) ||
+            metadata.OfType<IRequestSizeLimitMetadata>().Any())
         {
             foreach (var status in RequestBodyStatuses)
             {
@@ -322,6 +345,18 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             .Select(response => response.Type!)
             .FirstOrDefault(IsEnvelope);
 
+    /// <summary>
+    ///     The envelope an action declares for an error status with <c>[ProducesResponseType]</c>, which wins over
+    ///     the success envelope: a refusal that carries its own data (<c>BillingRefusal</c>) says so in the contract.
+    /// </summary>
+    private static Type? Declared(OperationFilterContext context, int status) =>
+        status >= 400
+            ? context.ApiDescription.SupportedResponseTypes
+                .Where(response => response.StatusCode == status && response.Type is not null)
+                .Select(response => response.Type!)
+                .FirstOrDefault(IsEnvelope)
+            : null;
+
     private static bool IsEnvelope(Type type)
     {
         for (var current = type; current is not null; current = current.BaseType)
@@ -342,6 +377,7 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
         SortedSet<ErrorSource> sources,
         Type? envelope,
         OperationFilterContext context,
+        IList<object> metadata,
         bool retryAfter)
     {
         var content = new Dictionary<string, IOpenApiMediaType>();
@@ -398,16 +434,30 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
 
         return new OpenApiResponse
         {
-            Description = $"{Reason(status)}. {string.Join(" ", sources.Select(source => Sentence(status, source)))}",
+            Description =
+                $"{Reason(status)}. {string.Join(" ", sources.Select(source => Sentence(status, source, metadata)))}",
             Headers = headers.Count > 0 ? headers : null,
             Content = content.Count > 0 ? content : null
         };
     }
 
+    /// <summary>The budget of the rate-limit policy the operation is under, as registered.</summary>
+    private static string RateLimitBudget(IList<object> metadata) =>
+        metadata.OfType<EnableRateLimitingAttribute>().LastOrDefault()?.PolicyName ==
+        BillingWebhookController.RateLimitPolicy
+            ? $"{BillingWebhookController.RateLimitPermits} a minute"
+            : "10 a minute";
+
+    /// <summary>The operation's own body limit, or Kestrel's default.</summary>
+    private static string BodyLimit(IList<object> metadata) =>
+        metadata.OfType<IRequestSizeLimitMetadata>().LastOrDefault()?.MaxRequestBodySize is { } bytes
+            ? string.Create(CultureInfo.InvariantCulture, $"{bytes:N0} bytes for this operation")
+            : "30,000,000 bytes by default";
+
     private static string Reason(int status) =>
         Reasons.TryGetValue(status, out var reason) ? reason : status.ToString(CultureInfo.InvariantCulture);
 
-    private static string Sentence(int status, ErrorSource source) => source switch
+    private static string Sentence(int status, ErrorSource source, IList<object> metadata) => source switch
     {
         ErrorSource.Binding =>
             "The request could not be bound: a body, form or query value is missing or malformed; `errors` names it.",
@@ -423,6 +473,13 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             "No body.",
         ErrorSource.Identity =>
             "A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body.",
+        ErrorSource.SubscriptionGate =>
+            "Only where the instance takes payments, for a Heimdall user: the caller has no subscription that " +
+            "admits the server (`data.code` is `subscription-required`). An operation that needs Open Finance or " +
+            "a running synchronization also answers `open-finance-required` or `payment-overdue` here. " +
+            "Not answered on the routes a person without a subscription can still call (`/api/me` and its " +
+            "consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`, `/api/auth`, " +
+            "`/api/currencies`, `/healthcheck`).",
         ErrorSource.Role => "The caller's role is not one the operation admits.",
         ErrorSource.InstallationAdministrator =>
             "The caller does not administer the installation: problem details, as `application/problem+json`.",
@@ -431,7 +488,7 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             "`application/problem+json`.",
         ErrorSource.Consumes => "The request is not the form the operation reads (`multipart/form-data`). No body.",
         ErrorSource.RateLimit =>
-            "The caller's address has spent this group of operations' budget (10 a minute). No body.",
+            $"The caller's address has spent this group of operations' budget ({RateLimitBudget(metadata)}). No body.",
         ErrorSource.FormBody =>
             "The form could not be read: it arrived slower than the minimum data rate, was badly framed or chunked, " +
             "or is over the form's limits; `errors` says which.",
@@ -443,7 +500,7 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
         {
             StatusCodes.Status413PayloadTooLarge =>
                 "Kestrel refused the request body as the action read it: it is over the maximum request body " +
-                "size (30,000,000 bytes by default). As `application/json` only.",
+                $"size ({BodyLimit(metadata)}). As `application/json` only.",
             StatusCodes.Status408RequestTimeout =>
                 "Kestrel refused the request body as the action read it: it arrived slower than the minimum data " +
                 "rate (240 bytes a second after a 5-second grace period, by default). As `application/json` only.",

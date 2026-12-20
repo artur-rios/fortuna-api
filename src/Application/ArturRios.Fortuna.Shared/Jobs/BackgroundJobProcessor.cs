@@ -43,6 +43,16 @@ public sealed class BackgroundJobProcessor(
             await TrySaveRequeueAsync(job);
             throw;
         }
+        catch (BackgroundJobRetryException exception)
+        {
+            // The handler's work could not go on for a reason that passes: the job waits on the queue again, which
+            // the host backs off and bounds, and the handler bounds how often its work may be tried.
+            logger.LogWarning(exception, "Background job {JobId} of type {JobType} will be retried", job.Id, job.Type);
+            job = await TryFindAsync(jobId) ?? job;
+            job.Requeue();
+            await TrySaveRequeueAsync(job);
+            throw;
+        }
         catch (Exception exception)
         {
             // Last resort: handlers report expected failures as errors, so this is a defect.
@@ -65,6 +75,21 @@ public sealed class BackgroundJobProcessor(
 
         // The outcome is already decided; stopping the host must not leave it unrecorded.
         await store.SaveAsync(job, CancellationToken.None);
+    }
+
+    private async Task<BackgroundJob?> TryFindAsync(Guid jobId)
+    {
+        try
+        {
+            // A handler's store may have detached the job (see below): the tracked instance is the one to save.
+            return await store.FindAsync(jobId, CancellationToken.None);
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning(exception, "Could not read background job {JobId} again", jobId);
+
+            return null;
+        }
     }
 
     private async Task TrySaveRequeueAsync(BackgroundJob job)

@@ -49,6 +49,11 @@
 #define FORTUNA_STATUS_CONFLICT 409
 
 /**
+ * The upload is larger than the core accepts (a personal-data archive over this build's limit).
+ */
+#define FORTUNA_STATUS_PAYLOAD_TOO_LARGE 413
+
+/**
  * Persistence or another unexpected native-core operation failed.
  */
 #define FORTUNA_STATUS_INTERNAL_ERROR 500
@@ -243,6 +248,8 @@ int fortuna_api_local_accounts_status_get(const char *request_json, char **respo
 int fortuna_api_me_get(const char *request_json, char **response_json); /* GET /api/me */
 int fortuna_api_me_data_export_post(const char *request_json, char **response_json); /* POST /api/me/data-export */
 int fortuna_api_me_data_export_by_job_id_get(const char *request_json, char **response_json); /* GET /api/me/data-export/{jobId} */
+int fortuna_api_me_data_import_post(const char *request_json, char **response_json); /* POST /api/me/data-import */
+int fortuna_api_me_data_import_by_job_id_get(const char *request_json, char **response_json); /* GET /api/me/data-import/{jobId} */
 int fortuna_api_me_erasure_post(const char *request_json, char **response_json); /* POST /api/me/erasure */
 int fortuna_api_projections_cash_flow_get(const char *request_json, char **response_json); /* GET /api/projections/cash-flow */
 int fortuna_api_projections_commitments_get(const char *request_json, char **response_json); /* GET /api/projections/commitments */

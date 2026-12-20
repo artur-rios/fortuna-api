@@ -211,6 +211,8 @@ process at startup rather than surfacing as a failure later (IR-08).
 | Subscription ends | `FORTUNA_SUBSCRIPTION_RETENTION_DAYS`, `FORTUNA_SUBSCRIPTION_WARNING_DAYS` | Days an ended subscription's data is kept (default `30`, 1 to 365) and days before the deletion that the warning is sent (default `7`, less than the retention). |
 | Hermes | `FORTUNA_HERMES_BASE_URL`, `FORTUNA_HERMES_API_KEY` | Read only with payments on, required then (IR-30). The key is **secret**. |
 | Archive import | `FORTUNA_ARCHIVE_IMPORT_MAX_BYTES` | The largest archive `POST /api/me/data-import` accepts; default 2 GiB, room for the plans' 1 GiB of attachments and the data. |
+| Archive import | `FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES` | The most bytes an archive's manifest and data parts may inflate to; default 128 MiB. |
+| Archive import | `FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS` | The most records an archive's restored parts may count, checked from the manifest before any part is parsed; default 500 000. |
 | Logging | `FORTUNA_LOG_DIRECTORY`, `FORTUNA_LOG_LEVEL` | The log directory is a mounted volume in a container. |
 
 No secret value appears in this document, in the repository, or in a log line. The `docker/*.env.example`

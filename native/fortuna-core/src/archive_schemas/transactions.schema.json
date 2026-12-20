@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fortuna FinancialTransaction portability records",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "records"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "amount": {
+            "type": "string",
+            "pattern": "^-?[0-9]\u002B(?:\\.[0-9]\u002B)?$"
+          },
+          "appliedRate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^-?[0-9]\u002B(?:\\.[0-9]\u002B)?$"
+          },
+          "categoryId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "counterpartyId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "creditCardId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "currencyCode": {
+            "type": "string"
+          },
+          "deletionCascadeId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "Expense",
+              "Earning"
+            ]
+          },
+          "financialAccountId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "importedRecordId": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "installmentNumber": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "installmentPlanId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "isDeleted": {
+            "type": "boolean"
+          },
+          "isLateArriving": {
+            "type": "boolean"
+          },
+          "isManuallyCorrected": {
+            "type": "boolean"
+          },
+          "isPossibleDuplicate": {
+            "type": "boolean"
+          },
+          "isReconciled": {
+            "type": "boolean"
+          },
+          "occurredOn": {
+            "type": "string",
+            "format": "date"
+          },
+          "originalAmount": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^-?[0-9]\u002B(?:\\.[0-9]\u002B)?$"
+          },
+          "originalCurrencyCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "publicId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "rateDate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date"
+          },
+          "recurringTransactionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "sourceType": {
+            "type": "string",
+            "enum": [
+              "Manual",
+              "Pluggy",
+              "Excel",
+              "Pdf"
+            ]
+          },
+          "statementId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "userId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "tagsIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -16,6 +16,7 @@ public sealed class UserProfileMap : IEntityTypeConfiguration<UserProfile>
         builder.HasKey(x => x.Id);
         builder.Property(x => x.PublicId).IsRequired();
         builder.Property(x => x.ExternalSubject).HasColumnType("text");
+        builder.Property(x => x.Email).HasMaxLength(320);
         builder.Property(x => x.DisplayName).HasMaxLength(200).IsRequired();
         builder.Property(x => x.DisplayCurrencyId).IsRequired();
         builder.Property(x => x.IsDeleted).HasDefaultValue(false).IsRequired();

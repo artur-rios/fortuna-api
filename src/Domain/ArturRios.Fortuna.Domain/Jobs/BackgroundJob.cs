@@ -92,6 +92,23 @@ public sealed class BackgroundJob
         FailureReason = null;
     }
 
+    /// <summary>
+    ///     Puts back a job that finished while the work it stands for did not (a run that found its work held by
+    ///     another run, which then stopped): start-up reconciliation runs it again.
+    /// </summary>
+    public void Reopen()
+    {
+        if (State is not (BackgroundJobState.Succeeded or BackgroundJobState.Failed))
+        {
+            throw new InvalidOperationException($"A {State} job cannot be reopened.");
+        }
+
+        State = BackgroundJobState.Pending;
+        StartedAt = null;
+        CompletedAt = null;
+        FailureReason = null;
+    }
+
     public void Retry()
     {
         JobLifecycle.EnsureCanRetry(Phase, "job");

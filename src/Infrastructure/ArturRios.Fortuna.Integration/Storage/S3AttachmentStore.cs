@@ -8,6 +8,8 @@ namespace ArturRios.Fortuna.Integration.Storage;
 
 public sealed class S3AttachmentStore(IAmazonS3 client, string bucket) : IAttachmentStore
 {
+    private const int MaximumDeleteBatch = 1000;
+
     public async Task WriteAsync(string key, Stream content, CancellationToken cancellationToken)
     {
         Validate(key);
@@ -48,6 +50,40 @@ public sealed class S3AttachmentStore(IAmazonS3 client, string bucket) : IAttach
     {
         Validate(key);
         await client.DeleteObjectAsync(bucket, key, cancellationToken);
+    }
+
+    // S3 lists at most 1000 keys a page and deletes at most 1000 a request: each page is deleted as it is read.
+    public async Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken)
+    {
+        Validate(prefix);
+        string? continuation = null;
+        do
+        {
+            var page = await client.ListObjectsV2Async(new ListObjectsV2Request
+            {
+                BucketName = bucket,
+                Prefix = prefix,
+                ContinuationToken = continuation
+            }, cancellationToken);
+            var keys = (page.S3Objects ?? []).Select(item => item.Key).ToList();
+            foreach (var batch in keys.Chunk(MaximumDeleteBatch))
+            {
+                var response = await client.DeleteObjectsAsync(new DeleteObjectsRequest
+                {
+                    BucketName = bucket,
+                    Objects = batch.Select(key => new KeyVersion { Key = key }).ToList(),
+                    Quiet = true
+                }, cancellationToken);
+                if (response.DeleteErrors is { Count: > 0 } errors)
+                {
+                    throw new IOException(
+                        $"Deleting {errors.Count} stored objects failed, among them {errors[0].Key}: {errors[0].Code}.");
+                }
+            }
+
+            continuation = page.IsTruncated == true ? page.NextContinuationToken : null;
+        }
+        while (continuation is not null);
     }
 
     public async Task<bool> IsHealthyAsync(CancellationToken cancellationToken)

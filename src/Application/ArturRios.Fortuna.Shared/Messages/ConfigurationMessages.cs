@@ -62,6 +62,12 @@ public static class ConfigurationMessages
     public static string MustDiffer(string key, string otherKey) =>
         $"Environment variable '{key}' must differ from '{otherKey}'.";
 
+    public static string MustBeBelow(string key, string otherKey) =>
+        $"Environment variable '{key}' must be less than '{otherKey}'.";
+
+    public static string RetentionDaysRange(string key, int maximum) =>
+        $"Environment variable '{key}' must be a whole number of days from 1 to {maximum}.";
+
     public static string CronInvalid(string key, string reason) =>
         $"{key} must be a valid five-field UTC cron expression: {reason}";
 

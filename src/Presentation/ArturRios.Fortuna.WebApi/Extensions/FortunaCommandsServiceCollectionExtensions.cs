@@ -50,6 +50,21 @@ public static class FortunaCommandsServiceCollectionExtensions
         services.AddAuditedCommandHandler<CheckInvitationCodeThroughApiCommand,
             CheckInvitationCodeThroughApiCommandOutput, CheckInvitationCodeThroughApiCommandHandler,
             CheckInvitationCodeThroughApiCommandValidator>();
+        // Not audited: an anonymous provider's event, recorded in billing_event itself.
+        services.AddScoped<ICommandHandlerAsync<ReceiveBillingEventCommand,
+            ReceiveBillingEventCommandOutput>, ReceiveBillingEventCommandHandler>();
+        services.AddAuditedCommandHandler<StartCheckoutCommand,
+            StartCheckoutCommandOutput, StartCheckoutCommandHandler, StartCheckoutCommandValidator>();
+        services.AddAuditedCommandHandler<ChangePlanCommand,
+            ChangePlanCommandOutput, ChangePlanCommandHandler, ChangePlanCommandValidator>();
+        services.AddAuditedCommandHandler<CancelSubscriptionCommand,
+            CancelSubscriptionCommandOutput, CancelSubscriptionCommandHandler>();
+        services.AddAuditedCommandHandler<GrantPlanCommand,
+            GrantPlanCommandOutput, GrantPlanCommandHandler, GrantPlanCommandValidator>();
+        services.AddAuditedCommandHandler<RemoveGrantCommand,
+            RemoveGrantCommandOutput, RemoveGrantCommandHandler>();
+        services.AddAuditedCommandHandler<OpenCustomerAreaCommand,
+            OpenCustomerAreaCommandOutput, OpenCustomerAreaCommandHandler>();
         services.AddScoped<ICommandHandlerAsync<GetRegistrationModeThroughApiCommand,
             GetRegistrationModeThroughApiCommandOutput>, GetRegistrationModeThroughApiCommandHandler>();
         services.AddAuditedCommandHandler<ResetPasswordThroughApiCommand,
@@ -106,6 +121,9 @@ public static class FortunaCommandsServiceCollectionExtensions
             RequestDataExportCommandValidator>();
         services.AddAuditedCommandHandler<RequestPersonalDataExportCommand,
             RequestPersonalDataExportCommandOutput, RequestPersonalDataExportCommandHandler>();
+        services.AddAuditedCommandHandler<RequestPersonalDataImportCommand,
+            RequestPersonalDataImportCommandOutput, RequestPersonalDataImportCommandHandler,
+            RequestPersonalDataImportCommandValidator>();
         services.AddAuditedCommandHandler<GrantProcessingConsentCommand,
             GrantProcessingConsentCommandOutput, GrantProcessingConsentCommandHandler,
             GrantProcessingConsentCommandValidator>();

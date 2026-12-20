@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -6,8 +6,11 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::archive_format;
+use crate::archive_import::RestorePlan;
 use crate::connection::{Connections, Lent};
-use crate::personal_archive::{self, PersonalDataSnapshot};
+use crate::operation::DEFAULT_CURRENCY;
+use crate::personal_archive::{self, PersonalDataSnapshot, StoredRecord};
 
 /// What a soft delete, a restore or a hard delete did to a record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +21,101 @@ pub(crate) enum DeletionOutcome {
     NotSoftDeleted,
     /// A change to a transaction that belongs to, or paid, a settled credit-card statement.
     Frozen,
+    /// A hard delete the HTTP host refuses while other records still need the record.
+    Referenced(Refusal),
+}
+
+/// Why a hard delete is refused, as the HTTP host's lifecycle stores answer
+/// (`docs/archive-format.md`, rule 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// A live transaction (or, for a category, a live recurring transaction) names it.
+    LiveTransactions,
+    /// A live goal names it.
+    LiveGoal,
+    /// Another record the HTTP host keeps (a budget, a goal, a recurring transaction, a live
+    /// transfer leg, an installment or a statement settlement) still needs it.
+    Dependents,
+}
+
+/// Whether any of the owner's records, other than `erased`, names one of the `erased` records
+/// (resource and id) by the archive's references (`docs/archive-format.md`, "References").
+pub(crate) fn named_by_others(
+    connection: &Connection,
+    user_id: Uuid,
+    erased: &[(&str, Uuid)],
+) -> Result<bool, StoreError> {
+    let user = user_id.to_string();
+    let mut targets: HashMap<&str, HashSet<String>> = HashMap::new();
+    let mut erased_by_resource: HashMap<&str, HashSet<String>> = HashMap::new();
+    for (resource, id) in erased {
+        if let Some(part) = archive_format::part_of(resource) {
+            targets.entry(part).or_default().insert(id.to_string());
+        }
+        erased_by_resource
+            .entry(resource)
+            .or_default()
+            .insert(id.to_string());
+    }
+    for (part, field, named) in archive_format::REFERENCES {
+        let Some(ids) = targets.get(named) else {
+            continue;
+        };
+        let Some(referrer) = archive_format::resource_of(part) else {
+            continue;
+        };
+        let going = erased_by_resource.get(referrer);
+        let path = archive_format::reference_path(part, field);
+        let mut statement = connection
+            .prepare(
+                "SELECT public_id, body_json, archive_extra_json
+                 FROM native_offline_record WHERE user_id = ?1 AND resource = ?2",
+            )
+            .map_err(|_| StoreError)?;
+        let rows = statement
+            .query_map(params![user, referrer], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|_| StoreError)?;
+        for row in rows {
+            let (public_id, body, extra) = row.map_err(|_| StoreError)?;
+            let public_id = archive_format::canonical_uuid(&public_id).unwrap_or(public_id);
+            if going.is_some_and(|going| going.contains(&public_id)) {
+                continue;
+            }
+            let source: Value = match (path, extra) {
+                (Some(_), _) => serde_json::from_str(&body).map_err(|_| StoreError)?,
+                (None, Some(extra)) => serde_json::from_str(&extra).map_err(|_| StoreError)?,
+                (None, None) => continue,
+            };
+            let value = path.map_or_else(
+                || source.get(field),
+                |path| {
+                    path.split('.')
+                        .try_fold(&source, |value, name| value.get(name))
+                },
+            );
+            let names = |value: &Value| {
+                value
+                    .as_str()
+                    .and_then(archive_format::canonical_uuid)
+                    .is_some_and(|named| ids.contains(&named))
+            };
+            let named_here = match value {
+                Some(Value::Array(list)) => list.iter().any(names),
+                Some(value) => names(value),
+                None => false,
+            };
+            if named_here {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Clone, Debug)]
@@ -68,14 +166,23 @@ impl NativeStore {
 
     /// A job a stopped process left pending or running (it was killed, or crashed) has no
     /// worker any more: it is failed as interrupted, so it can be retried instead of polled
-    /// forever. This runs before the core starts any worker; finished jobs are left alone.
+    /// forever. This runs before the core starts any worker; finished jobs are left alone, and
+    /// so are import jobs restored from a personal-data archive (the only jobs with archive
+    /// fields kept aside): no worker of this core ever ran them, and they keep the status the
+    /// archive gave them.
     fn fail_interrupted_jobs(&self) -> Result<(), StoreError> {
-        let timestamp = crate::wire_timestamp(chrono::Utc::now());
+        let now = chrono::Utc::now();
+        let timestamp = crate::wire_timestamp(now);
+        let expires_at = crate::wire_timestamp(now + chrono::Duration::hours(24));
         self.with_connection(|connection| {
+            // An archive import is readable for a day after it ends, as a finished one is; it
+            // is not re-run: its archive was held only in memory.
             connection.execute(
-                "UPDATE native_operation_job SET status = 4, failure_reason = ?1, updated_at = ?2
-                 WHERE status IN (1, 2)",
-                params![INTERRUPTED, timestamp],
+                "UPDATE native_operation_job SET status = 4, failure_reason = ?1, updated_at = ?2,
+                     request_json = CASE WHEN kind = ?3
+                         THEN json_set(request_json, '$.expiresAt', ?4) ELSE request_json END
+                 WHERE status IN (1, 2) AND archive_extra_json IS NULL",
+                params![INTERRUPTED, timestamp, DATA_IMPORT, expires_at],
             )
         })?;
         Ok(())
@@ -206,8 +313,8 @@ impl NativeStore {
         transaction
             .execute(
                 "INSERT INTO native_user_profile(public_id, display_name, display_currency, created_at, updated_at)
-                 VALUES (?1, ?2, 'BRL', ?3, ?3)",
-                params![user_id.to_string(), display_name, timestamp],
+                 VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![user_id.to_string(), display_name, DEFAULT_CURRENCY, timestamp],
             )
             .map_err(|_| StoreError)?;
         transaction
@@ -549,67 +656,48 @@ impl NativeStore {
         resource: &str,
         id: Uuid,
         deleted: bool,
-        hard: bool,
         timestamp: &str,
     ) -> Result<DeletionOutcome, StoreError> {
         let mut connection = self.open()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError)?;
-        // As the HTTP host's lifecycle stores: a record is restored or erased only once it is
-        // soft-deleted, and a refusal changes nothing.
-        if hard || !deleted {
-            let soft_deleted: Option<bool> = transaction
-                .query_row(
-                    "SELECT is_deleted FROM native_offline_record WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
-                    params![user_id.to_string(), resource, id.to_string()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| StoreError)?;
-            match soft_deleted {
-                None => return Ok(DeletionOutcome::NotFound),
-                Some(false) => return Ok(DeletionOutcome::NotSoftDeleted),
-                Some(true) => {}
-            }
-        }
-        let changed = if hard {
-            transaction.execute(
-                "DELETE FROM native_offline_record WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+        let current: Option<(String, bool)> = transaction
+            .query_row(
+                "SELECT body_json, is_deleted FROM native_offline_record WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
                 params![user_id.to_string(), resource, id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-        } else {
-            let current: Option<String> = transaction
-                .query_row(
-                    "SELECT body_json FROM native_offline_record WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
-                    params![user_id.to_string(), resource, id.to_string()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| StoreError)?;
-            let Some(json) = current else {
-                return Ok(DeletionOutcome::NotFound);
-            };
-            let mut value: Value = serde_json::from_str(&json).map_err(|_| StoreError)?;
-            let object = value.as_object_mut().ok_or(StoreError)?;
-            object.insert("isDeleted".to_owned(), Value::Bool(deleted));
-            object.insert("updatedAt".to_owned(), Value::String(timestamp.to_owned()));
-            transaction.execute(
+            .optional()
+            .map_err(|_| StoreError)?;
+        let Some((json, soft_deleted)) = current else {
+            return Ok(DeletionOutcome::NotFound);
+        };
+        // As the HTTP host's lifecycle stores: a record is restored only once it is soft-deleted,
+        // and a refusal changes nothing. A hard delete is `hard_delete`'s.
+        if !deleted && !soft_deleted {
+            return Ok(DeletionOutcome::NotSoftDeleted);
+        }
+        let mut value: Value = serde_json::from_str(&json).map_err(|_| StoreError)?;
+        let object = value.as_object_mut().ok_or(StoreError)?;
+        object.insert("isDeleted".to_owned(), Value::Bool(deleted));
+        object.insert("updatedAt".to_owned(), Value::String(timestamp.to_owned()));
+        let changed = transaction
+            .execute(
                 "UPDATE native_offline_record SET body_json = ?1, is_deleted = ?2, updated_at = ?3
                  WHERE user_id = ?4 AND resource = ?5 AND public_id = ?6",
-                params![serde_json::to_string(&value).map_err(|_| StoreError)?, deleted, timestamp,
-                    user_id.to_string(), resource, id.to_string()],
+                params![
+                    serde_json::to_string(&value).map_err(|_| StoreError)?,
+                    deleted,
+                    timestamp,
+                    user_id.to_string(),
+                    resource,
+                    id.to_string()
+                ],
             )
-        }
-        .map_err(|_| StoreError)?;
+            .map_err(|_| StoreError)?;
         if changed > 0 {
-            let operation = if hard {
-                "HardDelete"
-            } else if deleted {
-                "Delete"
-            } else {
-                "Restore"
-            };
+            let operation = if deleted { "Delete" } else { "Restore" };
             append_audit(
                 &transaction,
                 user_id,
@@ -816,8 +904,15 @@ impl NativeStore {
         })?;
 
         let snapshot = self.personal_data_snapshot(user_id)?;
-        let content =
-            personal_archive::build(snapshot, generated_at, expires_at).map_err(|_| StoreError)?;
+        let content = match personal_archive::build(snapshot, generated_at, expires_at) {
+            Ok(content) => content,
+            // A record the archive cannot hold fails the job with a reason that names its part,
+            // id and field (never its values), so the owner can find and fix it.
+            Err(error) => {
+                let reason = format!("{ARCHIVE_FAILED} {error}.");
+                return self.record_personal_archive_failure(user_id, id, generated_at, &reason);
+            }
+        };
         let mut connection = self.open()?;
         let transaction = connection.transaction().map_err(|_| StoreError)?;
         transaction
@@ -844,14 +939,22 @@ impl NativeStore {
         id: Uuid,
         timestamp: &str,
     ) -> Result<(), StoreError> {
+        self.record_personal_archive_failure(user_id, id, timestamp, ARCHIVE_FAILED)
+    }
+
+    fn record_personal_archive_failure(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+        timestamp: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
         self.with_connection(|connection| {
             connection.execute(
                 "UPDATE native_operation_job
-                     SET status = 4, progress = 100,
-                         failure_reason = 'The personal data archive could not be generated.',
-                         updated_at = ?1
-                     WHERE user_id = ?2 AND public_id = ?3 AND kind = '/api/me/data-export'",
-                params![timestamp, user_id.to_string(), id.to_string()],
+                     SET status = 4, progress = 100, failure_reason = ?1, updated_at = ?2
+                     WHERE user_id = ?3 AND public_id = ?4 AND kind = '/api/me/data-export'",
+                params![reason, timestamp, user_id.to_string(), id.to_string()],
             )?;
             Ok(())
         })
@@ -902,7 +1005,7 @@ impl NativeStore {
                 params![user],
                 |row| {
                     Ok(serde_json::json!({
-                        "publicId": row.get::<_, String>(0)?,
+                        "id": row.get::<_, String>(0)?,
                         "displayName": row.get::<_, String>(1)?,
                         "displayCurrencyCode": row.get::<_, Option<String>>(2)?,
                         "createdAt": row.get::<_, String>(3)?,
@@ -911,31 +1014,73 @@ impl NativeStore {
                 },
             )
             .map_err(|_| StoreError)?;
+        // The account's name and times only: its secret and recovery codes never leave.
+        let local_account = connection
+            .query_row(
+                "SELECT public_id, name, created_at, updated_at
+                 FROM native_local_account WHERE user_id = ?1",
+                params![user],
+                |row| {
+                    Ok(serde_json::json!({
+                        "id": row.get::<_, String>(0)?,
+                        "name": row.get::<_, String>(1)?,
+                        "createdAt": row.get::<_, String>(2)?,
+                        "updatedAt": row.get::<_, String>(3)?,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(|_| StoreError)?;
 
-        let mut records = BTreeMap::<String, Vec<Value>>::new();
+        let mut records = BTreeMap::<String, Vec<StoredRecord>>::new();
         let mut statement = connection
             .prepare(
-                "SELECT resource, body_json FROM native_offline_record
+                "SELECT resource, body_json, archive_extra_json FROM native_offline_record
                  WHERE user_id = ?1 ORDER BY resource, created_at, public_id",
             )
             .map_err(|_| StoreError)?;
         let rows = statement
             .query_map(params![user], |row| {
                 let body: String = row.get(1)?;
+                let extra: Option<String> = row.get(2)?;
+                let parse = |json: &str| {
+                    serde_json::from_str::<Value>(json).map_err(|_| rusqlite::Error::InvalidQuery)
+                };
                 Ok((
                     row.get::<_, String>(0)?,
-                    serde_json::from_str(&body).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    StoredRecord {
+                        body: parse(&body)?,
+                        extra: extra.as_deref().map(parse).transpose()?,
+                    },
                 ))
             })
             .map_err(|_| StoreError)?;
         for row in rows {
-            let (resource, value) = row.map_err(|_| StoreError)?;
-            records.entry(resource).or_default().push(value);
+            let (resource, record) = row.map_err(|_| StoreError)?;
+            records.entry(resource).or_default().push(record);
         }
         drop(statement);
 
         let audit_entries = audit_entries_on(&connection, user_id)?;
         let jobs = list_jobs_on(&connection, user_id)?;
+        let mut job_extras = HashMap::new();
+        let mut statement = connection
+            .prepare(
+                "SELECT public_id, archive_extra_json FROM native_operation_job
+                 WHERE user_id = ?1 AND archive_extra_json IS NOT NULL",
+            )
+            .map_err(|_| StoreError)?;
+        let rows = statement
+            .query_map(params![user], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|_| StoreError)?;
+        for row in rows {
+            let (job, extra) = row.map_err(|_| StoreError)?;
+            let extra: Value = serde_json::from_str(&extra).map_err(|_| StoreError)?;
+            job_extras.insert(job.to_lowercase(), extra);
+        }
+        drop(statement);
         let import_jobs = jobs
             .iter()
             .filter(|job| {
@@ -943,7 +1088,12 @@ impl NativeStore {
                     .as_str()
                     .is_some_and(|kind| kind.starts_with("/api/imports/"))
             })
-            .cloned()
+            .map(|job| StoredRecord {
+                body: job.clone(),
+                extra: job["id"]
+                    .as_str()
+                    .and_then(|id| job_extras.remove(&id.to_lowercase())),
+            })
             .collect();
         let export_history = jobs
             .into_iter()
@@ -954,12 +1104,230 @@ impl NativeStore {
             })
             .collect();
         Ok(PersonalDataSnapshot {
+            owner: user,
             profile,
+            local_account,
             records,
             audit_entries,
             import_jobs,
             export_history,
         })
+    }
+
+    /// Whether the owner holds any record but the profile and the local account: what an
+    /// `empty`-mode import refuses (FR-EX-17, UC-92 AF-01). Import jobs are records of the
+    /// archive; export jobs, archive imports and manual exchange rates are not.
+    pub(crate) fn holds_records(&self, user_id: Uuid) -> Result<bool, StoreError> {
+        holds_records_on(&*self.open()?, &user_id.to_string()).map_err(|_| StoreError)
+    }
+
+    /// Whether another of the owner's jobs is pending or running (see [`JOBS_RUNNING`]).
+    pub(crate) fn runs_jobs(&self, user_id: Uuid) -> Result<bool, StoreError> {
+        runs_jobs_on(&*self.open()?, &user_id.to_string()).map_err(|_| StoreError)
+    }
+
+    /// Marks the owner's archive import `id` running.
+    pub(crate) fn begin_data_import(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+        timestamp: &str,
+    ) -> Result<(), StoreError> {
+        self.with_connection(|connection| {
+            connection.execute(
+                "UPDATE native_operation_job
+                 SET status = 2, progress = 50, failure_reason = NULL, updated_at = ?1
+                 WHERE user_id = ?2 AND public_id = ?3 AND kind = ?4",
+                params![timestamp, user_id.to_string(), id.to_string(), DATA_IMPORT],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Fails the owner's archive import `id` with `reason`, readable until `expires_at`.
+    pub(crate) fn fail_data_import(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+        reason: &str,
+        timestamp: &str,
+        expires_at: &str,
+    ) -> Result<(), StoreError> {
+        self.with_connection(|connection| {
+            connection.execute(
+                "UPDATE native_operation_job
+                 SET status = 4, progress = 100, failure_reason = ?1, updated_at = ?2,
+                     request_json = json_set(request_json, '$.expiresAt', ?3)
+                 WHERE user_id = ?4 AND public_id = ?5 AND kind = ?6",
+                params![
+                    reason,
+                    timestamp,
+                    expires_at,
+                    user_id.to_string(),
+                    id.to_string(),
+                    DATA_IMPORT
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Restores the archive's `plan` into the owner's account as import `id` completes, in one
+    /// transaction: a refused or failed restore leaves the core unchanged (FR-EX-20). `replace`
+    /// first removes the owner's records, jobs and archives, keeping the profile, the local
+    /// account, the archive imports and the manual exchange rates (no part holds them); `empty` refuses an account that holds records. Every
+    /// record is inserted with the archive's identity, times, deleted state and kept-aside
+    /// fields, bypassing [`RecordTransaction::insert`]'s stamping, and the import is audited as
+    /// one operation.
+    pub(crate) fn restore_archive(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+        mut plan: RestorePlan,
+        replace: bool,
+        timestamp: &str,
+        expires_at: &str,
+    ) -> Result<RestoreOutcome, StoreError> {
+        let mut connection = self.open()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| StoreError)?;
+        let user = user_id.to_string();
+        if replace {
+            // Checked again in the write transaction: a job may have started since the request.
+            if runs_jobs_on(&transaction, &user).map_err(|_| StoreError)? {
+                return Ok(RestoreOutcome::Refused(JOBS_RUNNING.to_owned()));
+            }
+            for resource in archived_resources_of(&transaction, &user).map_err(|_| StoreError)? {
+                transaction
+                    .execute(
+                        "DELETE FROM native_offline_record WHERE user_id = ?1 AND resource = ?2",
+                        params![user, resource],
+                    )
+                    .map_err(|_| StoreError)?;
+            }
+            // The archive imports stay: they are job state, not records, and one of them is
+            // running this restore.
+            for sql in [
+                "DELETE FROM native_personal_archive WHERE job_id IN (
+                     SELECT public_id FROM native_operation_job
+                     WHERE user_id = ?1 AND kind <> ?2)",
+                "DELETE FROM native_import_file WHERE job_id IN (
+                     SELECT public_id FROM native_operation_job
+                     WHERE user_id = ?1 AND kind <> ?2)",
+                "DELETE FROM native_operation_job WHERE user_id = ?1 AND kind <> ?2",
+            ] {
+                transaction
+                    .execute(sql, params![user, DATA_IMPORT])
+                    .map_err(|_| StoreError)?;
+            }
+        } else if holds_records_on(&transaction, &user).map_err(|_| StoreError)? {
+            return Ok(RestoreOutcome::Refused(ACCOUNT_NOT_EMPTY.to_owned()));
+        }
+
+        // Each record is consumed as it is written, so its file is freed once it is stored.
+        for record in std::mem::take(&mut plan.records) {
+            let body = &record.body;
+            let inserted = transaction.execute(
+                "INSERT INTO native_offline_record(
+                     public_id, user_id, resource, body_json, is_deleted, created_at, updated_at,
+                     archive_extra_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    body["id"].as_str().unwrap_or_default(),
+                    user,
+                    record.resource,
+                    record.stored_body().map_err(|_| StoreError)?,
+                    body["isDeleted"].as_bool().unwrap_or(false),
+                    body["createdAt"].as_str().unwrap_or(timestamp),
+                    body["updatedAt"].as_str().unwrap_or(timestamp),
+                    record.extra.as_ref().map(Value::to_string),
+                ],
+            );
+            if inserted.is_err() {
+                return Ok(RestoreOutcome::Refused(records_refused(&record.resource)));
+            }
+        }
+        for job in &plan.jobs {
+            let body = &job.body;
+            let inserted = transaction.execute(
+                "INSERT INTO native_operation_job(
+                     public_id, user_id, kind, status, progress, request_json, created_at,
+                     updated_at, failure_reason, archive_extra_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    body["id"].as_str().unwrap_or_default(),
+                    user,
+                    body["kind"].as_str().unwrap_or_default(),
+                    body["status"].as_i64().unwrap_or(1),
+                    body["progress"].as_i64().unwrap_or(0),
+                    body.get("request")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(Map::new()))
+                        .to_string(),
+                    body["createdAt"].as_str().unwrap_or(timestamp),
+                    body["updatedAt"].as_str().unwrap_or(timestamp),
+                    body["failureReason"].as_str(),
+                    job.extra.as_ref().map(Value::to_string),
+                ],
+            );
+            match inserted {
+                Ok(_) => {}
+                // A job's id is unique on the installation, records' only per owner: an id
+                // another account's job holds is that account's, not a broken rule.
+                Err(error) if is_primary_key_conflict(&error) => {
+                    return Ok(RestoreOutcome::Refused(ARCHIVE_COLLIDES.to_owned()));
+                }
+                Err(_) => return Ok(RestoreOutcome::Refused(records_refused("import-jobs"))),
+            }
+        }
+        if let Some(profile) = &plan.profile {
+            transaction
+                .execute(
+                    "UPDATE native_user_profile
+                     SET display_name = ?1, display_currency = ?2, updated_at = ?3
+                     WHERE public_id = ?4",
+                    params![
+                        profile.display_name,
+                        profile.display_currency,
+                        timestamp,
+                        user
+                    ],
+                )
+                .map_err(|_| StoreError)?;
+        }
+        append_audit(
+            &transaction,
+            user_id,
+            DATA_IMPORT_ENTITY,
+            id,
+            DATA_IMPORT_OPERATION,
+            "Succeeded",
+            timestamp,
+        )
+        .map_err(|_| StoreError)?;
+        let completed = transaction
+            .execute(
+                "UPDATE native_operation_job
+                 SET status = 3, progress = 100, failure_reason = NULL, updated_at = ?1,
+                     request_json = json_set(request_json, '$.counts', json(?2), '$.expiresAt', ?3)
+                 WHERE user_id = ?4 AND public_id = ?5 AND kind = ?6",
+                params![
+                    timestamp,
+                    serde_json::to_string(&plan.counts).map_err(|_| StoreError)?,
+                    expires_at,
+                    user,
+                    id.to_string(),
+                    DATA_IMPORT
+                ],
+            )
+            .map_err(|_| StoreError)?;
+        // An erasure that ran meanwhile took the import with it: nothing is restored.
+        if completed != 1 {
+            return Err(StoreError);
+        }
+        transaction.commit().map_err(|_| StoreError)?;
+        Ok(RestoreOutcome::Restored)
     }
 
     /// A connection to the database: a new one, or in single-connection mode the store's one
@@ -1055,6 +1423,72 @@ fn list_jobs_on(connection: &Connection, user_id: Uuid) -> Result<Vec<Value>, St
     rows.map(|row| row.map_err(|_| StoreError)).collect()
 }
 
+/// Whether `error` is a primary-key (or unique) constraint failure.
+fn is_primary_key_conflict(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error().map(|error| error.extended_code.get()),
+        Some(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+    )
+}
+
+/// See [`NativeStore::holds_records`].
+fn holds_records_on(connection: &Connection, user: &str) -> rusqlite::Result<bool> {
+    if !archived_resources_of(connection, user)?.is_empty() {
+        return Ok(true);
+    }
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_operation_job
+                       WHERE user_id = ?1 AND kind LIKE '/api/imports/%')",
+        params![user],
+        |row| row.get(0),
+    )
+}
+
+/// Whether one of the owner's jobs other than an archive import, and not restored from an
+/// archive (those are never run), is pending or running: its worker would go on writing.
+fn runs_jobs_on(connection: &Connection, user: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_operation_job
+                       WHERE user_id = ?1 AND kind <> ?2 AND status IN (1, 2)
+                         AND archive_extra_json IS NULL)",
+        params![user, DATA_IMPORT],
+        |row| row.get(0),
+    )
+}
+
+/// The resources the owner holds records of that a personal-data archive has a part for. The
+/// others (the owner's manual exchange rates) are reference data in the API, outside the
+/// account's records: they never make an account "not empty", and a `replace` keeps them, since
+/// no archive could bring them back.
+fn archived_resources_of(connection: &Connection, user: &str) -> rusqlite::Result<Vec<String>> {
+    let mut statement = connection
+        .prepare("SELECT DISTINCT resource FROM native_offline_record WHERE user_id = ?1")?;
+    let resources = statement
+        .query_map(params![user], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(resources
+        .into_iter()
+        .filter(|resource| crate::archive_format::part_of(resource).is_some())
+        .collect())
+}
+
+/// The reason a restore gives when the store refuses the records of `resource`: the part, never
+/// the store's own words.
+fn records_refused(resource: &str) -> String {
+    format!(
+        "{}: the records break a rule of this core.",
+        crate::archive_format::part_of(resource).unwrap_or(resource)
+    )
+}
+
+/// What a restore did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RestoreOutcome {
+    Restored,
+    /// Nothing was written, for this reason.
+    Refused(String),
+}
+
 /// A storage failure. Written `StoreError`, the constant below, it is the ordinary one, as when
 /// this was a unit struct; [`StoreError::nested_connection`] says why an open was refused.
 #[derive(Debug, Clone, Copy)]
@@ -1134,6 +1568,31 @@ impl RecordTransaction<'_> {
             .map_err(|_| StoreError)?
             .map(|json| serde_json::from_str(&json).map_err(|_| StoreError))
             .transpose()
+    }
+
+    /// The archive fields the owner's record `id` of `resource` keeps aside, if any.
+    pub(crate) fn archive_extra(
+        &self,
+        resource: &str,
+        id: Uuid,
+    ) -> Result<Option<Value>, StoreError> {
+        self.transaction
+            .query_row(
+                "SELECT archive_extra_json FROM native_offline_record
+                 WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+                params![self.user_id.to_string(), resource, id.to_string()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|_| StoreError)?
+            .flatten()
+            .map(|json| serde_json::from_str(&json).map_err(|_| StoreError))
+            .transpose()
+    }
+
+    /// Whether any of the owner's other records names one of the `erased` records.
+    pub(crate) fn names_any(&self, erased: &[(&str, Uuid)]) -> Result<bool, StoreError> {
+        named_by_others(&self.transaction, self.user_id, erased)
     }
 
     /// Erases the owner's record `id` of `resource` for good, auditing it as a hard delete.
@@ -1687,6 +2146,49 @@ fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
          );
          INSERT OR IGNORE INTO native_schema_migration(version) VALUES (8);",
     )?;
+    // Version 10 (9 is a data migration): a record or import job restored from a personal-data
+    // archive keeps the archive's fields the core has no field of its own for, or computes,
+    // beside its body, so archiving it again writes them back (`docs/archive-format.md`, *kept
+    // aside*). Only the archive code reads and writes the columns.
+    let has_v10: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = 10)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v10 {
+        let transaction = connection.transaction()?;
+        for table in ["native_offline_record", "native_operation_job"] {
+            if !table_has_column(&transaction, table, "archive_extra_json")? {
+                transaction.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN archive_extra_json TEXT"),
+                    [],
+                )?;
+            }
+        }
+        // A kept deletion cascade belongs to the deletion the archive recorded: once the record
+        // is restored or deleted again, the core's own lifecycle owns it, and a record the core
+        // deleted itself is archived with its own id. Every path that flips `is_deleted`
+        // clears it here; an update that writes the column itself (a restore) is left alone.
+        transaction.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS native_offline_record_lifecycle_clears_cascade
+             AFTER UPDATE OF is_deleted ON native_offline_record
+             WHEN OLD.is_deleted <> NEW.is_deleted
+                  AND NEW.archive_extra_json IS NOT NULL
+                  AND NEW.archive_extra_json IS OLD.archive_extra_json
+             BEGIN
+                 UPDATE native_offline_record
+                    SET archive_extra_json =
+                        NULLIF(json_remove(NEW.archive_extra_json, '$.deletionCascadeId'), '{}')
+                  WHERE user_id = NEW.user_id AND resource = NEW.resource
+                    AND public_id = NEW.public_id;
+             END;",
+        )?;
+        transaction.execute(
+            "INSERT INTO native_schema_migration(version) VALUES (10)",
+            [],
+        )?;
+        transaction.commit()?;
+    }
     Ok(())
 }
 
@@ -1699,8 +2201,25 @@ pub(crate) fn record_id(record: &Value) -> Option<Uuid> {
 }
 
 const TRANSACTIONS: &str = "transactions";
+/// The kind of an archive import's job (UC-92).
+pub(crate) const DATA_IMPORT: &str = "/api/me/data-import";
+/// The code an `empty`-mode import of an account that holds records answers with.
+pub(crate) const ACCOUNT_NOT_EMPTY: &str = "account-not-empty";
+/// Why a replace is refused while another of the owner's jobs (an Excel or PDF import, a data
+/// export) is pending or running: replace deletes the jobs, and their workers would go on
+/// writing into the restored account.
+pub(crate) const JOBS_RUNNING: &str = "Another import or a data export of this account is still running; import the archive again once it has finished.";
+/// The reason a restore gives when the archive's ids are another account's (the API's
+/// `ArchiveImportMessages.ArchiveCollides`).
+const ARCHIVE_COLLIDES: &str =
+    "Records in this archive already belong to another account on this server.";
+/// The audit entry of a restore, as the API writes it.
+const DATA_IMPORT_ENTITY: &str = "DataImport";
+const DATA_IMPORT_OPERATION: &str = "ImportPersonalDataArchive";
 /// The failure reason of a job a stopped process left unfinished.
 const INTERRUPTED: &str = "interrupted";
+/// Why a personal-data archive failed; an archive error's reason follows it.
+const ARCHIVE_FAILED: &str = "The personal data archive could not be generated.";
 /// `TransactionSourceType.Manual`.
 const MANUAL_SOURCE: i64 = 1;
 const UNPROCESSED_IMPORT: &str = "This file was not processed: file imports are not available offline. Import it through the hosted API.";
@@ -1853,6 +2372,36 @@ mod tests {
     }
 
     #[test]
+    fn given_a_data_export_running_when_a_replace_restores_then_refused_and_its_job_kept() {
+        let path = temp_database();
+        let store = NativeStore::initialize(path.clone()).unwrap();
+        let running = seed_jobs(&path, &[(2, None)]);
+        let user: String = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT public_id FROM native_user_profile", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let user = Uuid::parse_str(&user).unwrap();
+
+        let outcome = store
+            .restore_archive(
+                user,
+                Uuid::new_v4(),
+                RestorePlan::default(),
+                true,
+                "2026-12-19T10:05:00Z",
+                "2026-12-20T10:05:00Z",
+            )
+            .unwrap();
+
+        assert_eq!(RestoreOutcome::Refused(JOBS_RUNNING.to_owned()), outcome);
+        assert_eq!((2, None), job_state(&path, &running[0]));
+        drop(store);
+        remove_database(&path);
+    }
+
+    #[test]
     fn given_a_job_left_running_when_the_core_initializes_then_it_is_failed_as_interrupted() {
         let path = temp_database();
         drop(NativeStore::initialize(path.clone()).unwrap());
@@ -1895,6 +2444,137 @@ mod tests {
             (4, Some("The file was empty.".to_owned())),
             job_state(&path, &finished[1])
         );
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_restored_import_jobs_left_pending_or_running_when_the_core_initializes_then_they_are_left_alone()
+     {
+        let path = temp_database();
+        drop(NativeStore::initialize(path.clone()).unwrap());
+        let restored = seed_jobs(&path, &[(1, None), (2, None)]);
+        let connection = Connection::open(&path).unwrap();
+        for id in &restored {
+            connection
+                .execute(
+                    "UPDATE native_operation_job SET kind = '/api/imports/pluggy',
+                         archive_extra_json = '{\"sourceType\":\"Pluggy\"}'
+                     WHERE public_id = ?1",
+                    [id],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        drop(NativeStore::initialize(path.clone()).unwrap());
+
+        // An archive's job is a record of what happened elsewhere: no worker of this core ran
+        // it, so none was interrupted.
+        assert_eq!((1, None), job_state(&path, &restored[0]));
+        assert_eq!((2, None), job_state(&path, &restored[1]));
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_archive_imports_left_pending_or_running_when_the_core_initializes_then_they_fail_with_an_expiry()
+     {
+        let path = temp_database();
+        drop(NativeStore::initialize(path.clone()).unwrap());
+        let imports = seed_jobs(&path, &[(1, None), (2, None)]);
+        let connection = Connection::open(&path).unwrap();
+        for id in &imports {
+            connection
+                .execute(
+                    "UPDATE native_operation_job SET kind = ?1, request_json = '{\"mode\":\"empty\"}'
+                     WHERE public_id = ?2",
+                    params![DATA_IMPORT, id],
+                )
+                .unwrap();
+        }
+        drop(connection);
+        let before = chrono::Utc::now();
+
+        drop(NativeStore::initialize(path.clone()).unwrap());
+
+        // An import whose worker died (or never began) is failed, and readable for as long as
+        // a finished one: its expiry is set, or it would be polled forever.
+        let connection = Connection::open(&path).unwrap();
+        for id in &imports {
+            assert_eq!((4, Some(INTERRUPTED.to_owned())), job_state(&path, id));
+            let expires_at: String = connection
+                .query_row(
+                    "SELECT json_extract(request_json, '$.expiresAt') FROM native_operation_job
+                     WHERE public_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let expires_at = chrono::DateTime::parse_from_rfc3339(&expires_at).unwrap();
+            assert!(
+                expires_at > before + chrono::Duration::hours(23),
+                "{expires_at}"
+            );
+        }
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_a_version_9_store_when_initialized_then_records_and_jobs_gain_the_archive_extra_column()
+     {
+        let path = temp_database();
+        drop(NativeStore::initialize(path.clone()).unwrap());
+        let ids = seed_jobs(&path, &[]);
+        assert!(ids.is_empty());
+        let connection = Connection::open(&path).unwrap();
+        let user: String = connection
+            .query_row("SELECT public_id FROM native_user_profile", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        connection
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS native_offline_record_lifecycle_clears_cascade;
+                 ALTER TABLE native_offline_record DROP COLUMN archive_extra_json;
+                 ALTER TABLE native_operation_job DROP COLUMN archive_extra_json;
+                 DELETE FROM native_schema_migration WHERE version = 10;",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO native_offline_record(public_id, user_id, resource, body_json,
+                     is_deleted, created_at, updated_at)
+                 VALUES ('c1', ?1, 'tags', '{\"id\":\"c1\"}', 0, 't', 't')",
+                params![user],
+            )
+            .unwrap();
+        drop(connection);
+
+        drop(NativeStore::initialize(path.clone()).unwrap());
+
+        let connection = Connection::open(&path).unwrap();
+        assert!(
+            table_has_column(&connection, "native_offline_record", "archive_extra_json").unwrap()
+        );
+        assert!(
+            table_has_column(&connection, "native_operation_job", "archive_extra_json").unwrap()
+        );
+        let (body, extra): (String, Option<String>) = connection
+            .query_row(
+                "SELECT body_json, archive_extra_json FROM native_offline_record",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(("{\"id\":\"c1\"}".to_owned(), None), (body, extra));
+        let applied: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = 10)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(applied);
+        drop(connection);
         remove_database(&path);
     }
 

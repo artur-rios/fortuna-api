@@ -269,7 +269,8 @@ public sealed class UserErasureEndpointsTests : IAsyncLifetime
         public Task<UserErasureResult?> EraseAsync(
             Guid userId,
             DateTimeOffset erasedAt,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool queuePluggyDeletions = false)
         {
             UserId = userId;
 

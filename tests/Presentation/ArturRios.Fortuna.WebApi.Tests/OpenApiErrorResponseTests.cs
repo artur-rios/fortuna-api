@@ -7,6 +7,7 @@ using ArturRios.Output;
 using ArturRios.Util.Test.Attributes;
 using ArturRios.Util.WebApi.Security.Attributes;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 
@@ -213,8 +214,7 @@ public sealed class OpenApiErrorResponseTests
 
             // A 408 has a body only where a JSON body read too slowly is answered with the envelope; Kestrel's own
             // has none, and its description says so.
-            var body = action.GetParameters()
-                .Any(parameter => parameter.GetCustomAttribute<FromBodyAttribute>() is not null);
+            var body = ReadsBody(action);
             string[] mediaTypes = body ? ["application/json"] : [];
             Assert.Equal(mediaTypes, CommittedOpenApiDocument.Content(key, 408).Select(media => media.Key));
             Assert.Contains("No body", Description(key, 408), StringComparison.Ordinal);
@@ -245,8 +245,7 @@ public sealed class OpenApiErrorResponseTests
     {
         foreach (var (key, action) in OpenApiDocumentAccuracyTests.Actions())
         {
-            var body = action.GetParameters()
-                .Any(parameter => parameter.GetCustomAttribute<FromBodyAttribute>() is not null);
+            var body = ReadsBody(action);
             var form = Attributes(action).OfType<ConsumesAttribute>().Any();
 
             // A JSON body's refusal is a BadHttpRequestException that the exception handler answers with
@@ -292,6 +291,35 @@ public sealed class OpenApiErrorResponseTests
         Assert.Contains("Cloudflare", description, StringComparison.Ordinal);
         Assert.Contains("developer exception page", description, StringComparison.Ordinal);
         Assert.Contains("405", description, StringComparison.Ordinal);
+        Assert.Contains("subscription-required", description, StringComparison.Ordinal);
+    }
+
+    [UnitFact]
+    public void GivenEveryOperation_WhenDocumented_ThenItsSubscriptionRequired402IsThereExactlyWhereTheGateAnswers()
+    {
+        var gated = 0;
+        foreach (var (key, _) in OpenApiDocumentAccuracyTests.Actions())
+        {
+            var path = key[(key.IndexOf(' ') + 1)..];
+            var isGated = SubscriptionGateMiddleware.IsGated(new PathString(path));
+            using var contract = CommittedOpenApiDocument.Load();
+            var responses = Operation(contract, key).GetProperty("responses");
+            var has402 = responses.TryGetProperty("402", out var response);
+
+            Assert.True(has402 == isGated, $"{key}: the gate {(isGated ? "answers" : "does not answer")} 402 but the document {(has402 ? "lists" : "omits")} it.");
+            if (!isGated)
+            {
+                continue;
+            }
+
+            gated++;
+            Assert.Contains("subscription-required", response.GetProperty("description").GetString(), StringComparison.Ordinal);
+            Assert.EndsWith("/BillingRefusalDataOutput",
+                response.GetProperty("content").GetProperty("application/json").GetProperty("schema").GetProperty("$ref").GetString(),
+                StringComparison.Ordinal);
+        }
+
+        Assert.True(gated > 100, $"Only {gated} gated operations were checked.");
     }
 
     [UnitFact]
@@ -346,8 +374,8 @@ public sealed class OpenApiErrorResponseTests
             expected.Add(415);
         }
 
-        // A JSON body Kestrel refuses for its size (408 and 400 are everywhere already).
-        if (action.GetParameters().Any(parameter => parameter.GetCustomAttribute<FromBodyAttribute>() is not null))
+        // A body Kestrel refuses for its size (408 and 400 are everywhere already).
+        if (ReadsBody(action))
         {
             expected.Add(413);
         }
@@ -355,6 +383,20 @@ public sealed class OpenApiErrorResponseTests
         if (attributes.OfType<EnableRateLimitingAttribute>().Any())
         {
             expected.Add(429);
+        }
+
+        // The subscription gate's 402 is on every route of the API that is not one of its open paths; [BillingGate]
+        // declares the refusals its own gates add (402, 409, 413).
+        if (SubscriptionGateMiddleware.IsGated(new PathString(key[(key.IndexOf(' ') + 1)..])))
+        {
+            expected.Add(402);
+        }
+
+        foreach (var gate in attributes.OfType<BillingGateAttribute>())
+        {
+            var model = new Microsoft.AspNetCore.Mvc.ApplicationModels.ActionModel(action, []);
+            gate.Apply(model);
+            expected.UnionWith(model.Filters.OfType<BillingRefusalResponse>().Select(declared => declared.StatusCode));
         }
 
         expected.UnionWith(attributes.OfType<ProducesResponseTypeAttribute>()
@@ -379,6 +421,14 @@ public sealed class OpenApiErrorResponseTests
 
         return (expected.Statuses.Keys.ToHashSet(), expected.RelaysRetryAfter);
     }
+
+    /// <summary>
+    ///     Whether the action reads a request body: a <c>[FromBody]</c> one, or its raw body, which an action that
+    ///     reads it itself declares with <c>[RequestSizeLimit]</c> (the billing webhook).
+    /// </summary>
+    private static bool ReadsBody(MethodInfo action) =>
+        action.GetParameters().Any(parameter => parameter.GetCustomAttribute<FromBodyAttribute>() is not null) ||
+        Attributes(action).OfType<RequestSizeLimitAttribute>().Any();
 
     private static IEnumerable<object> Attributes(MethodInfo action) =>
         action.GetCustomAttributes(inherit: true).Concat(action.DeclaringType!.GetCustomAttributes(inherit: true));

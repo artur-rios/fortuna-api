@@ -8,6 +8,7 @@
 //! `installmentNumber`; it is deleted, restored and erased only with the whole plan, and keeps its
 //! amount, direction and date.
 
+use std::collections::HashSet;
 use std::ffi::c_int;
 
 use chrono::{Months, NaiveDate, Utc};
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::classification;
+use super::hard_delete;
 use super::operation::{
     OperationRequest, OperationSpec, currency_minor_units, currency_supported, decimal_number,
     failure, project_payload, query_bool, request_body, route_uuid, success, value_decimal,
@@ -431,10 +433,18 @@ pub(crate) fn member_lifecycle(
                 if statement::frozen(records, &installments)? {
                     return Ok(Some(DeletionOutcome::Frozen));
                 }
+                // As `EfTransactionStore.HardDeleteAsync`: the plan, every installment and their
+                // attachments go together.
+                let mut erasure = hard_delete::Erasure::default();
+                let mut ids = HashSet::new();
                 for installment in &installments {
-                    records.remove(TRANSACTIONS, record_id(installment).ok_or(StoreError)?)?;
+                    let id = record_id(installment).ok_or(StoreError)?;
+                    erasure.add(TRANSACTIONS, id);
+                    ids.insert(id);
                 }
-                records.remove(PLANS, plan_id)?;
+                erasure.add(PLANS, plan_id);
+                erasure.add_attachments_of(records, &ids)?;
+                return erasure.erase(records).map(Some);
             }
         }
         Ok(Some(DeletionOutcome::Changed))

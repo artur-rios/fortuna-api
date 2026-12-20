@@ -226,6 +226,8 @@ public sealed class AttachDocumentCommandHandlerTests
             return Task.CompletedTask;
         }
 
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken) => Task.CompletedTask;
+
         public Task<AttachmentReadResult> OpenReadAsync(string key, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
     }

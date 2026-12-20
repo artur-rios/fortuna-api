@@ -146,7 +146,7 @@ are synchronized.
 | `fortuna_api_local_accounts_authenticate` | HTTP authentication body: `{"name":"...","secret":"..."}` | `200` |
 | `fortuna_api_accounts_get_by_id` | `{"token":"...","id":"uuid","includeDeleted":false}` | `200` |
 
-The header additionally contains 116 concrete route functions generated from the checked-in OpenAPI
+The header additionally contains 118 concrete route functions generated from the checked-in OpenAPI
 contract. Their deterministic names end in the lowercase HTTP method; for example,
 `fortuna_api_transactions_by_id_put` mirrors `PUT /api/transactions/{id}`. An authenticated call
 wraps transport metadata while leaving the HTTP body unchanged:
@@ -459,6 +459,21 @@ stores the blob beside its native job, and returns immediately. The job route re
 base64 in the C ABI envelope. The archive contains a manifest, JSON data and schemas, real attachment
 bytes when present, invariant decimal strings and redacted imported payloads; credential and recovery
 tables are never read by the builder.
+
+`POST /api/me/data-import` restores such an archive (written by the core or by the hosted API) into the
+local database. The archive travels as base64 in the JSON body's `content`, with `mode` `empty` or
+`replace`; the route answers `202` with a job read at `GET /api/me/data-import/{jobId}`. `empty` on a
+database that holds records answers `409`, and an archive over the limit answers `413`
+(`FORTUNA_STATUS_PAYLOAD_TOO_LARGE`): 512 MiB on desktop hosts and 128 MiB in the web core, whose wasm
+memory never shrinks, and on Android, whose low-memory killer stops an app long before. An archive whose
+parts count more than 500 000 records, or a part holding more records than its manifest count, is refused
+before what is past the count is parsed, and so is a manifest over 16 MiB or a record over 1 MiB; invalid base64 in `content` answers `400`, and a `replace` while
+another import or a data export of the account is pending or running answers `409`. A delete for good
+(`/hard`) follows the API's plan: the soft-deleted records only the record holds up go with it, and a live
+referrer, a budget, a goal or a recurring transaction answers `409`, so the core's archives never hold a
+dangling reference. The archive is held in memory only, so an import interrupted when
+the process stops is failed as "interrupted" and is not run again; the account is unchanged, and the
+person imports again.
 
 Local tokens are opaque, are stored only as SHA-256 hashes, expire at the configured lifetime, and
 are invalidated at shutdown. Credential-bearing request copies are zeroized and never logged.

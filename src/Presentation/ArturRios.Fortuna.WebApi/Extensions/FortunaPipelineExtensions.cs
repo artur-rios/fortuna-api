@@ -50,6 +50,7 @@ public static class FortunaPipelineExtensions
         app.UseAuthentication();
         app.UseMiddleware<AuthenticatedActorMiddleware>();
         app.UseMiddleware<UserProfileProvisioningMiddleware>();
+        app.UseMiddleware<SubscriptionGateMiddleware>();
         app.UseAuthorization();
         app.MapControllers();
 

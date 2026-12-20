@@ -7,6 +7,82 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Plans and billing through Moneta on a hosted instance, behind `FORTUNA_PAYMENTS_ENABLED` (off by default: nothing
+  is gated and every billing route but `GET /api/server` answers `404`; UC-83 … UC-91).
+  - **Plans:** `Sync` and `SyncOpenFinance` (1 GiB of attachments; 0 and 5 connections). `GET /api/server`
+    answers whether payments are on and, if so, the plans and their prices from Moneta's catalogue.
+  - **Subscription:** `GET /api/subscription`, `POST /api/subscription/checkout`, `/change`, `/cancellation` and
+    `/portal` read, start, change and cancel it, and open Moneta's customer area.
+  - **Moneta's events:** `POST /api/billing/{provider}/webhook` applies the signed events to the subscription
+    and its ledger. A second paid subscription that goes live while one is live (two checkouts paid at once) never
+    replaces it: it is recorded, not applied, and logged at Error for the owner to refund or cancel at Moneta,
+    unless Moneta says the one held was already cancelled. A live event on a price that maps to no plan is logged at
+    Error too.
+  - **Gates:** a user without a subscription, with an unpaid one, or past a plan's limit is refused with the codes
+    `subscription-required`, `open-finance-required`, `payment-overdue`, `connection-limit`, `attachment-quota`
+    and `billing-unavailable`; the checkout, change and cancellation answer `subscription-exists`,
+    `no-paid-subscription` and `paid-subscription-live`. Retrying a failed Pluggy synchronization
+    (`POST /api/import-jobs/{id}/retry`) is refused as `/sync` is, and a synchronization queued before a suspension
+    or a move to a plan without Open Finance fails with that reason.
+  - **Cancellation:** a cancellation Moneta refuses because it already cancelled the subscription (an end event
+    Fortuna missed) ends it here and answers `202` with that date.
+  - **Grants:** an administrator lists the users with their subscriptions (`GET /api/users`) and grants a plan to a
+    user or removes it (`PUT` and `DELETE /api/users/{id}/grant`). A grant keeps the Moneta customer, so a past
+    payer still opens the customer area.
+  - **Daily run:** ends subscriptions, warns by email before the deletion, deletes the data of a subscription
+    ended for the retention period, and removes the user's Pluggy items. It asks Moneta about every live paid
+    subscription a day past its period end, and a subscription it ends on Moneta's word is not resumed by an older
+    event that arrives late.
+  - **Profile email:** read from Heimdall.
+  - **Settings:** `FORTUNA_PAYMENTS_ENABLED`, `FORTUNA_MONETA_BASE_URL`, `FORTUNA_MONETA_API_KEY`,
+    `FORTUNA_MONETA_WEBHOOK_SECRET`, `FORTUNA_MONETA_PRICE_IDS`, `FORTUNA_MONETA_SUCCESS_URL`,
+    `FORTUNA_MONETA_CANCEL_URL`, `FORTUNA_MONETA_RETURN_URL`, `FORTUNA_SUBSCRIPTION_RETENTION_DAYS` (30, 1 to 365),
+    `FORTUNA_SUBSCRIPTION_WARNING_DAYS` (7, below the retention), `FORTUNA_HERMES_BASE_URL` and
+    `FORTUNA_HERMES_API_KEY`; with payments off only `FORTUNA_PAYMENTS_ENABLED` is read.
+  - **Migration:** `AddBilling`, in both databases (SQLite and PostgreSQL), with the subscription indexed by Moneta's
+    subscription id.
+  - **Native core:** the new routes are not generated; it has no plans.
+  - **Archive import:** `POST /api/me/data-import` takes a personal-data archive (UC-79) written by this API or by
+    the native core, with `mode` `empty` or `replace`, and answers `202` with a job read at
+    `GET /api/me/data-import/{jobId}` (UC-92). `empty` on an account that holds records answers `409`
+    `account-not-empty`; an archive over `FORTUNA_ARCHIVE_IMPORT_MAX_BYTES` (default 2 GiB) answers `413`, and so does
+    one whose attachments pass the plan's allowance with payments on (`attachment-quota`). The `DataImport` job
+    validates the whole archive first, then restores in one transaction; a refusal names the part or file at fault, and
+    an archive whose records already belong to another account on the instance is refused as a collision.
+    `FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES` (default 128 MiB) bounds what the manifest and data parts inflate to, and
+    `FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS` (default 500 000) the records the manifest counts, checked before any part is
+    parsed; each part is parsed a record at a time and refused as soon as it holds more records than counted. A
+    manifest over 16 MiB, and a record (or other part field) over 1 MiB, is refused before it is parsed. A
+    storage outage or a lost database connection leaves the import running and retries it (up to three claims), and
+    an instance that keeps serving queues again, every 5 minutes, an import left by a run that went away. Files a
+    stopped run stored are deleted by the next run, by the failure of an import interrupted too often, and by an
+    erasure or the deletion of the account's data.
+  - **Migration:** `AddDataImports`, in both databases (SQLite and PostgreSQL).
+  - **Native core:** imports an archive through two new exports, `fortuna_api_me_data_import_post` and
+    `fortuna_api_me_data_import_by_job_id_get`, and answers the new status `FORTUNA_STATUS_PAYLOAD_TOO_LARGE` (413).
+    An archive is limited to 512 MiB on desktop hosts and 128 MiB in the web core and on Android, to 500 000
+    records, to a 16 MiB manifest and to 1 MiB a record; invalid base64 answers `400`, and a `replace` while another import or a data export of the account is
+    pending or running answers `409`. Core schema version 10.
+
+### Changed
+
+- Erasing an account with payments on first cancels a live paid subscription at Moneta, and queues the deletion of
+  the user's Pluggy items. It is refused with `503 billing-unavailable` only while Moneta cannot say the
+  subscription is cancelled: one Moneta already cancelled is erased. With payments off, erasing a profile whose paid
+  subscription is still live logs a warning naming it, for the owner to cancel at Moneta by hand.
+- The native core's personal-data archive now has the API's parts, fields and attachment paths, so one archive moves
+  between the core and the server in both directions. Amounts finer than 4 decimal places (rates, 8) are rounded half
+  away from zero when the core writes them; the core's manual exchange rates are no longer in its archive; and an
+  export with a malformed record fails, naming the part, record and field.
+- A restored statement keeps an imported invoice's own totals.
+- The native core deletes for good (`/hard`) as the API does: a record goes with the soft-deleted records only it holds
+  up (attachments, transfer legs, installments, subcategories, recurring transactions, movements), and a live referrer
+  or a budget, goal or recurring transaction refuses it with `409` in the API's wording, so its archives never hold a
+  dangling reference; one left by a hand-edited database is written as `null` (or dropped from a list), and a required
+  one fails the export naming it.
+
 ## [4.5.1] - 2026-12-19
 
 ### Fixed
