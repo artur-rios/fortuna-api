@@ -747,6 +747,11 @@ pub extern "C" fn fortuna_api_local_accounts_authenticate(
                 serialize(&DataOutput::<Value>::failure(INVALID_JSON)),
             );
         };
+        if let Some(refused) =
+            replica::refuse_server_only(&core, "POST", "/api/local-accounts/authenticate")
+        {
+            return refused;
+        }
         match core.authenticate(&mut request) {
             Ok(output) => (
                 FORTUNA_STATUS_OK,
@@ -13470,6 +13475,151 @@ mod tests {
             assert_eq!(
                 "c-1",
                 body_of(&state(data["token"].as_str().unwrap()))["data"]["cursor"]
+            );
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        // The routes only the server answers (Task 3).
+
+        /// Contract §4 expanded over the generated routes, written out: not computed.
+        const SERVER_ONLY_ROUTES: [(&str, &str); 15] = [
+            ("POST", "/api/imports/excel"),
+            ("POST", "/api/imports/pdf"),
+            ("GET", "/api/import-jobs"),
+            ("GET", "/api/import-jobs/{id}"),
+            ("GET", "/api/import-jobs/{id}/records"),
+            ("POST", "/api/import-jobs/{id}/retry"),
+            ("POST", "/api/transactions/{id}/reconcile"),
+            ("POST", "/api/exchange-rates"),
+            ("POST", "/api/me/data-import"),
+            ("POST", "/api/me/erasure"),
+            ("POST", "/api/local-accounts"),
+            ("GET", "/api/local-accounts/status"),
+            ("POST", "/api/local-accounts/authenticate"),
+            ("POST", "/api/local-accounts/recover"),
+            ("POST", "/api/local-accounts/recovery-codes/regenerate"),
+        ];
+
+        const SERVER_ONLY_MESSAGE: &str = "In a local copy this route runs on the server.";
+        const WORK_TABLES: [&str; 4] = [
+            "native_offline_record",
+            "native_operation_job",
+            "native_local_account",
+            "native_audit_entry",
+        ];
+
+        fn counts(path: &Path) -> Vec<i64> {
+            WORK_TABLES
+                .iter()
+                .map(|table| rows(path, &format!("SELECT COUNT(*) FROM {table}")))
+                .collect()
+        }
+
+        #[test]
+        fn given_copy_when_each_server_only_route_is_called_then_409_and_nothing_changes() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+            let before = counts(&path);
+            let id = Uuid::new_v4().to_string();
+            let mut called = std::collections::BTreeSet::new();
+
+            for operation in NATIVE_OPERATIONS.iter().filter(|operation| {
+                SERVER_ONLY_ROUTES.contains(&(operation.method, operation.path))
+            }) {
+                called.insert((operation.method, operation.path));
+                let request = serde_json::json!({
+                    "token": copy.token,
+                    "route": {"id": id, "jobId": id},
+                    "body": {
+                        "confirmation": "ERASE", "displayName": "Other", "name": "Other",
+                        "secret": "correct-horse-battery-staple", "storageMode": 1,
+                        "baseCurrencyCode": "USD", "quoteCurrencyCode": "BRL",
+                        "rateDate": "2026-01-02", "rate": "5.1", "source": "manual"
+                    }
+                });
+                let (status, body) = dispatch_symbol(operation.symbol, &request.to_string());
+                let response = Response { status, body };
+                assert_refused(
+                    &response,
+                    FORTUNA_STATUS_CONFLICT,
+                    "replica-server-only",
+                    SERVER_ONLY_MESSAGE,
+                );
+            }
+
+            let expected: std::collections::BTreeSet<(&str, &str)> =
+                SERVER_ONLY_ROUTES.into_iter().collect();
+            assert_eq!(expected, called);
+            assert_eq!(before, counts(&path));
+            // The copy stays usable: its owner's token still works.
+            assert_eq!(FORTUNA_STATUS_OK, state(&copy.token).status);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_copy_when_hand_written_authenticate_is_called_then_409_replica_server_only() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            start_copy(&path);
+            let before = counts(&path);
+
+            let refused = call(
+                fortuna_api_local_accounts_authenticate,
+                r#"{"name":"Local User","secret":"correct-horse-battery-staple"}"#,
+            );
+
+            assert_refused(
+                &refused,
+                FORTUNA_STATUS_CONFLICT,
+                "replica-server-only",
+                SERVER_ONLY_MESSAGE,
+            );
+            assert_eq!(before, counts(&path));
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_copy_just_ready_when_the_start_job_is_polled_then_completed_with_counts() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+
+            let polled = poll(&copy.token, &copy.job);
+
+            assert_eq!(FORTUNA_STATUS_OK, polled.status, "{}", polled.body);
+            let data = body_of(&polled)["data"].clone();
+            assert_eq!(3, data["status"], "{}", polled.body);
+            assert_eq!("replica", data["mode"], "{}", polled.body);
+            assert_eq!(18, data["counts"]["transactions"], "{}", polled.body);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_no_copy_when_a_server_only_route_is_called_then_it_works_as_before() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+
+            let status = call(fortuna_api_local_accounts_status_get, "{}");
+            let erased_without_confirmation = call(
+                fortuna_api_me_erasure_post,
+                &serde_json::json!({"token": token, "body": {}}).to_string(),
+            );
+
+            assert_eq!(FORTUNA_STATUS_OK, status.status, "{}", status.body);
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, erased_without_confirmation.status,
+                "{}",
+                erased_without_confirmation.body
             );
             stop();
             let _ = std::fs::remove_file(path);

@@ -30,6 +30,9 @@ pub(crate) const NOT_A_REPLICA: &str = "not-a-replica";
 /// A start in a core with a local account, records, or a copy (409).
 pub(crate) const CORE_NOT_EMPTY: &str = "core-not-empty";
 
+/// A route only the server answers, called in a local copy (409).
+pub(crate) const REPLICA_SERVER_ONLY: &str = "replica-server-only";
+
 const INVALID_TOKEN: &str = "The token is invalid or expired.";
 const INVALID_DEVICE_KEY: &str = "The device key is invalid.";
 const DEVICE_KEY_REQUIRED: &str = "The device key must be base64 of 32 bytes.";
@@ -49,6 +52,7 @@ pub(crate) fn refusal(status: c_int, code: &str) -> (c_int, String) {
         CORE_NOT_EMPTY => {
             "A local copy starts only in a core with no local account and no records."
         }
+        REPLICA_SERVER_ONLY => "In a local copy this route runs on the server.",
         _ => "The local copy refused the request.",
     };
     let output = DataOutput {
@@ -59,6 +63,38 @@ pub(crate) fn refusal(status: c_int, code: &str) -> (c_int, String) {
         success: false,
     };
     (status, serialize(&output))
+}
+
+/// Whether a local copy leaves `method path` to the server: the imports and their jobs, a
+/// reconciliation, a manual rate, the account's data import and erasure, and the local
+/// account's routes. `GET /api/me/data-import/{jobId}` stays, for polling the start's job.
+pub(crate) fn server_only(method: &str, path: &str) -> bool {
+    path.starts_with("/api/imports/")
+        || path.starts_with("/api/import-jobs")
+        || path.starts_with("/api/local-accounts")
+        || matches!(
+            (method, path),
+            ("POST", "/api/transactions/{id}/reconcile")
+                | ("POST", "/api/exchange-rates")
+                | ("POST", "/api/me/data-import")
+                | ("POST", "/api/me/erasure")
+        )
+}
+
+/// The 409 `replica-server-only` answer when this core holds a local copy and `method path` is
+/// the server's; `None` when the call goes on. It does no work and reads no token.
+pub(crate) fn refuse_server_only(core: &Core, method: &str, path: &str) -> Option<(c_int, String)> {
+    if !server_only(method, path) {
+        return None;
+    }
+    match core.store.replica_marker() {
+        Ok(Some(_)) => Some(refusal(FORTUNA_STATUS_CONFLICT, REPLICA_SERVER_ONLY)),
+        Ok(None) => None,
+        Err(_) => Some((
+            FORTUNA_STATUS_INTERNAL_ERROR,
+            serialize(&DataOutput::<Value>::failure(INTERNAL_ERROR)),
+        )),
+    }
 }
 
 /// A replica request: the common `{token, route, query, body}` of the exports.

@@ -235,6 +235,11 @@ pub(crate) fn execute(operation: OperationSpec, request_json: *const c_char) -> 
         return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON);
     };
 
+    if let Some(refused) =
+        super::replica::refuse_server_only(&core, operation.method, operation.path)
+    {
+        return refused;
+    }
     let response = match (operation.method, operation.path) {
         ("POST", "/api/local-accounts") => create_local_account(&core, &mut request),
         ("GET", "/api/local-accounts/status") => local_account_status(&core),
