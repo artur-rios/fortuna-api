@@ -600,8 +600,11 @@ Core fields not in the archive (*derived, not archived*):
    record. A native host (desktop, Android) takes up to 512 MiB (`MAX_IMPORT_ARCHIVE_BYTES`);
    the web core takes up to 128 MiB (`MAX_WEB_IMPORT_ARCHIVE_BYTES`), because wasm32's memory
    is 4 GiB at most, never shrinks, and holds the request and the decoded archive at once: a
-   larger archive is imported on a desktop or Android build. The API's limit is
-   `FORTUNA_ARCHIVE_IMPORT_MAX_BYTES` (2 GiB by default).
+   larger archive is imported on a desktop or Android build. What an archive inflates to is
+   limited too, on the bytes actually inflated: a native host reads up to 512 MiB of data parts
+   and 1 GiB in all, the web core up to 128 MiB of data parts and 256 MiB in all
+   (`ReadLimits::for_target`), since the parts are held parsed while the restore is planned.
+   The API's limit is `FORTUNA_ARCHIVE_IMPORT_MAX_BYTES` (2 GiB by default).
 
 ## Comparing archives
 

@@ -74,11 +74,28 @@ pub(crate) struct ReadLimits {
 }
 
 impl ReadLimits {
-    pub(crate) const DEFAULT: Self = Self {
-        entries: 100_000,
-        data_bytes: 512 * 1024 * 1024,
-        total_bytes: 1024 * 1024 * 1024,
-    };
+    /// The limits of this build's target.
+    pub(crate) const DEFAULT: Self = Self::for_target(cfg!(target_arch = "wasm32"));
+
+    /// The limits of the web core (`web`) or of a native host. What is inflated is held parsed,
+    /// about twice over, while the plan is built: the web core, whose archive is at most
+    /// [`MAX_WEB_IMPORT_ARCHIVE_BYTES`], reads a quarter of a native host's, so a small archive
+    /// that inflates far cannot trap its worker.
+    pub(crate) const fn for_target(web: bool) -> Self {
+        if web {
+            Self {
+                entries: 100_000,
+                data_bytes: 128 * 1024 * 1024,
+                total_bytes: 256 * 1024 * 1024,
+            }
+        } else {
+            Self {
+                entries: 100_000,
+                data_bytes: 512 * 1024 * 1024,
+                total_bytes: 1024 * 1024 * 1024,
+            }
+        }
+    }
 }
 
 /// One record a restore writes: the core's resource, its body and the archive fields it keeps
@@ -1126,6 +1143,31 @@ mod tests {
             super::IMPORT_ARCHIVE_LIMIT
         );
         assert_eq!(super::IMPORT_ARCHIVE_LIMIT, super::archive_limit());
+    }
+
+    #[test]
+    fn given_each_target_when_read_limits_are_chosen_then_the_web_core_inflates_a_quarter() {
+        // What an archive may inflate to is held parsed, roughly twice: the web core's 128 MiB
+        // archive may inflate to 128 MiB of data parts and 256 MiB in all.
+        let web = ReadLimits::for_target(true);
+        assert_eq!(
+            (100_000, 128 * 1024 * 1024, 256 * 1024 * 1024),
+            (web.entries, web.data_bytes, web.total_bytes)
+        );
+        let native = ReadLimits::for_target(false);
+        assert_eq!(
+            (100_000, 512 * 1024 * 1024, 1024 * 1024 * 1024),
+            (native.entries, native.data_bytes, native.total_bytes)
+        );
+        let chosen = ReadLimits::for_target(cfg!(target_arch = "wasm32"));
+        assert_eq!(
+            (chosen.entries, chosen.data_bytes, chosen.total_bytes),
+            (
+                ReadLimits::DEFAULT.entries,
+                ReadLimits::DEFAULT.data_bytes,
+                ReadLimits::DEFAULT.total_bytes
+            )
+        );
     }
 
     #[test]
