@@ -222,6 +222,7 @@ one use case = one branch = one issue = one pull request.
 |  | ✅ UC-89: Apply a Moneta Event | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
 |  | ✅ UC-90: Grant a Plan, Remove a Grant | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
 |  | ✅ UC-91: End a Subscription and Delete the Server Data | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
+|  | ✅ UC-92: Import a Personal-data Archive | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
 
 ### M-03 — Holdings
 

@@ -44,6 +44,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Migration:** `AddBilling`, in both databases (SQLite and PostgreSQL), with the subscription indexed by Moneta's
     subscription id.
   - **Native core:** the new routes are not generated; it has no plans.
+  - **Archive import:** `POST /api/me/data-import` takes a personal-data archive (UC-79) written by this API or by
+    the native core, with `mode` `empty` or `replace`, and answers `202` with a job read at
+    `GET /api/me/data-import/{jobId}` (UC-92). `empty` on an account that holds records answers `409`
+    `account-not-empty`; an archive over `FORTUNA_ARCHIVE_IMPORT_MAX_BYTES` (default 2 GiB) answers `413`, and so does
+    one whose attachments pass the plan's allowance with payments on (`attachment-quota`). The `DataImport` job
+    validates the whole archive first, then restores in one transaction; a refusal names the part or file at fault, and
+    an archive whose records already belong to another account on the instance is refused as a collision.
+  - **Migration:** `AddDataImports`, in both databases (SQLite and PostgreSQL).
+  - **Native core:** imports an archive through two new exports, `fortuna_api_me_data_import_post` and
+    `fortuna_api_me_data_import_by_job_id_get`, and answers the new status `FORTUNA_STATUS_PAYLOAD_TOO_LARGE` (413).
+    An archive is limited to 512 MiB on native hosts and 128 MiB in the web core. Core schema version 10.
 
 ### Changed
 
@@ -51,6 +62,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the user's Pluggy items. It is refused with `503 billing-unavailable` only while Moneta cannot say the
   subscription is cancelled: one Moneta already cancelled is erased. With payments off, erasing a profile whose paid
   subscription is still live logs a warning naming it, for the owner to cancel at Moneta by hand.
+- The native core's personal-data archive now has the API's parts, fields and attachment paths, so one archive moves
+  between the core and the server in both directions. Amounts finer than 4 decimal places (rates, 8) are rounded half
+  away from zero when the core writes them; the core's manual exchange rates are no longer in its archive; and an
+  export with a malformed record fails, naming the part, record and field.
+- A restored statement keeps an imported invoice's own totals.
 
 ## [4.5.1] - 2026-12-19
 

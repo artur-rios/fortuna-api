@@ -460,6 +460,15 @@ base64 in the C ABI envelope. The archive contains a manifest, JSON data and sch
 bytes when present, invariant decimal strings and redacted imported payloads; credential and recovery
 tables are never read by the builder.
 
+`POST /api/me/data-import` restores such an archive (written by the core or by the hosted API) into the
+local database. The archive travels as base64 in the JSON body's `content`, with `mode` `empty` or
+`replace`; the route answers `202` with a job read at `GET /api/me/data-import/{jobId}`. `empty` on a
+database that holds records answers `409`, and an archive over the limit answers `413`
+(`FORTUNA_STATUS_PAYLOAD_TOO_LARGE`): 512 MiB on native hosts (desktop, Android) and 128 MiB in the web
+core, whose wasm memory never shrinks. The archive is held in memory only, so an import interrupted when
+the process stops is failed as "interrupted" and is not run again; the account is unchanged, and the
+person imports again.
+
 Local tokens are opaque, are stored only as SHA-256 hashes, expire at the configured lifetime, and
 are invalidated at shutdown. Credential-bearing request copies are zeroized and never logged.
 
