@@ -161,7 +161,8 @@ extern "C" {
  * GET /api/data-sources (Pluggy), POST /api/exchange-rates/sync (remote rate source),
  * DELETE /api/users/{id} (no offline administrator), /api/me/consents/... (hosted
  * external processing only), POST /api/local-accounts/password-reset (use recovery
- * codes), and the HTTP-host health routes.
+ * codes), /api/sync/... (local copies sync with the server), and the HTTP-host health
+ * routes.
  *
  * Every export is implemented offline: fortuna_capabilities lists no route under
  * notImplemented.

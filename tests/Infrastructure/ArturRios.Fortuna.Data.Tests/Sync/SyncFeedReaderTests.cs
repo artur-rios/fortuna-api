@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.IO.Compression;
 using System.Text.Json.Nodes;
 using ArturRios.Fortuna.Data.Configuration;
@@ -11,6 +12,7 @@ using ArturRios.Fortuna.Domain.Users;
 using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Util.Test.Attributes;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace ArturRios.Fortuna.Data.Tests.Sync;
 
@@ -289,6 +291,58 @@ public sealed class SyncFeedReaderTests
     }
 
     [FunctionalFact]
+    public async Task GivenCleanUpCommittingBetweenTheCounterAndTheRows_WhenRead_ThenTheFullPageOrExpired()
+    {
+        // Accounts 1-4 (sequences 1-4); 2 and 3 purged (5, 6); account 5 (7). The device read through 4.
+        await using var journal = await SyncJournalDatabase.CreateAsync();
+        var data = await SyncJournalTests.SeedAsync(journal);
+        var accounts = await CreateAccountsAsync(journal, data, 4);
+        await using (var context = journal.CreateContext())
+        {
+            context.FinancialAccounts.RemoveRange(await context.FinancialAccounts
+                .Where(item => item.PublicId == accounts[1] || item.PublicId == accounts[2])
+                .OrderBy(item => item.Id)
+                .ToListAsync());
+            await context.SaveChangesAsync();
+        }
+
+        await using (var context = journal.CreateContext())
+        {
+            context.AttachRange(data.User, data.Currency);
+            data.Account(context, "Account 5");
+            await context.SaveChangesAsync();
+        }
+
+        // The daily clean-up (Task 11) removes the tombstones and raises removed_through in one transaction; here it
+        // commits after the reader has read the counter and before it reads the journal rows.
+        var cleanUp = new BeforeFirstJournalRead(async () =>
+        {
+            await using var cleaning = journal.CreatePlainContext();
+            await using var transaction = await cleaning.Database.BeginTransactionAsync();
+            await cleaning.SyncChanges
+                .Where(row => row.UserId == data.User.Id && row.Kind == SyncChangeKind.Purge)
+                .ExecuteDeleteAsync();
+            await cleaning.Database.ExecuteSqlRawAsync(
+                "UPDATE fortuna.sync_account SET removed_through = 6 WHERE user_id = {0}", data.User.Id);
+            await transaction.CommitAsync();
+        });
+        await using var reading = journal.CreatePlainContext(cleanUp);
+
+        var page = await new EfSyncFeedReader(reading).ReadChangesAsync(
+            data.User.PublicId, new SyncCursor(data.User.PublicId, 4, 0), 10, default);
+
+        Assert.True(cleanUp.Ran);
+        var purged = page.Changes
+            .Where(change => change.Kind == SyncChangeKind.Purge)
+            .Select(change => change.Id)
+            .Order()
+            .ToArray();
+        Assert.True(
+            page.Expired || purged.SequenceEqual(new[] { accounts[1], accounts[2] }.Order()),
+            $"A page without the removed tombstones that is not expired: purges [{string.Join(", ", purged)}].");
+    }
+
+    [FunctionalFact]
     public async Task GivenChangesAndRates_WhenCurrentRead_ThenTheCursorOfBothCountersAndTheAccountSequence()
     {
         await using var journal = await SyncJournalDatabase.CreateAsync();
@@ -357,5 +411,26 @@ public sealed class SyncFeedReaderTests
     private sealed class FixedTime(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    /// <summary>Runs <paramref name="action" /> once, just before the first query that reads the journal's rows.</summary>
+    private sealed class BeforeFirstJournalRead(Func<Task> action) : DbCommandInterceptor
+    {
+        public bool Ran { get; private set; }
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (!Ran && command.CommandText.Contains("sync_change", StringComparison.Ordinal))
+            {
+                Ran = true;
+                await action();
+            }
+
+            return result;
+        }
     }
 }

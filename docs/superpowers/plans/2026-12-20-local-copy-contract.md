@@ -57,7 +57,7 @@ does and the app's `Failure.code` reads. This holds for every code in this contr
 | 409 | `id-taken` | an assigned id used by another account, or by another resource in this account |
 | 412 | `changed-since` | the record's current version is greater than `If-Match` |
 | 410 | `cursor-expired` | the cursor precedes a removed tombstone |
-| 400 | `invalid-cursor` | malformed cursor, another account's cursor, `limit` < 1 or > 1,000, more than 500 ids |
+| 400 | `invalid-cursor` | malformed cursor, another account's cursor, `limit` < 1 or > 1,000, no id or more than 200 ids (repeats counted), an id that is not a GUID |
 | 404 | — | `/api/sync/*` while `FORTUNA_SYNC_ENABLED` is off |
 
 ## 3. Server routes (server-only; the core build excludes `/api/sync`)
@@ -70,7 +70,8 @@ does and the app's `Failure.code` reads. This holds for every code in this contr
   - `Rate = { "baseCurrency": string, "quoteCurrency": string, "rateDate": "yyyy-MM-dd", "source":
     "published"|"manual", "rate": string }` (`rate` as an exact decimal string). Rates are upserts keyed by the
     first four fields.
-- `GET /api/sync/records?ids={id},{id}…` (at most 500) → `{ "records": [Change] }`, one per id asked; an id the
+- `GET /api/sync/records?ids={id},{id}…` (at most 200, so the request line stays under Kestrel's default 8 KB) →
+  `{ "records": [Change] }`, one per id asked, in the order asked, a repeated id answered each time; an id the
   account doesn't have comes back as `kind: "purge"` with `version` 0 and `resource` null.
 - The personal-data archive built by `POST /api/me/data-export` on an instance with local copies has
   `"syncCursor": string` and `"syncSequence": number` in its manifest: the account's cursor and its account sequence,

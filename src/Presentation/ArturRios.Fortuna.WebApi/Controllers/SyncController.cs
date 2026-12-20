@@ -50,11 +50,11 @@ public sealed class SyncController : FortunaController
             new GetSyncChangesQuery { After = after, Limit = limit });
 
     /// <summary>
-    ///     The current state of each record of <paramref name="ids" /> (UC-94), in the order asked: an upsert at its
-    ///     version (0 for a record never journaled) for a record the account holds, a purge with version 0 and no
-    ///     resource for any other id, another user's included.
+    ///     The current state of each record of <paramref name="ids" /> (UC-94), in the order asked, a repeated id answered
+    ///     again: an upsert at its version (0 for a record never journaled) for a record the account holds, a purge with
+    ///     version 0 and no resource for any other id, another user's included.
     /// </summary>
-    /// <param name="ids">The records' ids, separated by commas: 1 to 500 GUIDs.</param>
+    /// <param name="ids">The records' ids, separated by commas: 1 to 200 GUIDs, repeats counted.</param>
     [HttpGet("records")]
     [AllowedQuery("ids")]
     [RoleRequirement((int)HeimdallRoles.User)]

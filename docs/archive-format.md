@@ -11,7 +11,7 @@ The API restorer, the core's writer and the core's restorer implement the mappin
 
 | Entry | Content |
 |---|---|
-| `manifest.json` | `schemaVersion` (1), `archiveType` (`fortuna-personal-data`), `generatedAt`, `expiresAt`, `parts` (`[{name, path, schema, count}]`), `attachments` (every attachment path), `missingAttachments` (public ids of attachments whose file was gone when the archive was built; always written, `[]` when none) |
+| `manifest.json` | `schemaVersion` (1), `archiveType` (`fortuna-personal-data`), `generatedAt`, `expiresAt`, `parts` (`[{name, path, schema, count}]`), `attachments` (every attachment path), `missingAttachments` (public ids of attachments whose file was gone when the archive was built; always written, `[]` when none), and, only from an instance with local copies on (`FORTUNA_SYNC_ENABLED`), `syncCursor` (string: the account's change-feed cursor) and `syncSequence` (integer: its account sequence), read before any record so a copy started from the archive misses no later change; a restore ignores both |
 | `data/<part>.json` | `{"schemaVersion": 1, "records": [...]}` |
 | `schemas/<part>.schema.json` | JSON Schema (2020-12) of the part's records |
 | `attachments/{publicId:N}/{safeFileName}` | one attachment file; `publicId:N` is the id without dashes, `safeFileName` replaces path separators and invalid characters and never is `.` or `..` |

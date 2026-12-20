@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -6,7 +7,10 @@ using ArturRios.Fortuna.Domain.Accounts;
 using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Domain.Users;
+using ArturRios.Fortuna.Query.Handlers;
 using ArturRios.Fortuna.Shared.Billing;
+using ArturRios.Fortuna.Shared.Exports;
+using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.WebApi.Sync;
@@ -215,10 +219,10 @@ public sealed class SyncFeedEndpointsTests : IAsyncLifetime
     }
 
     [FunctionalTheory]
-    [InlineData(501)]
+    [InlineData(201)]
     [InlineData(0)]
     [InlineData(-1)]
-    public async Task Given501Ids_WhenRecordsRead_Then400(int count)
+    public async Task Given201Ids_WhenRecordsRead_Then400(int count)
     {
         await using var factory = SyncTestHost.Start(database);
         using var client = await SignedAsync(factory);
@@ -232,6 +236,89 @@ public sealed class SyncFeedEndpointsTests : IAsyncLifetime
         using var response = await client.GetAsync($"/api/sync/records?ids={ids}");
 
         await GateSupport.AssertRefusalAsync(response, HttpStatusCode.BadRequest, SyncRefusal.InvalidCursor);
+    }
+
+    [FunctionalFact]
+    public async Task Given200Ids_WhenRecordsRead_ThenEachAnswered()
+    {
+        await using var factory = SyncTestHost.Start(database);
+        using var client = await SignedAsync(factory);
+        var ids = Enumerable.Range(0, GetSyncRecordsQueryHandler.MaximumIds).Select(_ => Guid.NewGuid()).ToArray();
+
+        using var response = await client.GetAsync($"/api/sync/records?ids={string.Join(',', ids)}");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(ids, (await DataAsync(response)).GetProperty("records").EnumerateArray()
+            .Select(record => record.GetProperty("id").GetGuid()));
+    }
+
+    [FunctionalFact]
+    public async Task GivenRepeatedIds_WhenRecordsRead_ThenEachAnsweredAsAsked()
+    {
+        await using var factory = SyncTestHost.Start(database);
+        using var client = await SignedAsync(factory);
+        var own = await CreatedIdAsync(client, "/api/accounts", Account("Checking"));
+        var unknown = Guid.NewGuid();
+
+        using var response = await client.GetAsync($"/api/sync/records?ids={own},{unknown},{own},{unknown}");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var records = (await DataAsync(response)).GetProperty("records").EnumerateArray().ToArray();
+        Assert.Equal(
+            [(own, "upsert"), (unknown, "purge"), (own, "upsert"), (unknown, "purge")],
+            records.Select(record => (record.GetProperty("id").GetGuid(), record.GetProperty("kind").GetString())));
+    }
+
+    [FunctionalFact]
+    public async Task GivenSyncOn_WhenArchiveExported_ThenManifestCarriesTheCursorAndSequence()
+    {
+        await using var factory = SyncTestHost.Start(database);
+        using var client = await SignedAsync(factory);
+        var (_, accountId) = await AccountAsync(client);
+        await CreatedIdAsync(client, "/api/accounts", Account("Checking"));
+        long sequence;
+        await using (var context = CreateContext())
+        {
+            sequence = await context.SyncChanges.Where(row => row.UserId != null).MaxAsync(row => row.Sequence);
+        }
+
+        using var requested = await client.PostAsync("/api/me/data-export", null);
+        Assert.Equal(HttpStatusCode.Accepted, requested.StatusCode);
+        var jobId = (await DataAsync(requested)).GetProperty("jobId").GetGuid();
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var job = scope.ServiceProvider.GetServices<IBackgroundJobHandler>()
+                .Single(handler => handler.JobType == PersonalDataExportJob.Type);
+            await job.ExecuteAsync(
+                JsonSerializer.Serialize(new PersonalDataExportJobPayload(jobId), JsonSerializerOptions.Web),
+                CancellationToken.None);
+        }
+
+        using var download = await client.GetAsync($"/api/me/data-export/{jobId}");
+
+        Assert.Equal("application/zip", download.Content.Headers.ContentType?.MediaType);
+        using var zip = new ZipArchive(await download.Content.ReadAsStreamAsync(), ZipArchiveMode.Read);
+        await using var entry = zip.GetEntry("manifest.json")!.Open();
+        var manifest = (await JsonDocument.ParseAsync(entry)).RootElement;
+        Assert.Equal(sequence, manifest.GetProperty("syncSequence").GetInt64());
+        Assert.True(SyncCursor.TryDecode(manifest.GetProperty("syncCursor").GetString(), out var cursor));
+        Assert.Equal(accountId, cursor.AccountId);
+        Assert.Equal(sequence, cursor.AccountSequence);
+    }
+
+    [FunctionalTheory]
+    [InlineData("/api/sync/changes?limit=many&unknown=1")]
+    [InlineData("/api/sync/records?unknown=1")]
+    public async Task GivenSyncOff_WhenRouteCalledWithAnUnreadableQuery_Then404BeforeBinding(string path)
+    {
+        await using var factory = SyncTestHost.Start(
+            database, settings: new Dictionary<string, string?> { ["FORTUNA_SYNC_ENABLED"] = "false" });
+        using var client = await SignedAsync(factory);
+
+        using var response = await client.GetAsync(path);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal(SyncMessages.LocalCopiesDisabled, await FirstErrorAsync(response));
     }
 
     [FunctionalFact]

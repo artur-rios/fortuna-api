@@ -9,14 +9,20 @@ using ArturRios.Output;
 namespace ArturRios.Fortuna.Query.Handlers;
 
 /// <summary>
-///     Answers UC-94: the current state and version of each record asked for, the ones the acting user's account does
-///     not hold (another user's included) answered as purged (FR-ID-08). No id, an id that is not a GUID, or more than
-///     500 of them, are refused as invalid input (the contract's <c>invalid-cursor</c>).
+///     Answers UC-94: the current state and version of each record asked for, in the order asked and once per time it is
+///     asked (a repeated id is answered again), the ones the acting user's account does not hold (another user's
+///     included) answered as purged (FR-ID-08). No id, an id that is not a GUID, or more than
+///     <see cref="MaximumIds" /> of them (repeats counted), are refused as invalid input (the contract's
+///     <c>invalid-cursor</c>).
 /// </summary>
 public sealed class GetSyncRecordsQueryHandler(ICurrentProfileResolver profiles, ISyncFeedReader feed)
     : IQueryHandlerAsync<GetSyncRecordsQuery, SyncRecordsQueryOutput>
 {
-    public const int MaximumIds = 500;
+    /// <summary>
+    ///     The most ids one request names: 200 GUIDs, comma-separated and percent-encoded at worst, keep the request line
+    ///     under Kestrel's default 8 KB (<c>SyncRecordsRequestLineTests</c>).
+    /// </summary>
+    public const int MaximumIds = 200;
 
     public async Task<DataOutput<SyncRecordsQueryOutput?>> HandleAsync(
         GetSyncRecordsQuery query,

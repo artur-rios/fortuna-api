@@ -3,6 +3,7 @@ using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Sync;
 using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
@@ -61,10 +62,12 @@ internal sealed class SyncJournalDatabase : IAsyncDisposable
         return new AppDbContext(builder.Options, NullLoggerFactory.Instance, DatabaseDiagnosticsOptions.Disabled, Writer);
     }
 
-    public AppDbContext CreatePlainContext()
+    /// <summary>A context that journals nothing; its statements pass through <paramref name="interceptors" />.</summary>
+    public AppDbContext CreatePlainContext(params IInterceptor[] interceptors)
     {
         var builder = new DbContextOptionsBuilder<AppDbContext>();
         DatabaseProvider.Configure(builder, DatabaseProvider.PostgreSql, database.GetConnectionString());
+        builder.AddInterceptors(interceptors);
 
         return new AppDbContext(builder.Options, NullLoggerFactory.Instance, DatabaseDiagnosticsOptions.Disabled);
     }

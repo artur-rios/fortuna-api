@@ -1,3 +1,4 @@
+using System.Data;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -73,7 +74,20 @@ public sealed class EfSyncFeedReader(AppDbContext context) : ISyncFeedReader
 
     private readonly ArchiveRecordWriter writer = new(context.Model);
 
-    public async Task<SyncFeedPage> ReadChangesAsync(
+    public Task<SyncFeedPage> ReadChangesAsync(
+        Guid accountId,
+        SyncCursor after,
+        int limit,
+        CancellationToken cancellationToken) =>
+        InSnapshotAsync(() => ReadPageAsync(accountId, after, limit, cancellationToken), cancellationToken);
+
+    public Task<IReadOnlyList<SyncRecordChange>> ReadRecordsAsync(
+        Guid accountId,
+        IReadOnlyCollection<Guid> ids,
+        CancellationToken cancellationToken) =>
+        InSnapshotAsync(() => ReadCurrentRecordsAsync(accountId, ids, cancellationToken), cancellationToken);
+
+    private async Task<SyncFeedPage> ReadPageAsync(
         Guid accountId,
         SyncCursor after,
         int limit,
@@ -112,7 +126,7 @@ public sealed class EfSyncFeedReader(AppDbContext context) : ISyncFeedReader
             after.AccountSequence < counter.RemovedThrough);
     }
 
-    public async Task<IReadOnlyList<SyncRecordChange>> ReadRecordsAsync(
+    private async Task<IReadOnlyList<SyncRecordChange>> ReadCurrentRecordsAsync(
         Guid accountId,
         IReadOnlyCollection<Guid> ids,
         CancellationToken cancellationToken)
@@ -136,7 +150,8 @@ public sealed class EfSyncFeedReader(AppDbContext context) : ISyncFeedReader
             .Where(change => change.Kind == SyncChangeKind.Upsert)
             .ToDictionary(change => change.Id);
 
-        return asked
+        // Each id as asked, a repeated one answered again.
+        return ids
             .Select(id => found.TryGetValue(id, out var change)
                 ? change
                 : new SyncRecordChange(0, null, id, SyncChangeKind.Purge, 0, null))
@@ -163,6 +178,36 @@ public sealed class EfSyncFeedReader(AppDbContext context) : ISyncFeedReader
         var rates = await SyncJournalWriter.CounterAsync(context, null, cancellationToken);
 
         return (new SyncCursor(accountId, account.LastSequence, rates.LastSequence), account.LastSequence);
+    }
+
+    /// <summary>
+    ///     Runs <paramref name="read" /> in one read-only snapshot (repeatable read): the counter's
+    ///     <c>removed_through</c>, the journal rows and the records' bodies are all read as of one moment. Read order
+    ///     invariant: a version label is never newer than its body, and a page is never missing a tombstone the
+    ///     clean-up removed without being marked expired. The clean-up deletes purge rows and raises
+    ///     <c>removed_through</c> in one transaction, so a snapshot sees both or neither; read apart, a clean-up committed
+    ///     between the counter and the rows would drop tombstones from a page not marked expired. Inside a transaction
+    ///     the caller holds, its snapshot is used. Sync runs on PostgreSQL only; SQLite would take its own (serializable)
+    ///     transaction without the read-only mark.
+    /// </summary>
+    private async Task<T> InSnapshotAsync<T>(Func<Task<T>> read, CancellationToken cancellationToken)
+    {
+        if (context.Database.CurrentTransaction is not null)
+        {
+            return await read();
+        }
+
+        await using var snapshot =
+            await context.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, cancellationToken);
+        if (context.Database.IsNpgsql())
+        {
+            await context.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY", cancellationToken);
+        }
+
+        var result = await read();
+        await snapshot.CommitAsync(cancellationToken);
+
+        return result;
     }
 
     private async Task<long> UserIdAsync(Guid accountId, CancellationToken cancellationToken) =>

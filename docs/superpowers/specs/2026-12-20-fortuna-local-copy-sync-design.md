@@ -71,7 +71,8 @@ The server copy stays the real one.
   rate part. It returns the new cursor and `hasMore`.
 - The cursor is opaque to the device (it encodes the account and rate sequences).
 - **`GET /api/sync/records?ids=…`**: the current body and version of chosen records, or *purged* for ones that don't
-  exist; at most **500 ids** per call, more answers **400**. The device uses it to undo a refused change (§3.5).
+  exist; at most **200 ids** per call (so the request line fits a web server's default 8 KB), more answers
+  **400**; a repeated id is answered each time. The device uses it to undo a refused change (§3.5).
 - Both need an active server subscription (or a grant, or payments disabled), as every hosted route does since
   Project 2. A 402 pauses sync; it is not a conflict.
 

@@ -19,8 +19,8 @@ public interface ISyncFeedReader
     Task<SyncFeedPage> ReadChangesAsync(Guid accountId, SyncCursor after, int limit, CancellationToken cancellationToken);
 
     /// <summary>
-    ///     One entry per id: an upsert at its version (0 when never journaled) for a record the account holds, a purge
-    ///     with version 0 and no resource for any other id (FR-ID-08).
+    ///     One entry per id, in the order given, a repeated id each time: an upsert at its version (0 when never
+    ///     journaled) for a record the account holds, a purge with version 0 and no resource for any other id (FR-ID-08).
     /// </summary>
     Task<IReadOnlyList<SyncRecordChange>> ReadRecordsAsync(
         Guid accountId,
