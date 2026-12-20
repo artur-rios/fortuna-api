@@ -894,8 +894,6 @@ public sealed partial class EfPersonalDataArchiveRestorer(
 
     private object KeyOf(object entity) => context.Entry(entity).Property("Id").CurrentValue!;
 
-    // A unique public-id index refused the row: another account took the identifier meanwhile (a concurrent
-    // restore of the same archive). PostgreSQL names the index; SQLite names the column.
     // A serialization failure or a deadlock says nothing about the archive: the restore is abandoned and the error
     // rethrown, so the caller can run it again.
     internal static bool IsTransient(DbUpdateException exception) =>
@@ -904,6 +902,8 @@ public sealed partial class EfPersonalDataArchiveRestorer(
             SqlState: PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected
         };
 
+    // A unique public-id index refused the row: another account took the identifier meanwhile (a concurrent
+    // restore of the same archive). PostgreSQL names the index; SQLite names the column.
     internal static bool IsPublicIdConflict(DbUpdateException exception) =>
         exception.InnerException switch
         {

@@ -306,6 +306,63 @@ public sealed class ArchiveReaderTests
     }
 
     [UnitFact]
+    public async Task GivenOverTheLimitArchiveWithATrailingByte_WhenRead_ThenRefusedBeforeTheDirectoryIsRead()
+    {
+        var archive = Zip(ValidFiles());
+        var end = LastIndexOf(archive, [0x50, 0x4b, 0x05, 0x06]);
+        BinaryPrimitives.WriteUInt16LittleEndian(archive.AsSpan(end + 8), 0xFFFF);
+        BinaryPrimitives.WriteUInt16LittleEndian(archive.AsSpan(end + 10), 0xFFFF);
+        archive = [.. InsertZip64End(archive, end, 1_000_000), 0x00];
+
+        var result = await OpenAsync(archive);
+
+        Assert.Null(result.Reader);
+        Assert.Equal(string.Format(ArchiveImportMessages.EntriesExceeded, 100_000), result.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenArchiveWithNoEndRecord_WhenRead_ThenRefusedNotAZip()
+    {
+        var archive = Zip(ValidFiles());
+        var end = LastIndexOf(archive, [0x50, 0x4b, 0x05, 0x06]);
+
+        var result = await OpenAsync(archive[..end]);
+
+        Assert.Null(result.Reader);
+        Assert.Equal(ArchiveImportMessages.NotAZip, result.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenTinyFileWhoseZip64LocatorPointsAtItsStart_WhenRead_ThenRefusedNotAZip()
+    {
+        // A 20-byte Zip64 locator pointing at 0, then an end record whose count marks a Zip64 count: 42 bytes.
+        var file = new byte[42];
+        BinaryPrimitives.WriteUInt32LittleEndian(file, 0x07064b50);
+        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(16), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(20), 0x06054b50);
+        BinaryPrimitives.WriteUInt16LittleEndian(file.AsSpan(28), 0xFFFF);
+        BinaryPrimitives.WriteUInt16LittleEndian(file.AsSpan(30), 0xFFFF);
+
+        var result = await OpenAsync(file);
+
+        Assert.Null(result.Reader);
+        Assert.Equal(ArchiveImportMessages.NotAZip, result.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenPartItemWithAFieldThisServerDoesNotKnow_WhenRead_ThenRefusedNamingIt()
+    {
+        var result = await OpenAsync(Zip(ValidFiles(manifest =>
+            manifest["parts"]!.AsArray().OfType<JsonObject>().First(part => (string?)part["name"] == "tags")
+                ["encoding"] = "gzip")));
+
+        Assert.Null(result.Reader);
+        Assert.Equal(
+            string.Format(ArchiveImportMessages.DocumentFieldUnknown, "manifest.json (part tags)", "encoding"),
+            result.Reason);
+    }
+
+    [UnitFact]
     public void GivenArchives_WhenTheirEntriesAreCountedFromTheEndRecord_ThenTheCountIsTheDeclaredOne()
     {
         var plain = Zip(ValidFiles());

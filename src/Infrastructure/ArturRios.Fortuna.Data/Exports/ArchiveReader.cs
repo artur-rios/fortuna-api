@@ -37,6 +37,9 @@ public sealed class ArchiveReader : IDisposable
         "schemaVersion", "archiveType", "generatedAt", "expiresAt", "parts", "attachments", "missingAttachments"
     };
 
+    private static readonly IReadOnlySet<string> PartItemFields =
+        new HashSet<string>(StringComparer.Ordinal) { "name", "path", "schema", "count" };
+
     private static readonly IReadOnlySet<string> PartFields =
         new HashSet<string>(StringComparer.Ordinal) { "schemaVersion", "records" };
 
@@ -94,6 +97,13 @@ public sealed class ArchiveReader : IDisposable
             var readLimits = limits ?? ArchiveReadLimits.Default;
             var declaredEntries = ZipCentralDirectory.ReadEntryCount(source, readLimits.MaximumEntries);
             source.Position = 0;
+            if (declaredEntries is null)
+            {
+                await DisposeAsync(copy);
+
+                return ArchiveReadResult.Refused(ArchiveImportMessages.NotAZip);
+            }
+
             if (declaredEntries > readLimits.MaximumEntries)
             {
                 await DisposeAsync(copy);
@@ -301,6 +311,8 @@ public sealed class ArchiveReader : IDisposable
             {
                 throw Refusal(ArchiveImportMessages.ManifestUnreadable, "a part without a name or path");
             }
+
+            RefuseUnknownFields(item, $"{ManifestPath} (part {name})", PartItemFields);
 
             // Parts a restore never reads may be present or absent.
             if (!ArchiveRestoreOrder.RestoredNames.Contains(name))
@@ -675,14 +687,15 @@ internal static class ZipCentralDirectory
             return null;
         }
 
-        // The end record is the last thing in the file, followed only by a comment of at most 65 535 bytes.
+        // The end record sits near the end, followed by a comment of at most 65 535 bytes. Like .NET's reader, the last
+        // signature whose comment fits in the file is taken, so trailing bytes cannot hide the record from this check.
         var tailLength = (int)Math.Min(archive.Length, EndSize + ushort.MaxValue);
         var tailStart = archive.Length - tailLength;
         var tail = ReadAt(archive, tailStart, tailLength);
         for (var at = tailLength - EndSize; at >= 0; at--)
         {
             if (BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(at)) != EndSignature ||
-                at + EndSize + BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(at + 20)) != tailLength)
+                at + EndSize + BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(at + 20)) > tailLength)
             {
                 continue;
             }
@@ -705,7 +718,7 @@ internal static class ZipCentralDirectory
             }
 
             var zip64At = BinaryPrimitives.ReadUInt64LittleEndian(locator.AsSpan(8));
-            if (zip64At > (ulong)(archive.Length - Zip64EndSize))
+            if (archive.Length < Zip64EndSize || zip64At > (ulong)(archive.Length - Zip64EndSize))
             {
                 return null;
             }
