@@ -3,6 +3,7 @@ using ArturRios.Fortuna.Data.Tests.Billing;
 using ArturRios.Fortuna.Domain.Sync;
 using ArturRios.Util.Test.Attributes;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace ArturRios.Fortuna.Data.Tests.Sync;
 
@@ -47,6 +48,21 @@ public sealed class SyncPersistenceTests
         Assert.Null(counter.UserId);
         Assert.Equal(0, counter.LastSequence);
         Assert.Equal(0, counter.RemovedThrough);
+    }
+
+    [FunctionalFact]
+    public async Task GivenTheRateCounter_WhenASecondCounterWithoutAUserIsInserted_ThenUniqueViolation()
+    {
+        // The exchange rates have one counter: the unique index treats NULL user ids as equal (NULLS NOT DISTINCT).
+        await using var database = await BillingTestDatabase.CreateAsync(BillingTestDatabase.PostgreSql);
+        await using var context = database.CreateContext();
+
+        var failure = await Assert.ThrowsAsync<PostgresException>(() => context.Database.ExecuteSqlRawAsync(
+            "INSERT INTO fortuna.sync_account (user_id, last_sequence, removed_through) VALUES (NULL, 0, 0)"));
+
+        Assert.Equal(PostgresErrorCodes.UniqueViolation, failure.SqlState);
+        Assert.Equal("ix_sync_account_user_id", failure.ConstraintName);
+        Assert.Single(await context.SyncAccounts.ToListAsync());
     }
 
     [FunctionalFact]

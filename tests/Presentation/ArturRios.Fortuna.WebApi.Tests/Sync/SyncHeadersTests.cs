@@ -378,6 +378,27 @@ public sealed class SyncHeadersTests : IAsyncLifetime
         Assert.False(response.Headers.Contains(SyncHeaders.Versions));
     }
 
+    [FunctionalTheory]
+    [InlineData(HttpStatusCode.BadRequest)]
+    [InlineData(HttpStatusCode.Conflict)]
+    public async Task GivenHandlerRefusesACarriedWrite_WhenAnswered_ThenDataIsNull(HttpStatusCode status)
+    {
+        // OpenAPI documents a carried route's 400 and 409 as SyncRefusalDataOutput (data: {code}): a handler's own
+        // failure fits that schema only because its data is null.
+        await using var factory = Start(syncOn: true);
+        using var client = await SignedAsync(factory);
+        await CreatedIdAsync(client, "/api/accounts", Account("Checking"));
+
+        using var response = await client.PostAsJsonAsync("/api/accounts",
+            Account(status == HttpStatusCode.Conflict ? "Checking" : ""));
+
+        Assert.Equal(status, response.StatusCode);
+        var root = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+        Assert.False(root.GetProperty("success").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, root.GetProperty("data").ValueKind);
+        Assert.NotEmpty(root.GetProperty("errors").EnumerateArray());
+    }
+
     private WebApplicationFactory<Program> Start(
         bool syncOn,
         Action<IServiceCollection>? configure = null,

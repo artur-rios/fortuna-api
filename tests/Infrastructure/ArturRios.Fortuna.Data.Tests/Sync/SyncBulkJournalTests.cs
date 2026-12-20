@@ -316,6 +316,49 @@ public sealed class SyncBulkJournalTests
     }
 
     [FunctionalFact]
+    public async Task GivenOwnExportRestoredAgain_WhenReplaced_ThenEveryRestoredRecordEndsAsAnUpsert()
+    {
+        // A replace that restores the ids it removes: each record is tombstoned and then made again under its own id in
+        // one transaction, and its one journal row must end as the upsert, or the device would delete a live record.
+        await using var journal = await SyncJournalDatabase.CreateAsync();
+        var data = await SyncJournalTests.SeedAsync(journal);
+        await using (var seed = journal.CreatePlainContext())
+        {
+            seed.Currencies.Add(new Currency("USD", "US Dollar", 2));
+            await seed.SaveChangesAsync();
+        }
+
+        var archive = await File.ReadAllBytesAsync(ApiArchiveFixtureTests.FixturePath());
+        var counters = new List<long?>();
+        for (var round = 0; round < 2; round++)
+        {
+            await using var context = journal.CreateContext();
+            using (SyncAccountScope.Enter(data.User.Id))
+            {
+                var result = await new EfPersonalDataArchiveRestorer(
+                        context,
+                        new RecordingAttachmentStore(),
+                        TimeProvider.System,
+                        NullLogger<EfPersonalDataArchiveRestorer>.Instance)
+                    .RestoreAsync(data.User.Id, Guid.NewGuid(), new MemoryStream(archive), ArchiveImportMode.Replace,
+                        CancellationToken.None);
+                Assert.True(result.Succeeded, result.Reason);
+            }
+
+            counters.Add(await journal.CounterAsync(data.User.Id));
+        }
+
+        // The second restore journaled every record again (its removals and its inserts), under the same ids.
+        var restored = await OwnedAsync(journal, data.User.Id);
+        Assert.True(counters[1] - counters[0] >= 2 * restored.Count, $"Counters {counters[0]} then {counters[1]}.");
+        Assert.NotEmpty(restored);
+        var rows = (await journal.ChangesAsync())
+            .ToDictionary(change => (change.Resource, change.PublicId), change => change.Kind);
+        Assert.All(restored, record => Assert.Equal(SyncChangeKind.Upsert, rows[record]));
+        Assert.Equal(0, journal.Writer.LateLocks);
+    }
+
+    [FunctionalFact]
     public async Task GivenUserErased_WhenCommitted_ThenNoJournalRowCounterReceiptOrMappingRemains()
     {
         await using var journal = await SyncJournalDatabase.CreateAsync();
