@@ -115,6 +115,16 @@ public sealed class SyncJournalWriter
             cancellationToken);
     }
 
+    // The user id of the request's account (a job's user, or the acting profile's), null when it names none.
+    private async Task<long?> RequestUserAsync(
+        DbContext context,
+        DbTransaction transaction,
+        SyncRequest request,
+        CancellationToken cancellationToken) =>
+        request.UserId ?? (request.AccountId is { } accountId
+            ? await UserOfAsync(context, transaction, accountId, cancellationToken)
+            : null);
+
     // The user id of the account whose profile has the public id, read once per transaction; null without a profile.
     private async Task<long?> UserOfAsync(
         DbContext context,
@@ -186,15 +196,16 @@ public sealed class SyncJournalWriter
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        for (var index = 0; index < records.Count; index++)
+        // An account's records and sequences only: exchange rates are the instance's, on a counter of their own, and
+        // no record of the request's account.
+        if (userId is not null && request is not null)
         {
-            request?.Recorded(records[index].PublicId, first + index, records[index].Kind);
-        }
+            for (var index = 0; index < records.Count; index++)
+            {
+                request.Recorded(records[index].PublicId, first + index, records[index].Kind);
+            }
 
-        // The account's sequences, not the exchange rates' counter: an answer too long to list names this range.
-        if (userId is not null)
-        {
-            request?.Sequenced(first, last);
+            request.Sequenced(first, last);
         }
     }
 
@@ -203,7 +214,9 @@ public sealed class SyncJournalWriter
     ///     lock, once per transaction, whatever records the transaction journals: a route's <c>{id}</c> can name a
     ///     record its write never journals (a category's reassignment, a transaction's attachment, an investment's
     ///     movement), and a write that lands on that record after the precondition filter must still refuse this one.
-    ///     Skipped once the request itself journaled the record (an earlier transaction of it moved the version).
+    ///     Skipped once the request itself journaled the record (an earlier transaction of it moved the version), and
+    ///     for another account's rows in the transaction: only the request's own account holds the record, so a check
+    ///     there must not stand for it. Once per account and transaction when the request names no account.
     /// </summary>
     private async Task CheckExpectationAsync(
         DbContext context,
@@ -217,8 +230,13 @@ public sealed class SyncJournalWriter
             return;
         }
 
+        if (await RequestUserAsync(context, transaction, request, cancellationToken) is { } own && own != userId)
+        {
+            return;
+        }
+
         var held = locks.GetOrCreateValue(transaction);
-        if (held.ExpectationChecked)
+        if (held.ExpectationChecked.Contains(userId))
         {
             return;
         }
@@ -229,7 +247,7 @@ public sealed class SyncJournalWriter
             throw new SyncVersionMismatchException(expected.PublicId, current);
         }
 
-        held.ExpectationChecked = true;
+        held.ExpectationChecked.Add(userId);
         request.ExpectationVerified = true;
     }
 
@@ -292,10 +310,7 @@ public sealed class SyncJournalWriter
             return;
         }
 
-        var userId = request.UserId ?? (request.AccountId is { } accountId
-            ? await UserOfAsync(context, transaction, accountId, cancellationToken)
-            : null);
-        if (userId is not { } user)
+        if (await RequestUserAsync(context, transaction, request, cancellationToken) is not { } user)
         {
             return;
         }
@@ -531,8 +546,8 @@ public sealed class SyncJournalWriter
         public HashSet<long> Users { get; } = [];
         public Dictionary<Guid, long?> Accounts { get; } = [];
 
-        /// <summary>Whether the request's expected version was checked under this transaction's counter lock.</summary>
-        public bool ExpectationChecked { get; set; }
+        /// <summary>The accounts under whose counter lock this transaction checked the request's expected version.</summary>
+        public HashSet<long> ExpectationChecked { get; } = [];
 
         /// <summary>The device ids whose superseded mappings this transaction stored.</summary>
         public HashSet<Guid> Superseded { get; } = [];

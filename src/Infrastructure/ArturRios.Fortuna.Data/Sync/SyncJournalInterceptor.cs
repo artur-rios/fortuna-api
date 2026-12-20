@@ -151,6 +151,10 @@ internal sealed class SyncJournalInterceptor(SyncJournalWriter writer) : SaveCha
 
     // A request's or a job's transaction takes its account's counter first, before its first row lock. EF has not set
     // the context's current transaction yet, so the lock goes on the one just started.
+    // Every transaction the request opens takes it, on any context: code that opens a transaction on a second context
+    // (an isolated one, a new scope's) while a transaction of the request holds the counter waits on that lock, which
+    // its own request holds, and blocks on itself until the command times out. Work that must run beside the request's
+    // transaction uses single statements with no transaction (as the receipt store does), or runs after it commits.
     private async Task LockRequestAccountAsync(
         DbContext? context,
         DbTransaction transaction,

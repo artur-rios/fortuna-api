@@ -393,6 +393,76 @@ public sealed class SyncJournalTests
     }
 
     [FunctionalFact]
+    public async Task GivenRequestInScope_WhenRateSaved_ThenTheRequestRecordsNoRate()
+    {
+        // A rate is the instance's, on its own counter: its id and sequence are no record of the request's account.
+        await using var journal = await SyncJournalDatabase.CreateAsync();
+        var data = await SeedAsync(journal);
+        Currency dollar;
+        await using (var seed = journal.CreatePlainContext())
+        {
+            dollar = new Currency("USD", "US Dollar", 2);
+            seed.Currencies.Add(dollar);
+            await seed.SaveChangesAsync();
+        }
+
+        var request = new SyncRequest { AccountId = data.User.PublicId };
+        journal.Requests.Request = request;
+        await using (var context = journal.CreateContext())
+        {
+            context.ExchangeRates.Add(
+                new ExchangeRate(dollar.Id, data.Currency.Id, 5.1234m, Today, ExchangeRateSource.Published));
+            await context.SaveChangesAsync();
+        }
+
+        Assert.Single(await journal.ChangesAsync());
+        Assert.Equal(0, request.ChangeCount);
+        Assert.Null(request.Range);
+    }
+
+    [FunctionalFact]
+    public async Task GivenTransactionWritingAnotherAccountFirst_WhenTheRequestsRecordIsStale_ThenMismatchThrown()
+    {
+        // The other account's rows are journaled first (lower user id): checking the expectation there finds nothing
+        // and must not stand for the request's own account, whose record moved past the base.
+        await using var journal = await SyncJournalDatabase.CreateAsync();
+        var first = await SeedAsync(journal);
+        var second = await SeedOtherUserAsync(journal, first.Currency);
+        FinancialAccount firsts;
+        FinancialAccount seconds;
+        await using (var context = journal.CreateContext())
+        {
+            context.AttachRange(first.User, second);
+            firsts = first.Account(context, "First");
+            seconds = new FinancialAccount(second, "Second", null, FinancialAccountType.Checking, first.Currency, 0m, Now);
+            context.FinancialAccounts.Add(seconds);
+            await context.SaveChangesAsync();
+            seconds.UpdateDetails("Moved on", null, FinancialAccountType.Checking, Now);
+            await context.SaveChangesAsync();
+        }
+
+        Assert.True(first.User.Id < second.Id);
+        journal.Requests.Request = new SyncRequest
+        {
+            AccountId = second.PublicId,
+            Expected = new SyncExpectation(seconds.PublicId, 1)
+        };
+        await using (var context = journal.CreateContext())
+        {
+            (await context.FinancialAccounts.SingleAsync(item => item.Id == firsts.Id))
+                .UpdateDetails("First renamed", null, FinancialAccountType.Checking, Now);
+            (await context.FinancialAccounts.SingleAsync(item => item.Id == seconds.Id))
+                .UpdateDetails("Stale write", null, FinancialAccountType.Checking, Now);
+
+            var refusal = await Assert.ThrowsAsync<SyncVersionMismatchException>(() => context.SaveChangesAsync());
+            Assert.Equal(seconds.PublicId, refusal.PublicId);
+        }
+
+        await using var assertion = journal.CreatePlainContext();
+        Assert.Equal("Moved on", (await assertion.FinancialAccounts.SingleAsync(item => item.Id == seconds.Id)).Name);
+    }
+
+    [FunctionalFact]
     public async Task GivenReplayId_WhenSaved_ThenRowCarriesIt()
     {
         await using var journal = await SyncJournalDatabase.CreateAsync();
