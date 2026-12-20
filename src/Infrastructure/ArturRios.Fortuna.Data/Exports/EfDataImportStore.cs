@@ -15,13 +15,13 @@ namespace ArturRios.Fortuna.Data.Exports;
 ///     The archive imports' job records (UC-92). A run claims its import exclusively: on PostgreSQL with a session
 ///     advisory lock held on a connection of its own for the whole restore, which the server releases the moment that
 ///     session ends, a crash included; on SQLite, which one process owns, with an in-process lock. Under the lock the
-///     import moves to Running with a guarded update, committed at once, that counts the claim.
+///     import moves to Running with a guarded update, committed at once, that counts the claim. The lock takes the
+///     two-key form, the import's whole 64-bit key split in halves: PostgreSQL keeps that key space apart from the
+///     single-key one the rest of Fortuna locks in, and archive imports are its only user.
 /// </summary>
-public sealed class EfDataImportStore(AppDbContext context) : IDataImportStore, IBackgroundJobReconciliation
+public sealed class EfDataImportStore(AppDbContext context)
+    : IDataImportStore, IBackgroundJobReconciliation, IPeriodicJobReconciliation
 {
-    // The advisory-lock namespace of archive imports ("IMPO"), joined with the import's key.
-    private const long ImportLockNamespace = 0x494D504F_00000000;
-
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     // SQLite has one process: imports claimed by a run of it.
@@ -158,6 +158,52 @@ public sealed class EfDataImportStore(AppDbContext context) : IDataImportStore, 
         return jobs.Select(job => job.Id).ToArray();
     }
 
+    /// <summary>
+    ///     The periodic sweep: an import still pending or running, unchanged since <paramref name="idleSince" />, whose
+    ///     lock no run holds was left by a run whose connection or instance went away while this instance kept serving,
+    ///     so no start-up recovery will queue it. Its background job is put back (reopened when it finished, requeued
+    ///     when it was left running) and answered for the queue; the claim that runs it counts against MaximumClaims.
+    /// </summary>
+    public async Task<IReadOnlyList<Guid>> ReconcileIdleAsync(
+        DateTimeOffset idleSince,
+        CancellationToken cancellationToken)
+    {
+        var open = await context.DataImports
+            .Where(item => item.Status == DataImportStatus.Pending || item.Status == DataImportStatus.Running)
+            .Select(item => new { item.Id, item.PublicId, item.UpdatedAt, item.BackgroundJob })
+            .ToListAsync(cancellationToken);
+        var queued = new List<Guid>();
+
+        // The times are compared here, not in SQL: they are text on SQLite.
+        foreach (var import in open.Where(item => item.UpdatedAt <= idleSince && item.BackgroundJob is not null))
+        {
+            var hold = await TryHoldAsync(import.Id, import.PublicId, cancellationToken);
+            if (hold is null)
+            {
+                // A run holds it and records its outcome.
+                continue;
+            }
+
+            await hold.DisposeAsync();
+            var job = import.BackgroundJob!;
+            switch (job.State)
+            {
+                case BackgroundJobState.Succeeded or BackgroundJobState.Failed:
+                    job.Reopen();
+                    break;
+                case BackgroundJobState.Running:
+                    job.Requeue();
+                    break;
+            }
+
+            queued.Add(job.Id);
+        }
+
+        await context.SaveChangesAsync(cancellationToken);
+
+        return queued;
+    }
+
     public async Task<JobTransitionOutcome> CompleteAsync(
         Guid importId,
         IReadOnlyDictionary<string, int>? counts,
@@ -273,7 +319,8 @@ public sealed class EfDataImportStore(AppDbContext context) : IDataImportStore, 
         {
             return await AdvisoryHold.TryAcquireAsync(
                 (NpgsqlConnection)context.Database.GetDbConnection(),
-                ImportLockNamespace | (key & uint.MaxValue),
+                (int)(key >> 32),
+                unchecked((int)key),
                 cancellationToken);
         }
 
@@ -317,7 +364,8 @@ public sealed class EfDataImportStore(AppDbContext context) : IDataImportStore, 
     {
         public static async Task<AdvisoryHold?> TryAcquireAsync(
             NpgsqlConnection template,
-            long lockId,
+            int high,
+            int low,
             CancellationToken cancellationToken)
         {
             var settings = new NpgsqlConnectionStringBuilder(template.ConnectionString) { Pooling = false };
@@ -326,8 +374,9 @@ public sealed class EfDataImportStore(AppDbContext context) : IDataImportStore, 
             {
                 await connection.OpenAsync(cancellationToken);
                 await using var command = connection.CreateCommand();
-                command.CommandText = "SELECT pg_try_advisory_lock(@lock_id)";
-                command.Parameters.AddWithValue("lock_id", lockId);
+                command.CommandText = "SELECT pg_try_advisory_lock(@high, @low)";
+                command.Parameters.AddWithValue("high", high);
+                command.Parameters.AddWithValue("low", low);
                 if (await command.ExecuteScalarAsync(cancellationToken) is true)
                 {
                     return new AdvisoryHold(connection);

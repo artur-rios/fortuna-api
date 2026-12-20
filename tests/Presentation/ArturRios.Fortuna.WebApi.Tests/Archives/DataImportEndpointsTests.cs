@@ -433,6 +433,105 @@ public sealed class DataImportEndpointsTests : IAsyncLifetime
     }
 
     [FunctionalFact]
+    public async Task GivenRunStoppedOnAnInstanceThatKeepsServing_WhenTheSweepRuns_ThenTheImportIsQueuedAndCompletes()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start();
+        using var client = GateSupport.Signed(factory, subject);
+        var jobId = await ImportedAsync(client, Fixture(), "empty");
+        var job = await factory.Services.GetRequiredService<IBackgroundJobQueue>().DequeueAsync(CancellationToken.None);
+        // The run's connection died with its lock, the instance went on serving: no start-up recovery comes.
+        await LeaveRunningAsync(factory, jobId);
+
+        var swept = await SweepAsync(factory, DateTimeOffset.UtcNow.AddMinutes(1));
+
+        Assert.Equal([job], swept);
+        await ProcessNextAsync(factory);
+        var data = await DataAsync(await client.GetAsync($"/api/me/data-import/{jobId}"));
+        Assert.Equal((int)DataImportStatus.Completed, data.GetProperty("status").GetInt32());
+        Assert.Equal(18, data.GetProperty("counts").GetProperty("transactions").GetInt32());
+    }
+
+    [FunctionalFact]
+    public async Task GivenBusyRunWhoseHolderStopped_WhenTheSweepRuns_ThenItsFinishedJobIsReopenedAndTheImportCompletes()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start();
+        using var client = GateSupport.Signed(factory, subject);
+        var jobId = await ImportedAsync(client, Fixture(), "empty");
+        var job = await factory.Services.GetRequiredService<IBackgroundJobQueue>().DequeueAsync(CancellationToken.None);
+        await using (var holderScope = factory.Services.CreateAsyncScope())
+        {
+            await using var claim = await holderScope.ServiceProvider.GetRequiredService<IDataImportStore>()
+                .ClaimAsync(jobId, DateTimeOffset.UtcNow, CancellationToken.None);
+            await using var scope = factory.Services.CreateAsyncScope();
+            await scope.ServiceProvider.GetRequiredService<BackgroundJobProcessor>()
+                .ProcessAsync(job, CancellationToken.None);
+        }
+
+        Assert.Equal([job], await SweepAsync(factory, DateTimeOffset.UtcNow.AddMinutes(1)));
+
+        await ProcessNextAsync(factory);
+        Assert.Equal(DataImportStatus.Completed, await StatusAsync(factory, jobId));
+    }
+
+    [FunctionalFact]
+    public async Task GivenImportARunHolds_WhenTheSweepRuns_ThenItIsLeftAlone()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start();
+        using var client = GateSupport.Signed(factory, subject);
+        var jobId = await ImportedAsync(client, Fixture(), "empty");
+        await factory.Services.GetRequiredService<IBackgroundJobQueue>().DequeueAsync(CancellationToken.None);
+        await using var holderScope = factory.Services.CreateAsyncScope();
+        await using var claim = await holderScope.ServiceProvider.GetRequiredService<IDataImportStore>()
+            .ClaimAsync(jobId, DateTimeOffset.UtcNow, CancellationToken.None);
+        Assert.Equal(DataImportClaimOutcome.Claimed, claim.Outcome);
+
+        Assert.Empty(await SweepAsync(factory, DateTimeOffset.UtcNow.AddMinutes(1)));
+    }
+
+    [FunctionalFact]
+    public async Task GivenImportQueuedMomentsAgo_WhenTheSweepRuns_ThenItIsLeftToItsInstance()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start();
+        using var client = GateSupport.Signed(factory, subject);
+        await ImportedAsync(client, Fixture(), "empty");
+
+        Assert.Empty(await SweepAsync(factory, DateTimeOffset.UtcNow.AddMinutes(-5)));
+    }
+
+    [FunctionalFact]
+    public async Task GivenTwoImportsWhoseKeysDifferOnlyAbove32Bits_WhenBothAreClaimed_ThenNeitherIsBusy()
+    {
+        await using var factory = Start();
+        using var first = GateSupport.Signed(factory, Guid.NewGuid());
+        using var second = GateSupport.Signed(factory, Guid.NewGuid());
+        var firstId = await ImportedAsync(first, Fixture(), "empty");
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var key = await context.DataImports.Where(item => item.PublicId == firstId).Select(item => item.Id)
+                .SingleAsync();
+            var table = context.Model.FindEntityType(typeof(DataImport))!.GetSchemaQualifiedTableName();
+            await context.Database.ExecuteSqlRawAsync(
+                $"SELECT setval(pg_get_serial_sequence('{table}', 'id'), {key + (1L << 32) - 1})");
+        }
+
+        var secondId = await ImportedAsync(second, Fixture(), "empty");
+
+        await using var firstScope = factory.Services.CreateAsyncScope();
+        await using var secondScope = factory.Services.CreateAsyncScope();
+        await using var firstClaim = await firstScope.ServiceProvider.GetRequiredService<IDataImportStore>()
+            .ClaimAsync(firstId, DateTimeOffset.UtcNow, CancellationToken.None);
+        await using var secondClaim = await secondScope.ServiceProvider.GetRequiredService<IDataImportStore>()
+            .ClaimAsync(secondId, DateTimeOffset.UtcNow, CancellationToken.None);
+        Assert.Equal(DataImportClaimOutcome.Claimed, firstClaim.Outcome);
+        Assert.Equal(DataImportClaimOutcome.Claimed, secondClaim.Outcome);
+    }
+
+    [FunctionalFact]
     public async Task GivenRoomLeftWithPaymentsOn_WhenImported_ThenTheQuotaPassesAndTheArchiveIsRestored()
     {
         var subject = Guid.NewGuid();
@@ -621,6 +720,25 @@ public sealed class DataImportEndpointsTests : IAsyncLifetime
             await scope.ServiceProvider.GetRequiredService<BackgroundJobProcessor>()
                 .ProcessAsync(job, CancellationToken.None);
         }
+    }
+
+    private static async Task<IReadOnlyList<Guid>> SweepAsync(WebApplicationFactory<Program> factory, DateTimeOffset idleSince)
+    {
+        await using var scope = factory.Services.CreateAsyncScope();
+        var swept = new List<Guid>();
+        foreach (var reconciliation in scope.ServiceProvider.GetServices<IPeriodicJobReconciliation>())
+        {
+            swept.AddRange(await reconciliation.ReconcileIdleAsync(idleSince, CancellationToken.None));
+        }
+
+        // What PeriodicJobReconciliationService does with them.
+        var queue = factory.Services.GetRequiredService<IBackgroundJobQueue>();
+        foreach (var job in swept)
+        {
+            await queue.EnqueueAsync(job, CancellationToken.None);
+        }
+
+        return swept;
     }
 
     private async Task<byte[]> ArchiveAsync(WebApplicationFactory<Program> factory, Guid userPublicId)
