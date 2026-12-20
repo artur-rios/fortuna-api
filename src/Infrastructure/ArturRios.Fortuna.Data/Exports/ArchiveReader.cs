@@ -480,6 +480,7 @@ public sealed class ArchiveReader : IDisposable
 
                 if (final)
                 {
+
                     break;
                 }
 
@@ -573,16 +574,19 @@ public sealed class ArchiveReader : IDisposable
                 {
                     case Position.Root when reader.TokenType == JsonTokenType.StartObject:
                         position = Position.Fields;
+
                         break;
                     case Position.Root:
                         throw Refusal(ArchiveImportMessages.PartUnreadable, part, path, "not a JSON object");
                     case Position.Fields when reader.TokenType == JsonTokenType.PropertyName:
                         property = reader.GetString();
                         position = Position.FieldValue;
+
                         break;
                     case Position.Fields:
                         // The document's closing brace: what may follow is white space, which the reader checks.
                         position = Position.Done;
+
                         break;
                     default:
                         throw Refusal(ArchiveImportMessages.PartUnreadable, part, path, "content after the document");
@@ -880,6 +884,7 @@ internal static class ZipCentralDirectory
             archive.ReadExactly(header);
             if (BinaryPrimitives.ReadUInt32LittleEndian(header) != DirectorySignature)
             {
+
                 break;
             }
 

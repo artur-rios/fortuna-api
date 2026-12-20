@@ -515,8 +515,8 @@ public sealed class DataImportEndpointsTests : IAsyncLifetime
             var key = await context.DataImports.Where(item => item.PublicId == firstId).Select(item => item.Id)
                 .SingleAsync();
             var table = context.Model.FindEntityType(typeof(DataImport))!.GetSchemaQualifiedTableName();
-            await context.Database.ExecuteSqlRawAsync(
-                $"SELECT setval(pg_get_serial_sequence('{table}', 'id'), {key + (1L << 32) - 1})");
+            var next = key + (1L << 32) - 1;
+            await context.Database.ExecuteSqlAsync($"SELECT setval(pg_get_serial_sequence({table}, 'id'), {next})");
         }
 
         var secondId = await ImportedAsync(second, Fixture(), "empty");

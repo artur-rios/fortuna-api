@@ -190,9 +190,11 @@ public sealed class EfDataImportStore(AppDbContext context)
             {
                 case BackgroundJobState.Succeeded or BackgroundJobState.Failed:
                     job.Reopen();
+
                     break;
                 case BackgroundJobState.Running:
                     job.Requeue();
+
                     break;
             }
 
