@@ -267,6 +267,14 @@ pub(crate) fn start(request_json: *const c_char) -> (c_int, String) {
     if content.len() > limit {
         return failure(FORTUNA_STATUS_PAYLOAD_TOO_LARGE, &archive_too_large(limit));
     }
+    // An archive not made for a local copy (or not an archive) is refused at the call, its
+    // reason answered, before anything is written: only its directory and manifest are read.
+    // What the import refuses later undoes the start instead.
+    if let Err(reason) =
+        archive_import::check_replica_manifest(&content, &archive_import::ReadLimits::DEFAULT)
+    {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, &reason);
+    }
     let hash = device_key_hash(&key);
     drop(key);
     // Computed before anything is written, so a failure here never leaves a start behind.

@@ -138,11 +138,14 @@ int fortuna_replica_state(const char *request_json, char **response_json);
  * Request: `{"body":{"serverAddress":"...","subject":"...","deviceKey":"<base64 of 32 bytes>",
  * "archive":{"fileName":"...","contentType":"...","content":"<base64>"}}}`, no token. Answers 202
  * `{jobId, token}`: the token is the copy's session, which polls the import through
- * `fortuna_api_me_data_import_by_job_id_get`. Answers 400 listing every invalid field, 413 for an
- * archive over the size limit and 409 `core-not-empty` in a core with a local account, records
- * or a copy. A start that fails is undone, leaving the core as it was. Only the device key's
- * SHA-256 is kept; the request is copied only into zeroizing memory and is never logged. The
- * response is library-owned and must be released with `fortuna_string_free`.
+ * `fortuna_api_me_data_import_by_job_id_get`. Answers 400 listing every invalid field, 400 with
+ * the reason for an archive whose ZIP directory or manifest is refused (one without the
+ * manifest's `syncCursor` and `syncSequence` included), and 409 `core-not-empty` in a core with a
+ * local account, records or a copy. An archive over the size limit gets 413 and is not decoded.
+ * A start whose import fails later is undone, leaving the core as it was (the job is gone: its
+ * poll answers 404). Only the device key's SHA-256 is kept; the request is copied only into
+ * zeroizing memory and is never logged. The response is library-owned and must be released with
+ * `fortuna_string_free`.
  */
 int fortuna_replica_start(const char *request_json, char **response_json);
 

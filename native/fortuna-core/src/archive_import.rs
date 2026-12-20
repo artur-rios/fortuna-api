@@ -255,6 +255,23 @@ const ENTRY_DUPLICATED_UNNAMED: &str = "The archive holds an entry more than onc
 const SYNC_POSITION_MISSING: &str =
     "manifest.json has no syncCursor or syncSequence: the archive was not made for a local copy.";
 
+/// Checks, from the ZIP's directory and its manifest alone (no part is inflated), that
+/// `content` was made for a local copy: what `read` would refuse in [`ReadMode::Replica`] before
+/// it reads any part. A local copy's start answers this at the call, before it writes anything.
+pub(crate) fn check_replica_manifest(content: &[u8], limits: &ReadLimits) -> Result<(), String> {
+    let mut archive = Archive::open(content, *limits)?;
+    let manifest = archive.manifest(ReadMode::Replica)?;
+    sync_position(&manifest).map(|_| ())
+}
+
+/// The manifest's `syncCursor` and `syncSequence`, which a local copy's archive must carry.
+fn sync_position(manifest: &Manifest) -> Result<(String, i64), String> {
+    match (&manifest.sync_cursor, manifest.sync_sequence) {
+        (Some(cursor), Some(sequence)) => Ok((cursor.clone(), sequence)),
+        _ => Err(SYNC_POSITION_MISSING.to_owned()),
+    }
+}
+
 /// Reads and checks the archive `content` for `mode`: the plan of its restore, or the reason it
 /// is refused.
 pub(crate) fn read(
@@ -266,10 +283,10 @@ pub(crate) fn read(
     let manifest = archive.manifest(mode)?;
     let (sync_cursor, sync_sequence) = match mode {
         ReadMode::Account => (None, None),
-        ReadMode::Replica => match (&manifest.sync_cursor, manifest.sync_sequence) {
-            (Some(cursor), Some(sequence)) => (Some(cursor.clone()), Some(sequence)),
-            _ => return Err(SYNC_POSITION_MISSING.to_owned()),
-        },
+        ReadMode::Replica => {
+            let (cursor, sequence) = sync_position(&manifest)?;
+            (Some(cursor), Some(sequence))
+        }
     };
 
     // Every restored part, read and mapped: the archive's record beside the core's. A part a
@@ -1340,7 +1357,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::{ZipArchive, ZipWriter};
 
-    use super::{ReadLimits, ReadMode, read};
+    use super::{ReadLimits, ReadMode, check_replica_manifest, read};
 
     const API_FIXTURE: &str = "tests/fixtures/archives/api-v1.zip";
 
@@ -2194,6 +2211,39 @@ mod tests {
                 "{cursor} {sequence}"
             );
         }
+    }
+
+    #[test]
+    fn given_replica_manifest_without_a_usable_cursor_or_sequence_when_checked_then_refused() {
+        for (cursor, sequence) in [(Value::Null, json!(77)), (json!("c-1"), json!(-1))] {
+            let reason = check_replica_manifest(
+                &synced(cursor.clone(), sequence.clone()),
+                &ReadLimits::DEFAULT,
+            )
+            .expect_err("the manifest was accepted");
+
+            assert_eq!(
+                "manifest.json has no syncCursor or syncSequence: the archive was not made for a local copy.",
+                reason,
+                "{cursor} {sequence}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_replica_manifest_when_checked_then_only_the_manifest_is_read() {
+        // A part whose content is broken: the check never inflates it.
+        let mut entries = unzip(&synced(json!("c-1"), json!(77)));
+        entries.insert("data/transactions.json".to_owned(), b"not json".to_vec());
+
+        assert_eq!(
+            Ok(()),
+            check_replica_manifest(&zip_of(&entries), &ReadLimits::DEFAULT)
+        );
+        assert_eq!(
+            Err("The archive is not a ZIP file.".to_owned()),
+            check_replica_manifest(b"not a zip", &ReadLimits::DEFAULT)
+        );
     }
 
     #[test]
