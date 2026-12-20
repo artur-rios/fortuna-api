@@ -7,12 +7,14 @@
 //! Each leg carries `isTransfer` and its `transferId`; a leg is deleted, restored and erased only
 //! with the other one and the transfer, and is left out of income and expense totals.
 
+use std::collections::HashSet;
 use std::ffi::c_int;
 
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::hard_delete;
 use super::operation::{
     OperationRequest, OperationSpec, currency_minor_units, decimal_number, failure,
     project_payload, query_bool, request_body, route_uuid, success, value_decimal,
@@ -29,6 +31,7 @@ use super::{
 
 const TRANSFERS: &str = "transfers";
 const TRANSACTIONS: &str = "transactions";
+const MOVEMENTS: &str = "investment-movements";
 const ACCOUNTS: &str = "accounts";
 const CATEGORIES: &str = "categories";
 /// `TransactionCategoryResolver.Transfers`: the root category both legs are filed under.
@@ -370,24 +373,35 @@ pub(crate) fn leg_lifecycle(
                 cascade(records, &transfer, false)?;
             }
             LegStep::HardDelete => {
+                // As `EfTransactionStore.HardDeleteAsync`: the transfer, both legs, the
+                // investment movement it paid into and the legs' attachments go together.
                 let parts = parts(records, &transfer)?;
-                if !parts.iter().all(|(_, record)| is_deleted(record)) {
+                let transfer_id = record_id(&transfer).ok_or(StoreError)?;
+                let movement = hard_delete::inbound_movement(records, transfer_id)?;
+                if !parts.iter().all(|(_, record)| is_deleted(record))
+                    || movement
+                        .as_ref()
+                        .is_some_and(|movement| !is_deleted(movement))
+                {
                     return Ok(Some(DeletionOutcome::NotSoftDeleted));
                 }
                 if frozen(records, &transfer)? {
                     return Ok(Some(DeletionOutcome::Frozen));
                 }
-                let erased = parts
-                    .iter()
-                    .map(|(resource, record)| Ok((*resource, record_id(record).ok_or(StoreError)?)))
-                    .collect::<Result<Vec<_>, StoreError>>()?;
-                if let Some(referrers) = records.referrers(&erased)? {
-                    return Ok(Some(DeletionOutcome::Referenced(referrers)));
-                }
+                let mut erasure = hard_delete::Erasure::default();
+                let mut legs = HashSet::new();
                 for (resource, record) in &parts {
                     let id = record_id(record).ok_or(StoreError)?;
-                    records.remove(resource, id)?;
+                    erasure.add(resource, id);
+                    if *resource == TRANSACTIONS {
+                        legs.insert(id);
+                    }
                 }
+                if let Some(movement) = movement {
+                    erasure.add(MOVEMENTS, record_id(&movement).ok_or(StoreError)?);
+                }
+                erasure.add_attachments_of(records, &legs)?;
+                return erasure.erase(records).map(Some);
             }
         }
         Ok(Some(DeletionOutcome::Changed))

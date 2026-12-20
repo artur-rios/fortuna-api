@@ -19,10 +19,11 @@ use super::aggregation;
 use super::archive_import;
 use super::classification::{self, CounterpartyLink, CounterpartyRename};
 use super::export;
+use super::hard_delete;
 use super::import;
 use super::installment;
 use super::materialize;
-use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
+use super::persistence::{self, DeletionOutcome, LocalAccountCreationError, Refusal};
 use super::planning;
 use super::projection;
 use super::reconcile;
@@ -1077,10 +1078,9 @@ fn execute_record_operation(
             Ok(DeletionOutcome::Frozen) => {
                 failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN)
             }
-            Ok(DeletionOutcome::Referenced(referrers)) => failure(
-                FORTUNA_STATUS_CONFLICT,
-                still_referenced(resource, referrers),
-            ),
+            Ok(DeletionOutcome::Referenced(refusal)) => {
+                failure(FORTUNA_STATUS_CONFLICT, still_referenced(resource, refusal))
+            }
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
@@ -1099,10 +1099,9 @@ fn execute_record_operation(
             Ok(DeletionOutcome::Frozen) => {
                 failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN)
             }
-            Ok(DeletionOutcome::Referenced(referrers)) => failure(
-                FORTUNA_STATUS_CONFLICT,
-                still_referenced(resource, referrers),
-            ),
+            Ok(DeletionOutcome::Referenced(refusal)) => {
+                failure(FORTUNA_STATUS_CONFLICT, still_referenced(resource, refusal))
+            }
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
@@ -1141,13 +1140,17 @@ fn lifecycle(
             return Ok(outcome);
         }
     }
-    let (deleted, hard) = match step {
-        LegStep::Delete => (true, false),
-        LegStep::Restore => (false, false),
-        LegStep::HardDelete => (true, true),
+    let deleted = match step {
+        LegStep::Delete => true,
+        LegStep::Restore => false,
+        LegStep::HardDelete => {
+            return core.store.write(user_id, timestamp, |records| {
+                hard_delete::hard_delete(records, resource, id)
+            });
+        }
     };
     core.store
-        .set_deleted(user_id, resource, id, deleted, hard, timestamp)
+        .set_deleted(user_id, resource, id, deleted, timestamp)
 }
 
 fn nested_operation(
@@ -1962,12 +1965,13 @@ fn soft_deletion_required(resource: &str, step: SoftDeletionStep) -> &'static st
     }
 }
 
-/// The `409` a hard delete gets while other records name the record, in the HTTP host's words
+/// The `409` a hard delete gets while other records need the record, in the HTTP host's words
 /// for `resource` (its `*Messages.HardDeleteHasLiveTransactions`, `HardDeleteHasLiveGoal` and
 /// `HardDeleteHasDependents`).
-fn still_referenced(resource: &str, referrers: persistence::Referrers) -> &'static str {
+fn still_referenced(resource: &str, refusal: Refusal) -> &'static str {
+    let live_transactions = refusal == Refusal::LiveTransactions;
     match resource {
-        "categories" if referrers.live_transactions => {
+        "categories" if live_transactions => {
             "The category cannot be permanently deleted while live transactions reference it. \
              Reassign them first."
         }
@@ -1975,21 +1979,21 @@ fn still_referenced(resource: &str, referrers: persistence::Referrers) -> &'stat
             "The category cannot be permanently deleted while budgets, live transfers, \
              installment plans or statement settlements still reference it."
         }
-        "accounts" if referrers.live_transactions => {
+        "accounts" if live_transactions => {
             "Financial account cannot be permanently deleted while live transactions reference it."
         }
         "accounts" => {
             "Financial account cannot be permanently deleted while goals, recurring transactions, \
              connections, live transfers or statement settlements still reference it."
         }
-        "credit-cards" if referrers.live_transactions => {
+        "credit-cards" if live_transactions => {
             "Credit card cannot be permanently deleted while live transactions reference it."
         }
         "credit-cards" => {
             "Credit card cannot be permanently deleted while recurring transactions, connections, \
              live transfers or installment plans still reference it."
         }
-        "investments" if referrers.live_goal => {
+        "investments" if refusal == Refusal::LiveGoal => {
             "Investment cannot be permanently deleted while a live goal references it."
         }
         "investments" => {

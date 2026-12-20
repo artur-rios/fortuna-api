@@ -1327,11 +1327,11 @@ mod tests {
 
         // Restored, then deleted again: through the lifecycle routes' store call...
         store
-            .set_deleted(owner, "categories", first, false, false, &at(9, 3))
+            .set_deleted(owner, "categories", first, false, &at(9, 3))
             .unwrap();
         assert_eq!(json!({"normalizedName": "GROCERIES"}), extra_of(1));
         store
-            .set_deleted(owner, "categories", first, true, false, &at(9, 4))
+            .set_deleted(owner, "categories", first, true, &at(9, 4))
             .unwrap();
         // ...and through a rewrite, as a cascade deletes the records it reaches.
         for deleted in [false, true] {

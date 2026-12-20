@@ -76,9 +76,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   away from zero when the core writes them; the core's manual exchange rates are no longer in its archive; and an
   export with a malformed record fails, naming the part, record and field.
 - A restored statement keeps an imported invoice's own totals.
-- The native core refuses to delete for good (`?hard=true`) a record that live or soft-deleted records still name,
-  answering `409` with the API's wording, so its archives never hold a dangling reference; one left by a hand-edited
-  database is written as `null` (or dropped from a list), and a required one fails the export naming it.
+- The native core deletes for good (`/hard`) as the API does: a record goes with the soft-deleted records only it holds
+  up (attachments, transfer legs, installments, subcategories, recurring transactions, movements), and a live referrer
+  or a budget, goal or recurring transaction refuses it with `409` in the API's wording, so its archives never hold a
+  dangling reference; one left by a hand-edited database is written as `null` (or dropped from a list), and a required
+  one fails the export naming it.
 
 ## [4.5.1] - 2026-12-19
 

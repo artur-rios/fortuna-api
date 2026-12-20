@@ -24,6 +24,7 @@ mod archive_import;
 mod classification;
 mod connection;
 mod export;
+mod hard_delete;
 mod import;
 mod installment;
 mod invoice;
@@ -3897,7 +3898,8 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
     #[test]
-    fn given_a_category_named_by_a_transaction_when_hard_deleted_then_409_and_it_is_kept() {
+    fn given_a_category_named_by_a_live_transaction_when_hard_deleted_then_409_until_it_is_soft_deleted()
+     {
         let _guard = test_guard();
         stop();
         let path = temp_database();
@@ -3906,52 +3908,36 @@ mod tests {
         let category_id = test_category(&token);
         let transaction_id = expense(&token, &account_id, &category_id, "1", "2026-03-01");
         let route = |id: &str| serde_json::json!({"token": token, "route": {"id": id}}).to_string();
-        let refused = |message: &str| {
-            let response = call(
-                fortuna_api_categories_by_id_hard_delete,
-                &route(&category_id),
-            );
-            assert_eq!(
-                FORTUNA_STATUS_CONFLICT, response.status,
-                "{}",
-                response.body
-            );
-            assert_eq!(message, body_of(&response)["errors"][0]);
-        };
         assert_eq!(
             FORTUNA_STATUS_OK,
             call(fortuna_api_categories_by_id_delete, &route(&category_id)).status
         );
 
-        // As the HTTP host's `Restrict` foreign keys: a record that others still name is kept,
-        // whether they are live...
-        refused(
+        // As `EfCategoryStore`: a live transaction keeps the category...
+        let response = call(
+            fortuna_api_categories_by_id_hard_delete,
+            &route(&category_id),
+        );
+        assert_eq!(
+            FORTUNA_STATUS_CONFLICT, response.status,
+            "{}",
+            response.body
+        );
+        assert_eq!(
             "The category cannot be permanently deleted while live transactions reference it. \
              Reassign them first.",
-        );
-        // ...or soft-deleted.
-        assert_eq!(
-            FORTUNA_STATUS_OK,
-            call(
-                fortuna_api_transactions_by_id_delete,
-                &route(&transaction_id)
-            )
-            .status
-        );
-        refused(
-            "The category cannot be permanently deleted while budgets, live transfers, \
-             installment plans or statement settlements still reference it.",
+            body_of(&response)["errors"][0]
         );
         assert_eq!(
             true,
             stored_record(&path, "categories", &category_id)["isDeleted"]
         );
 
-        // Once nothing names it, it goes.
+        // ...and a soft-deleted one goes with it.
         assert_eq!(
             FORTUNA_STATUS_OK,
             call(
-                fortuna_api_transactions_by_id_hard_delete,
+                fortuna_api_transactions_by_id_delete,
                 &route(&transaction_id)
             )
             .status
@@ -3961,6 +3947,14 @@ mod tests {
             call(
                 fortuna_api_categories_by_id_hard_delete,
                 &route(&category_id)
+            )
+            .status
+        );
+        assert_eq!(
+            FORTUNA_STATUS_NOT_FOUND,
+            call(
+                fortuna_api_transactions_by_id_hard_delete,
+                &route(&transaction_id)
             )
             .status
         );
@@ -11732,6 +11726,362 @@ mod tests {
             assert!(!reason.contains("dead"), "{reason}");
             stop();
             let _ = std::fs::remove_file(path);
+        }
+
+        // Hard deletes take what the HTTP host's lifecycle stores take with them, so nothing
+        // left names a record that is gone (`docs/archive-format.md`, rule 11).
+
+        fn hard_deleted(function: NativeOperationFunction, token: &str, id: &str) -> Response {
+            call(function, &routed(token, id))
+        }
+
+        fn soft_deleted(function: NativeOperationFunction, token: &str, id: &str) {
+            let response = call(function, &routed(token, id));
+            assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+        }
+
+        fn attach(token: &str, transaction: &str) -> String {
+            let attached = call(
+                fortuna_api_transactions_by_id_attachments_post,
+                &serde_json::json!({"token": token, "route": {"id": transaction},
+                    "body": {"fileName": "receipt.pdf", "contentType": "application/pdf",
+                        "content": STANDARD.encode(b"%PDF-1.4 receipt")}})
+                .to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, attached.status, "{}", attached.body);
+            body_of(&attached)["data"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+
+        fn held(path: &Path, id: &str) -> bool {
+            Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM native_offline_record WHERE public_id = ?1)",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
+        fn assert_refused(response: &Response, message: &str) {
+            assert_eq!(
+                FORTUNA_STATUS_CONFLICT, response.status,
+                "{}",
+                response.body
+            );
+            assert_eq!(message, body_of(response)["errors"][0]);
+        }
+
+        /// Archives the owner's records, checks that every reference resolves, and imports the
+        /// archive into a fresh core; ends the core at `path`.
+        fn assert_imports_into_a_fresh_core(path: &Path, token: &str) {
+            let content = archive(token);
+            assert_references_resolve(&content);
+            stop();
+            let _ = std::fs::remove_file(path);
+            let fresh = temp_database();
+            let token = create_local_user(&fresh);
+            let job = imported(&token, "empty", &content);
+            assert_eq!(3, job["status"], "{job}");
+            stop();
+            let _ = std::fs::remove_file(fresh);
+        }
+
+        #[test]
+        fn given_a_soft_deleted_transaction_with_a_receipt_when_hard_deleted_then_both_go() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let account = create_account(&token, "10");
+            let category = test_category(&token);
+            let transaction = expense(&token, &account, &category, "3", "2026-03-01");
+            let receipt = attach(&token, &transaction);
+            soft_deleted(fortuna_api_transactions_by_id_delete, &token, &transaction);
+
+            let response = hard_deleted(
+                fortuna_api_transactions_by_id_hard_delete,
+                &token,
+                &transaction,
+            );
+
+            assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+            assert!(!held(&path, &transaction));
+            assert!(!held(&path, &receipt));
+            assert_imports_into_a_fresh_core(&path, &token);
+        }
+
+        #[test]
+        fn given_a_category_named_only_by_soft_deleted_records_when_hard_deleted_then_they_go() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let account = create_account(&token, "10");
+            let parent = test_category(&token);
+            let child = create_owned(
+                fortuna_api_categories_post,
+                &token,
+                serde_json::json!({"name": "Child", "parentId": parent}),
+            );
+            let named = expense(&token, &account, &parent, "3", "2026-03-01");
+            let receipt = attach(&token, &named);
+            let in_child = expense(&token, &account, &child, "4", "2026-03-02");
+            let rule = create_owned(
+                fortuna_api_recurring_transactions_post,
+                &token,
+                serde_json::json!({"financialAccountId": account, "direction": 1,
+                    "amount": "5", "frequency": 3, "startsOn": "2030-01-01",
+                    "categoryId": parent}),
+            );
+            let kept = expense(&token, &account, &test_category(&token), "6", "2026-03-03");
+            for transaction in [&named, &in_child] {
+                soft_deleted(fortuna_api_transactions_by_id_delete, &token, transaction);
+            }
+            soft_deleted(
+                fortuna_api_recurring_transactions_by_id_delete,
+                &token,
+                &rule,
+            );
+            soft_deleted(fortuna_api_categories_by_id_delete, &token, &child);
+            soft_deleted(fortuna_api_categories_by_id_delete, &token, &parent);
+
+            let response = hard_deleted(fortuna_api_categories_by_id_hard_delete, &token, &parent);
+
+            assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+            for gone in [&parent, &child, &named, &receipt, &in_child, &rule] {
+                assert!(!held(&path, gone), "{gone}");
+            }
+            assert!(held(&path, &kept));
+            assert_imports_into_a_fresh_core(&path, &token);
+        }
+
+        #[test]
+        fn given_a_category_with_a_live_child_or_a_budget_when_hard_deleted_then_409_as_the_api() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let parent = test_category(&token);
+            let child = create_owned(
+                fortuna_api_categories_post,
+                &token,
+                serde_json::json!({"name": "Child", "parentId": parent}),
+            );
+            let budgeted = test_category(&token);
+            let budget = create_owned(
+                fortuna_api_budgets_post,
+                &token,
+                serde_json::json!({"amount": "100", "currencyCode": "BRL", "periodType": 1,
+                    "periodStart": "2026-01-01", "includeDescendants": false,
+                    "categoryIds": [budgeted]}),
+            );
+            soft_deleted(fortuna_api_categories_by_id_delete, &token, &parent);
+            soft_deleted(fortuna_api_budgets_by_id_delete, &token, &budget);
+            soft_deleted(fortuna_api_categories_by_id_delete, &token, &budgeted);
+
+            // As `EfCategoryStore`: every category of the subtree must be soft-deleted...
+            assert_refused(
+                &hard_deleted(fortuna_api_categories_by_id_hard_delete, &token, &parent),
+                "A category must be soft-deleted before it can be permanently deleted.",
+            );
+            // ...and a budget, even a soft-deleted one, keeps the categories it names.
+            assert_refused(
+                &hard_deleted(fortuna_api_categories_by_id_hard_delete, &token, &budgeted),
+                "The category cannot be permanently deleted while budgets, live transfers, \
+                 installment plans or statement settlements still reference it.",
+            );
+            assert!(held(&path, &parent));
+            assert!(held(&path, &child));
+            assert!(held(&path, &budgeted));
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_an_account_with_soft_deleted_transactions_when_hard_deleted_then_they_go() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let account = create_account(&token, "10");
+            let other = create_account(&token, "20");
+            let category = test_category(&token);
+            let spent = expense(&token, &account, &category, "3", "2026-03-01");
+            let receipt = attach(&token, &spent);
+            let live = expense(&token, &account, &category, "4", "2026-03-02");
+            let goal = create_owned(
+                fortuna_api_goals_post,
+                &token,
+                serde_json::json!({"name": "House", "targetAmount": "1000",
+                    "currencyCode": "BRL", "targetDate": "2030-01-01",
+                    "accountIds": [other]}),
+            );
+            soft_deleted(fortuna_api_transactions_by_id_delete, &token, &spent);
+            soft_deleted(fortuna_api_accounts_by_id_delete, &token, &account);
+            soft_deleted(fortuna_api_goals_by_id_delete, &token, &goal);
+            soft_deleted(fortuna_api_accounts_by_id_delete, &token, &other);
+
+            // A live transaction keeps the account...
+            assert_refused(
+                &hard_deleted(fortuna_api_accounts_by_id_hard_delete, &token, &account),
+                "Financial account cannot be permanently deleted while live transactions \
+                 reference it.",
+            );
+            // ...and a goal, even a soft-deleted one, keeps the accounts it names.
+            assert_refused(
+                &hard_deleted(fortuna_api_accounts_by_id_hard_delete, &token, &other),
+                "Financial account cannot be permanently deleted while goals, recurring \
+                 transactions, connections, live transfers or statement settlements still \
+                 reference it.",
+            );
+            soft_deleted(fortuna_api_transactions_by_id_delete, &token, &live);
+
+            let response = hard_deleted(fortuna_api_accounts_by_id_hard_delete, &token, &account);
+
+            assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+            for gone in [&account, &spent, &receipt, &live] {
+                assert!(!held(&path, gone), "{gone}");
+            }
+            assert!(held(&path, &other));
+            assert_imports_into_a_fresh_core(&path, &token);
+        }
+
+        #[test]
+        fn given_an_investment_with_movements_when_hard_deleted_then_they_go() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let investment = |name: &str| {
+                create_owned(
+                    fortuna_api_investments_post,
+                    &token,
+                    serde_json::json!({"instrument": name, "investmentType": 1,
+                        "currencyCode": "BRL"}),
+                )
+            };
+            let fund = investment("Fund");
+            let aimed = investment("Aimed");
+            let child = |function: NativeOperationFunction, body: Value| {
+                let stored = call(
+                    function,
+                    &serde_json::json!({"token": token, "route": {"id": fund}, "body": body})
+                        .to_string(),
+                );
+                assert_eq!(FORTUNA_STATUS_CREATED, stored.status, "{}", stored.body);
+                body_of(&stored)["data"]["id"].as_str().unwrap().to_owned()
+            };
+            let movement = child(
+                fortuna_api_investments_by_id_movements_post,
+                serde_json::json!({"movementType": 1, "amount": "50",
+                    "occurredOn": "2026-03-01"}),
+            );
+            let valuation = child(
+                fortuna_api_investments_by_id_valuations_post,
+                serde_json::json!({"value": "60", "valuedOn": "2026-03-02"}),
+            );
+            create_owned(
+                fortuna_api_goals_post,
+                &token,
+                serde_json::json!({"name": "Retire", "targetAmount": "1000",
+                    "currencyCode": "BRL", "targetDate": "2030-01-01",
+                    "investmentIds": [aimed]}),
+            );
+            soft_deleted(fortuna_api_investments_by_id_delete, &token, &fund);
+            soft_deleted(fortuna_api_investments_by_id_delete, &token, &aimed);
+
+            assert_refused(
+                &hard_deleted(fortuna_api_investments_by_id_hard_delete, &token, &aimed),
+                "Investment cannot be permanently deleted while a live goal references it.",
+            );
+            let response = hard_deleted(fortuna_api_investments_by_id_hard_delete, &token, &fund);
+
+            assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+            for gone in [&fund, &movement, &valuation] {
+                assert!(!held(&path, gone), "{gone}");
+            }
+            assert!(held(&path, &aimed));
+            assert_imports_into_a_fresh_core(&path, &token);
+        }
+
+        #[test]
+        fn given_soft_deleted_transfer_and_installments_with_receipts_when_hard_deleted_then_they_go()
+         {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let origin = create_account(&token, "100");
+            let destination = create_account(&token, "0");
+            let transfer = record_transfer(
+                &token,
+                serde_json::json!({"originFinancialAccountId": origin,
+                    "destinationFinancialAccountId": destination, "amount": "30",
+                    "occurredOn": "2026-03-02"}),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, transfer.status, "{}", transfer.body);
+            let transfer = body_of(&transfer)["data"].clone();
+            let outbound = transfer["outboundTransactionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let inbound = transfer["inboundTransactionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let transfer = transfer["id"].as_str().unwrap().to_owned();
+            let leg_receipt = attach(&token, &inbound);
+            let plan = record_plan(
+                &token,
+                serde_json::json!({"creditCardId": create_owned(
+                        fortuna_api_credit_cards_post,
+                        &token,
+                        serde_json::json!({"name": "Card", "issuer": "Bank",
+                            "currencyCode": "BRL", "creditLimit": "5000", "closingDay": 5,
+                            "dueDay": 15}),
+                    ),
+                    "categoryId": test_category(&token), "totalAmount": "100",
+                    "installmentCount": 2, "purchasedOn": "2026-01-31"}),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, plan.status, "{}", plan.body);
+            let plan = body_of(&plan)["data"].clone();
+            let installments: Vec<String> = plan["installments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|installment| installment["transactionId"].as_str().unwrap().to_owned())
+                .collect();
+            let plan = plan["id"].as_str().unwrap().to_owned();
+            let plan_receipt = attach(&token, &installments[1]);
+            soft_deleted(fortuna_api_transfers_by_id_delete, &token, &transfer);
+            soft_deleted(fortuna_api_installment_plans_by_id_delete, &token, &plan);
+
+            for transaction in [&outbound, &installments[0]] {
+                let response = hard_deleted(
+                    fortuna_api_transactions_by_id_hard_delete,
+                    &token,
+                    transaction,
+                );
+                assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+            }
+
+            let mut gone = vec![
+                &transfer,
+                &outbound,
+                &inbound,
+                &leg_receipt,
+                &plan,
+                &plan_receipt,
+            ];
+            gone.extend(installments.iter());
+            for gone in gone {
+                assert!(!held(&path, gone), "{gone}");
+            }
+            assert_imports_into_a_fresh_core(&path, &token);
         }
 
         #[test]

@@ -21,105 +21,101 @@ pub(crate) enum DeletionOutcome {
     NotSoftDeleted,
     /// A change to a transaction that belongs to, or paid, a settled credit-card statement.
     Frozen,
-    /// A hard delete of a record that live or soft-deleted records still name, which the HTTP
-    /// host's `Restrict` foreign keys refuse.
-    Referenced(Referrers),
+    /// A hard delete the HTTP host refuses while other records still need the record.
+    Referenced(Refusal),
 }
 
-/// What still names a record a hard delete would erase.
+/// Why a hard delete is refused, as the HTTP host's lifecycle stores answer
+/// (`docs/archive-format.md`, rule 11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Referrers {
+pub(crate) enum Refusal {
     /// A live transaction (or, for a category, a live recurring transaction) names it.
-    pub(crate) live_transactions: bool,
+    LiveTransactions,
     /// A live goal names it.
-    pub(crate) live_goal: bool,
+    LiveGoal,
+    /// Another record the HTTP host keeps (a budget, a goal, a recurring transaction, a live
+    /// transfer leg, an installment or a statement settlement) still needs it.
+    Dependents,
 }
 
-/// What among the owner's records, other than `erased`, names any of the `erased` records
-/// (resource and id), by the archive's references (`docs/archive-format.md`, "References"):
-/// `None` when nothing does.
-pub(crate) fn referrers_on(
+/// Whether any of the owner's records, other than `erased`, names one of the `erased` records
+/// (resource and id) by the archive's references (`docs/archive-format.md`, "References").
+pub(crate) fn named_by_others(
     connection: &Connection,
     user_id: Uuid,
     erased: &[(&str, Uuid)],
-) -> Result<Option<Referrers>, StoreError> {
+) -> Result<bool, StoreError> {
     let user = user_id.to_string();
-    let erased_ids: HashSet<String> = erased.iter().map(|(_, id)| id.to_string()).collect();
-    let mut found: Option<Referrers> = None;
+    let mut targets: HashMap<&str, HashSet<String>> = HashMap::new();
+    let mut erased_by_resource: HashMap<&str, HashSet<String>> = HashMap::new();
     for (resource, id) in erased {
-        let Some(target) = archive_format::part_of(resource) else {
+        if let Some(part) = archive_format::part_of(resource) {
+            targets.entry(part).or_default().insert(id.to_string());
+        }
+        erased_by_resource
+            .entry(resource)
+            .or_default()
+            .insert(id.to_string());
+    }
+    for (part, field, named) in archive_format::REFERENCES {
+        let Some(ids) = targets.get(named) else {
             continue;
         };
-        let id = id.to_string();
-        for (part, field, named) in archive_format::REFERENCES {
-            if named != target {
+        let Some(referrer) = archive_format::resource_of(part) else {
+            continue;
+        };
+        let going = erased_by_resource.get(referrer);
+        let path = archive_format::reference_path(part, field);
+        let mut statement = connection
+            .prepare(
+                "SELECT public_id, body_json, archive_extra_json
+                 FROM native_offline_record WHERE user_id = ?1 AND resource = ?2",
+            )
+            .map_err(|_| StoreError)?;
+        let rows = statement
+            .query_map(params![user, referrer], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|_| StoreError)?;
+        for row in rows {
+            let (public_id, body, extra) = row.map_err(|_| StoreError)?;
+            let public_id = archive_format::canonical_uuid(&public_id).unwrap_or(public_id);
+            if going.is_some_and(|going| going.contains(&public_id)) {
                 continue;
             }
-            let Some(referrer) = archive_format::resource_of(part) else {
-                continue;
+            let source: Value = match (path, extra) {
+                (Some(_), _) => serde_json::from_str(&body).map_err(|_| StoreError)?,
+                (None, Some(extra)) => serde_json::from_str(&extra).map_err(|_| StoreError)?,
+                (None, None) => continue,
             };
-            let path = archive_format::reference_path(part, field);
-            let mut statement = connection
-                .prepare(
-                    "SELECT public_id, body_json, archive_extra_json, is_deleted
-                     FROM native_offline_record WHERE user_id = ?1 AND resource = ?2",
-                )
-                .map_err(|_| StoreError)?;
-            let rows = statement
-                .query_map(params![user, referrer], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, bool>(3)?,
-                    ))
-                })
-                .map_err(|_| StoreError)?;
-            for row in rows {
-                let (public_id, body, extra, deleted) = row.map_err(|_| StoreError)?;
-                if erased_ids
-                    .contains(&archive_format::canonical_uuid(&public_id).unwrap_or(public_id))
-                {
-                    continue;
-                }
-                let source: Value = match (path, extra) {
-                    (Some(_), _) => serde_json::from_str(&body).map_err(|_| StoreError)?,
-                    (None, Some(extra)) => serde_json::from_str(&extra).map_err(|_| StoreError)?,
-                    (None, None) => continue,
-                };
-                let value = path.map_or_else(
-                    || source.get(field),
-                    |path| {
-                        path.split('.')
-                            .try_fold(&source, |value, name| value.get(name))
-                    },
-                );
-                let names = |value: &Value| {
-                    value
-                        .as_str()
-                        .and_then(archive_format::canonical_uuid)
-                        .is_some_and(|named| named == id)
-                };
-                let named_here = match value {
-                    Some(Value::Array(list)) => list.iter().any(names),
-                    Some(value) => names(value),
-                    None => false,
-                };
-                if !named_here {
-                    continue;
-                }
-                let referrers = found.get_or_insert(Referrers {
-                    live_transactions: false,
-                    live_goal: false,
-                });
-                let transactions = part == "transactions"
-                    || (part == "recurring-transactions" && target == "categories");
-                referrers.live_transactions |= !deleted && transactions;
-                referrers.live_goal |= !deleted && part == "goals";
+            let value = path.map_or_else(
+                || source.get(field),
+                |path| {
+                    path.split('.')
+                        .try_fold(&source, |value, name| value.get(name))
+                },
+            );
+            let names = |value: &Value| {
+                value
+                    .as_str()
+                    .and_then(archive_format::canonical_uuid)
+                    .is_some_and(|named| ids.contains(&named))
+            };
+            let named_here = match value {
+                Some(Value::Array(list)) => list.iter().any(names),
+                Some(value) => names(value),
+                None => false,
+            };
+            if named_here {
+                return Ok(true);
             }
         }
     }
-    Ok(found)
+    Ok(false)
 }
 
 #[derive(Clone, Debug)]
@@ -660,70 +656,48 @@ impl NativeStore {
         resource: &str,
         id: Uuid,
         deleted: bool,
-        hard: bool,
         timestamp: &str,
     ) -> Result<DeletionOutcome, StoreError> {
         let mut connection = self.open()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError)?;
-        // As the HTTP host's lifecycle stores: a record is restored or erased only once it is
-        // soft-deleted, and a refusal changes nothing.
-        if hard || !deleted {
-            let soft_deleted: Option<bool> = transaction
-                .query_row(
-                    "SELECT is_deleted FROM native_offline_record WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
-                    params![user_id.to_string(), resource, id.to_string()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| StoreError)?;
-            match soft_deleted {
-                None => return Ok(DeletionOutcome::NotFound),
-                Some(false) => return Ok(DeletionOutcome::NotSoftDeleted),
-                Some(true) => {}
-            }
-        }
-        if hard && let Some(referrers) = referrers_on(&transaction, user_id, &[(resource, id)])? {
-            return Ok(DeletionOutcome::Referenced(referrers));
-        }
-        let changed = if hard {
-            transaction.execute(
-                "DELETE FROM native_offline_record WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+        let current: Option<(String, bool)> = transaction
+            .query_row(
+                "SELECT body_json, is_deleted FROM native_offline_record WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
                 params![user_id.to_string(), resource, id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-        } else {
-            let current: Option<String> = transaction
-                .query_row(
-                    "SELECT body_json FROM native_offline_record WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
-                    params![user_id.to_string(), resource, id.to_string()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| StoreError)?;
-            let Some(json) = current else {
-                return Ok(DeletionOutcome::NotFound);
-            };
-            let mut value: Value = serde_json::from_str(&json).map_err(|_| StoreError)?;
-            let object = value.as_object_mut().ok_or(StoreError)?;
-            object.insert("isDeleted".to_owned(), Value::Bool(deleted));
-            object.insert("updatedAt".to_owned(), Value::String(timestamp.to_owned()));
-            transaction.execute(
+            .optional()
+            .map_err(|_| StoreError)?;
+        let Some((json, soft_deleted)) = current else {
+            return Ok(DeletionOutcome::NotFound);
+        };
+        // As the HTTP host's lifecycle stores: a record is restored only once it is soft-deleted,
+        // and a refusal changes nothing. A hard delete is `hard_delete`'s.
+        if !deleted && !soft_deleted {
+            return Ok(DeletionOutcome::NotSoftDeleted);
+        }
+        let mut value: Value = serde_json::from_str(&json).map_err(|_| StoreError)?;
+        let object = value.as_object_mut().ok_or(StoreError)?;
+        object.insert("isDeleted".to_owned(), Value::Bool(deleted));
+        object.insert("updatedAt".to_owned(), Value::String(timestamp.to_owned()));
+        let changed = transaction
+            .execute(
                 "UPDATE native_offline_record SET body_json = ?1, is_deleted = ?2, updated_at = ?3
                  WHERE user_id = ?4 AND resource = ?5 AND public_id = ?6",
-                params![serde_json::to_string(&value).map_err(|_| StoreError)?, deleted, timestamp,
-                    user_id.to_string(), resource, id.to_string()],
+                params![
+                    serde_json::to_string(&value).map_err(|_| StoreError)?,
+                    deleted,
+                    timestamp,
+                    user_id.to_string(),
+                    resource,
+                    id.to_string()
+                ],
             )
-        }
-        .map_err(|_| StoreError)?;
+            .map_err(|_| StoreError)?;
         if changed > 0 {
-            let operation = if hard {
-                "HardDelete"
-            } else if deleted {
-                "Delete"
-            } else {
-                "Restore"
-            };
+            let operation = if deleted { "Delete" } else { "Restore" };
             append_audit(
                 &transaction,
                 user_id,
@@ -1616,12 +1590,9 @@ impl RecordTransaction<'_> {
             .transpose()
     }
 
-    /// What among the owner's other records names any of the `erased` records.
-    pub(crate) fn referrers(
-        &self,
-        erased: &[(&str, Uuid)],
-    ) -> Result<Option<Referrers>, StoreError> {
-        referrers_on(&self.transaction, self.user_id, erased)
+    /// Whether any of the owner's other records names one of the `erased` records.
+    pub(crate) fn names_any(&self, erased: &[(&str, Uuid)]) -> Result<bool, StoreError> {
+        named_by_others(&self.transaction, self.user_id, erased)
     }
 
     /// Erases the owner's record `id` of `resource` for good, auditing it as a hard delete.

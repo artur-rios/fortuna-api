@@ -617,9 +617,13 @@ Core fields not in the archive (*derived, not archived*):
     counts {n} records, but {path} holds more."); what follows is never parsed. A part holding
     fewer records than its count is refused once it is read whole.
 11. **References the core writes.** The core never writes an archive whose references name a
-    record it no longer holds. It refuses to delete for good (`?hard=true`) a record that live or
-    soft-deleted records still name, answering 409 with the API's wording (a category with
-    transactions, an account, card or investment with dependents). A reference made dangling
+    record it no longer holds. A delete for good (`/hard`) follows the API's plan: the record goes
+    with the soft-deleted records only it holds up (a transaction with its attachments, the other
+    leg of its transfer and the rest of its installment plan; a category with its soft-deleted
+    subcategories, transactions and recurring transactions; an account, card or investment with
+    its soft-deleted transactions, statements, plans, movements and valuations), and a live
+    referrer or a reference the API restricts (a budget, a goal, a recurring transaction naming
+    an account or card) refuses it with 409 in the API's wording. A reference made dangling
     another way (the database edited by hand) is settled when the archive is written: a nullable
     one is written as `null`, a dangling id is dropped from a list, and a required one fails the
     export, naming the part, record and field.

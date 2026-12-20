@@ -468,9 +468,10 @@ database that holds records answers `409`, and an archive over the limit answers
 memory never shrinks, and on Android, whose low-memory killer stops an app long before. An archive whose
 parts count more than 500 000 records, or a part holding more records than its manifest count, is refused
 before what is past the count is parsed; invalid base64 in `content` answers `400`, and a `replace` while
-another import or a data export of the account is pending or running answers `409`. A record that other
-records still name is not deleted for good (`?hard=true` answers `409`), so the core's archives never hold
-a dangling reference. The archive is held in memory only, so an import interrupted when
+another import or a data export of the account is pending or running answers `409`. A delete for good
+(`/hard`) follows the API's plan: the soft-deleted records only the record holds up go with it, and a live
+referrer, a budget, a goal or a recurring transaction answers `409`, so the core's archives never hold a
+dangling reference. The archive is held in memory only, so an import interrupted when
 the process stops is failed as "interrupted" and is not run again; the account is unchanged, and the
 person imports again.
 
