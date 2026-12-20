@@ -16,9 +16,6 @@ public sealed class BillingRunHostedService(
 {
     public const string Cron = "0 3 * * *";
 
-    // How far back a held-up scheduler catches up on minutes it slept through.
-    private static readonly TimeSpan MaximumCatchUp = TimeSpan.FromHours(24);
-
     public static CronSchedule Schedule { get; } = CronSchedule.TryParse(Cron, out var schedule, out var error)
         ? schedule
         : throw new InvalidOperationException(error);
@@ -51,24 +48,6 @@ public sealed class BillingRunHostedService(
             return;
         }
 
-        var lastConsidered = CronSchedule.TruncateToMinute(timeProvider.GetUtcNow());
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            var now = timeProvider.GetUtcNow();
-            var nextMinute = lastConsidered.AddMinutes(1);
-            if (nextMinute > now)
-            {
-                await Task.Delay(nextMinute - now, timeProvider, stoppingToken);
-            }
-
-            now = timeProvider.GetUtcNow();
-            // One run covers every occurrence it caught up on: each run does everything due.
-            if (Schedule.OccurrencesBetween(lastConsidered, now, MaximumCatchUp).Any())
-            {
-                await RunOnceAsync(stoppingToken);
-            }
-
-            lastConsidered = CronSchedule.TruncateToMinute(now);
-        }
+        await ScheduledRunLoop.RunAsync(Schedule, timeProvider, RunOnceAsync, stoppingToken);
     }
 }

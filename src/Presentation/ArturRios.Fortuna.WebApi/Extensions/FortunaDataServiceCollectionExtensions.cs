@@ -59,6 +59,7 @@ public static class FortunaDataServiceCollectionExtensions
         services.AddScoped<ISyncVersionReader, EfSyncVersionReader>();
         services.AddScoped<ISyncFeedReader, EfSyncFeedReader>();
         services.AddScoped<ISyncSupersededStore, EfSyncSupersededStore>();
+        services.AddScoped<ISyncCleanupStore, EfSyncCleanupStore>();
         services.AddScoped<IReplayReceiptStore, EfReplayReceiptStore>();
         services.AddScoped<IAssignedIdChecker, EfAssignedIdChecker>();
         services.AddDbContext<AppDbContext>((_, database) => DatabaseProvider.Configure(
