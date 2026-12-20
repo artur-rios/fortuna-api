@@ -1,0 +1,43 @@
+using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.Shared.Sync;
+using ArturRios.Output;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Filters;
+
+namespace ArturRios.Fortuna.WebApi.Filters;
+
+/// <summary>
+///     Answers the local copy refusals a write raises below its handler, wherever in the exception's chain they are:
+///     an assigned id another record holds (<see cref="AssignedIdTakenException" />, 409 <c>id-taken</c>) and a record
+///     that moved past the version the write expected (<see cref="SyncVersionMismatchException" />, 412
+///     <c>changed-since</c>). The body names no record: an id held by another account is never confirmed to exist.
+///     Registered globally by <c>AddSyncProtocol</c>.
+/// </summary>
+public sealed class SyncRefusalExceptionFilter : IExceptionFilter
+{
+    public void OnException(ExceptionContext context)
+    {
+        for (var exception = context.Exception; exception is not null; exception = exception.InnerException)
+        {
+            var refusal = exception switch
+            {
+                AssignedIdTakenException => (Status: StatusCodes.Status409Conflict, Code: SyncRefusal.IdTaken,
+                    Message: SyncMessages.IdTaken),
+                SyncVersionMismatchException => (StatusCodes.Status412PreconditionFailed, SyncRefusal.ChangedSince,
+                    SyncMessages.ChangedSince),
+                _ => ((int Status, string Code, string Message)?)null
+            };
+            if (refusal is { } answer)
+            {
+                context.Result = new ObjectResult(Body(answer.Code, answer.Message)) { StatusCode = answer.Status };
+                context.ExceptionHandled = true;
+
+                return;
+            }
+        }
+    }
+
+    /// <summary>The failure envelope of a sync refusal: its code in <c>data</c>, its message in <c>errors[0]</c>.</summary>
+    public static DataOutput<SyncRefusal?> Body(string code, string message) =>
+        DataOutput<SyncRefusal?>.New.WithData(new SyncRefusal { Code = code }).WithError(message);
+}

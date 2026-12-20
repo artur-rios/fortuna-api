@@ -50,6 +50,7 @@ public static class FortunaWebApiServiceCollectionExtensions
             .AddJsonOptions(json => json.JsonSerializerOptions.Converters.Add(new ExactDecimalJsonConverter()))
             .ConfigureApiBehaviorOptions(api =>
                 api.InvalidModelStateResponseFactory = ApiErrorResponses.InvalidModelState);
+        services.AddSyncProtocol();
         services.Configure<ForwardedHeadersOptions>(forwarded =>
             ForwardedHeadersSetup.Configure(forwarded, options));
         // Both are the library's defaults, set explicitly because writing the client IP address to

@@ -124,7 +124,7 @@ public sealed class SyncJobLockTests : IAsyncLifetime
     }
 
     [FunctionalFact]
-    public async Task GivenCommandDeadlocksOnce_WhenSent_ThenAnsweredOnceWithOneJournalRow()
+    public async Task GivenCommandDeadlocksOnce_WhenSent_ThenAnsweredOnceWithOneJournalRowAndItsVersion()
     {
         await using var factory = Start("command", services =>
             DeadlockOnce<ICounterpartyStore>.Decorate(services, nameof(ICounterpartyStore.CreateAsync), calls));
@@ -139,6 +139,7 @@ public sealed class SyncJobLockTests : IAsyncLifetime
         var counterparty = await context.Counterparties.SingleAsync();
         var change = await context.SyncChanges.SingleAsync(item => item.Resource == "counterparties");
         Assert.Equal(counterparty.PublicId, change.PublicId);
+        Assert.Equal(change.Sequence, SyncHeadersTests.Versions(response).Versions[counterparty.PublicId]);
     }
 
     [FunctionalTheory]

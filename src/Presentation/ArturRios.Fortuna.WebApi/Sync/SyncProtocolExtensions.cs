@@ -1,0 +1,26 @@
+using ArturRios.Fortuna.WebApi.Filters;
+using Microsoft.AspNetCore.Mvc;
+
+namespace ArturRios.Fortuna.WebApi.Sync;
+
+/// <summary>
+///     Every layer of the local copy protocol (contract §2) in one place: its middleware and its global MVC filters,
+///     the only global filters the API has. OpenApiLayerAuditTests names each one with what it answers.
+/// </summary>
+public static class SyncProtocolExtensions
+{
+    public static IServiceCollection AddSyncProtocol(this IServiceCollection services)
+    {
+        services.Configure<MvcOptions>(mvc => mvc.Filters.Add<SyncRefusalExceptionFilter>());
+
+        return services;
+    }
+
+    /// <summary>Runs after the subscription gate, before authorization: a write's sync state is set before it runs.</summary>
+    public static WebApplication UseSyncProtocol(this WebApplication app)
+    {
+        app.UseMiddleware<SyncRequestMiddleware>();
+
+        return app;
+    }
+}

@@ -32,8 +32,22 @@ public sealed partial class OpenApiLayerAuditTests
         "UseMiddleware<AuthenticatedActorMiddleware>", // 401 with no body (ErrorSource.Identity)
         "UseMiddleware<UserProfileProvisioningMiddleware>", // 401 with no body (ErrorSource.Identity)
         "UseMiddleware<SubscriptionGateMiddleware>", // 402 DataOutput<BillingRefusal> on every route that is not an open path (ErrorSource.SubscriptionGate)
+        "UseSyncProtocol", // the local copy protocol's layers, listed in SyncProtocol below
         "UseAuthorization", // 401 challenge (ErrorSource.Challenge)
         "MapControllers" // MVC: the filters below, model binding, the handlers
+    ];
+
+    // UseSyncProtocol (Sync/SyncProtocolExtensions.cs), in order: the local copy protocol's headers (contract §2). Their
+    // statuses are to be documented with the sync headers, on the write routes the core also answers.
+    private static readonly string[] SyncProtocol =
+    [
+        "UseMiddleware<SyncRequestMiddleware>" // 400 DataOutput<SyncRefusal> invalid-assigned-ids; 400 DataOutput for a malformed replay id
+    ];
+
+    // AddSyncProtocol's global MVC filters, the only global filters there are, with what each answers.
+    private static readonly string[] SyncGlobalFilters =
+    [
+        "SyncRefusalExceptionFilter" // 409 id-taken, 412 changed-since, DataOutput<SyncRefusal>
     ];
 
     // Every filter an action or controller carries, with what it answers.
@@ -94,6 +108,24 @@ public sealed partial class OpenApiLayerAuditTests
             filter => Filters.Contains(filter.GetType())));
     }
 
+    [UnitFact]
+    public void GivenTheSyncProtocol_WhenRead_ThenItsLayersAndGlobalFiltersAreTheNamedOnes()
+    {
+        var protocol = File.ReadAllText(Path.Combine(Repository(), "src", "Presentation", "ArturRios.Fortuna.WebApi",
+            "Sync", "SyncProtocolExtensions.cs"));
+        var services = File.ReadAllText(Path.Combine(Repository(), "src", "Presentation", "ArturRios.Fortuna.WebApi",
+            "Extensions", "FortunaWebApiServiceCollectionExtensions.cs"));
+
+        var layers = Layer().Matches(protocol).Select(match => match.Groups[1].Value).ToArray();
+        var filters = GlobalFilter().Matches(protocol).Select(match => match.Groups[1].Value).ToArray();
+
+        Assert.Equal(SyncProtocol, layers);
+        Assert.Equal(SyncGlobalFilters, filters);
+        // Every global filter is added in the one form read above, and the services add the protocol once.
+        Assert.Equal(filters.Length, Regex.Matches(protocol, @"Filters\.Add").Count);
+        Assert.Single(Regex.Matches(services, @"\.AddSyncProtocol\(\)"));
+    }
+
     private static string Repository()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
@@ -108,4 +140,7 @@ public sealed partial class OpenApiLayerAuditTests
 
     [GeneratedRegex(@"app\.((?:Use\w+|Map\w+)(?:<\w+>)?)\(")]
     private static partial Regex Layer();
+
+    [GeneratedRegex(@"Filters\.Add<(\w+)>\(\)")]
+    private static partial Regex GlobalFilter();
 }

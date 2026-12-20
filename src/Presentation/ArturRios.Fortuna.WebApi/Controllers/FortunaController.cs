@@ -92,23 +92,32 @@ public abstract class FortunaController : Controller
         WithRefusal(result, result.ToActionResult(statusMap: statusMap ?? StatusMap));
 
     /// <summary>
-    ///     A billing refusal carries its code in the failure envelope's <c>data</c> (<see cref="BillingRefusal" />),
-    ///     whatever the handler's output type: the answer keeps its status, messages and errors. An output that
-    ///     carries its own refusal (<see cref="IBillingRefusalCarrier" />) gives it, with its byte counts.
+    ///     A billing or sync refusal carries its code in the failure envelope's <c>data</c> (<see cref="BillingRefusal" />,
+    ///     <see cref="SyncRefusal" />), whatever the handler's output type: the answer keeps its status, messages and
+    ///     errors. An output that carries its own refusal (<see cref="IBillingRefusalCarrier" />) gives it, with its byte
+    ///     counts.
     /// </summary>
     private static ActionResult<DataOutput<T?>> WithRefusal<T>(
         DataOutput<T?> result,
         ActionResult<DataOutput<T?>> answer)
     {
-        if (result.Success ||
-            ((result.Data as IBillingRefusalCarrier)?.Refusal ??
-             BillingRefusal.ForMessage(result.Errors.FirstOrDefault())) is not { } refusal ||
-            answer.Result is not ObjectResult { StatusCode: { } status })
+        if (result.Success || answer.Result is not ObjectResult { StatusCode: { } status })
         {
             return answer;
         }
 
-        var body = DataOutput<BillingRefusal?>.New.WithData(refusal).WithErrors(result.Errors);
+        var message = result.Errors.FirstOrDefault();
+        if (((result.Data as IBillingRefusalCarrier)?.Refusal ?? BillingRefusal.ForMessage(message)) is { } billing)
+        {
+            return Refusal(billing, result, status);
+        }
+
+        return SyncRefusal.ForMessage(message) is { } sync ? Refusal(sync, result, status) : answer;
+    }
+
+    private static ObjectResult Refusal<TRefusal, T>(TRefusal refusal, DataOutput<T?> result, int status)
+    {
+        var body = DataOutput<TRefusal?>.New.WithData(refusal).WithErrors(result.Errors);
         body.AddMessages(result.Messages);
 
         return new ObjectResult(body) { StatusCode = status };

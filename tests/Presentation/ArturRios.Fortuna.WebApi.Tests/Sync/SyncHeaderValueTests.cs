@@ -1,0 +1,110 @@
+using ArturRios.Fortuna.Domain.Sync;
+using ArturRios.Fortuna.Shared.Sync;
+using ArturRios.Fortuna.WebApi.Sync;
+using ArturRios.Util.Test.Attributes;
+using Microsoft.AspNetCore.Http;
+
+namespace ArturRios.Fortuna.WebApi.Tests.Sync;
+
+/// <summary>What <see cref="SyncHeaders.Apply" /> writes on an answer, for each status and setting.</summary>
+public sealed class SyncHeaderValueTests
+{
+    private static readonly Guid Written = Guid.Parse("0B7C5A2E-6F1D-4C3A-9E8B-1D2C3B4A5F60");
+    private static readonly Guid Removed = Guid.Parse("7E9A1C3B-2D4F-4A6B-8C0D-E1F2A3B4C5D6");
+    private static readonly Guid Device = Guid.Parse("11111111-2222-3333-4444-55555555AAAA");
+    private static readonly Guid Server = Guid.Parse("66666666-7777-8888-9999-00000000BBBB");
+
+    [UnitFact]
+    public void GivenSuccessWithSyncOn_WhenApplied_ThenVersionsNamesEveryChangeInLowercase()
+    {
+        var response = Response(StatusCodes.Status201Created);
+
+        SyncHeaders.Apply(response, Request(), syncEnabled: true);
+
+        Assert.Equal(
+            "{\"versions\":{\"0b7c5a2e-6f1d-4c3a-9e8b-1d2c3b4a5f60\":5},\"purged\":[\"7e9a1c3b-2d4f-4a6b-8c0d-e1f2a3b4c5d6\"]}",
+            response.Headers[SyncHeaders.Versions].ToString());
+        Assert.False(response.Headers.ContainsKey(SyncHeaders.Superseded));
+    }
+
+    [UnitFact]
+    public void GivenSuccessThatChangedNothing_WhenApplied_ThenEmptyVersions()
+    {
+        var response = Response(StatusCodes.Status200OK);
+
+        SyncHeaders.Apply(response, new SyncRequest(), syncEnabled: true);
+
+        Assert.Equal("{\"versions\":{},\"purged\":[]}", response.Headers[SyncHeaders.Versions].ToString());
+    }
+
+    [UnitFact]
+    public void GivenSupersededRole_WhenApplied_ThenSupersededMapsDeviceIdToServerIdWhateverTheSetting()
+    {
+        foreach (var syncEnabled in new[] { true, false })
+        {
+            var response = Response(StatusCodes.Status201Created);
+            var request = Request();
+            Assert.True(AssignedIds.TryParse($$"""{"counterparty:ACME":"{{Device:D}}"}""", out var ids));
+            ids.Supersede("counterparty:ACME", Server);
+            request.AssignedIds = ids;
+
+            SyncHeaders.Apply(response, request, syncEnabled);
+
+            Assert.Equal(
+                "{\"11111111-2222-3333-4444-55555555aaaa\":\"66666666-7777-8888-9999-00000000bbbb\"}",
+                response.Headers[SyncHeaders.Superseded].ToString());
+            Assert.Equal(syncEnabled, response.Headers.ContainsKey(SyncHeaders.Versions));
+        }
+    }
+
+    [UnitTheory]
+    [InlineData(StatusCodes.Status400BadRequest)]
+    [InlineData(StatusCodes.Status409Conflict)]
+    [InlineData(StatusCodes.Status412PreconditionFailed)]
+    [InlineData(StatusCodes.Status500InternalServerError)]
+    [InlineData(StatusCodes.Status304NotModified)]
+    public void GivenAnswerOtherThanSuccess_WhenApplied_ThenNoHeader(int status)
+    {
+        var response = Response(status);
+        var request = Request();
+        Assert.True(AssignedIds.TryParse($$"""{"id":"{{Device:D}}"}""", out var ids));
+        ids.Supersede(SyncRoles.Id, Server);
+        request.AssignedIds = ids;
+
+        SyncHeaders.Apply(response, request, syncEnabled: true);
+
+        Assert.False(response.Headers.ContainsKey(SyncHeaders.Versions));
+        Assert.False(response.Headers.ContainsKey(SyncHeaders.Superseded));
+    }
+
+    [UnitFact]
+    public void GivenAppliedTwice_WhenRead_ThenOneValueOfTheLatestState()
+    {
+        var response = Response(StatusCodes.Status200OK);
+        var request = Request();
+
+        SyncHeaders.Apply(response, request, syncEnabled: true);
+        request.Recorded(Written, 9, SyncChangeKind.Upsert);
+        SyncHeaders.Apply(response, request, syncEnabled: true);
+
+        var value = Assert.Single(response.Headers[SyncHeaders.Versions].ToArray());
+        Assert.Contains("\"0b7c5a2e-6f1d-4c3a-9e8b-1d2c3b4a5f60\":9", value, StringComparison.Ordinal);
+    }
+
+    private static SyncRequest Request()
+    {
+        var request = new SyncRequest();
+        request.Recorded(Written, 5, SyncChangeKind.Upsert);
+        request.Recorded(Removed, 6, SyncChangeKind.Purge);
+
+        return request;
+    }
+
+    private static HttpResponse Response(int status)
+    {
+        var context = new DefaultHttpContext();
+        context.Response.StatusCode = status;
+
+        return context.Response;
+    }
+}

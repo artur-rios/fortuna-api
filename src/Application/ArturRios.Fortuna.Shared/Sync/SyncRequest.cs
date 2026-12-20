@@ -26,6 +26,10 @@ public sealed class SyncRequest
     public long? UserId { get; set; }
 
     public string? ReplayId { get; set; }
+
+    /// <summary>The ids the request assigned (<c>Fortuna-Assigned-Ids</c>), whatever the sync setting.</summary>
+    public AssignedIds AssignedIds { get; set; } = AssignedIds.None;
+
     public SyncExpectation? Expected { get; set; }
     public bool ExpectationVerified { get; set; }
 
@@ -38,13 +42,14 @@ public sealed class SyncRequest
 
     /// <summary>
     ///     Starts another attempt of the work (a deadlock retry): the aborted attempt's writes were rolled back, so
-    ///     what they recorded is forgotten.
+    ///     what they recorded is forgotten, the natural keys it superseded included.
     /// </summary>
     public void BeginAttempt()
     {
         versions.Clear();
         purged.Clear();
         ExpectationVerified = false;
+        AssignedIds.ForgetSuperseded();
     }
 
     public void Recorded(Guid publicId, long sequence, SyncChangeKind kind)

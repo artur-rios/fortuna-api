@@ -53,6 +53,20 @@ public sealed class SyncRequestTests
     }
 
     [UnitFact]
+    public void GivenAttemptSuperseded_WhenNextAttemptBegins_ThenMappingsForgottenAndAssignedIdsKept()
+    {
+        var device = Guid.NewGuid();
+        Assert.True(AssignedIds.TryParse($$"""{"counterparty:ACME":"{{device:D}}"}""", out var ids));
+        var request = new SyncRequest { AssignedIds = ids };
+        ids.Supersede("counterparty:ACME", Guid.NewGuid());
+
+        request.BeginAttempt();
+
+        Assert.Empty(request.AssignedIds.Superseded);
+        Assert.Equal(device, request.AssignedIds.For("counterparty:ACME"));
+    }
+
+    [UnitFact]
     public async Task GivenNestedScopes_WhenLeft_ThenOuterAccountRestoredAndFlowsAcrossAwaits()
     {
         Assert.Null(SyncAccountScope.Current);
