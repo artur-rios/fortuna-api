@@ -153,6 +153,24 @@ public sealed class DataImportEndpointsTests : IAsyncLifetime
     }
 
     [FunctionalFact]
+    public async Task GivenRecordLimitSetBelowTheArchive_WhenJobRuns_ThenFailedNamingTheLimit()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start(settings: new Dictionary<string, string?>
+        {
+            ["FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS"] = "5"
+        });
+        using var client = GateSupport.Signed(factory, subject);
+        var jobId = await ImportedAsync(client, Fixture(), "empty");
+
+        await ProcessNextAsync(factory);
+
+        var data = await DataAsync(await client.GetAsync($"/api/me/data-import/{jobId}"));
+        Assert.Equal((int)DataImportStatus.Failed, data.GetProperty("status").GetInt32());
+        Assert.Equal(string.Format(ArchiveImportMessages.RecordsExceeded, 5), data.GetProperty("reason").GetString());
+    }
+
+    [FunctionalFact]
     public async Task GivenOverQuotaWithPaymentsOn_WhenImported_Then413AttachmentQuotaAndNothingStored()
     {
         var subject = Guid.NewGuid();

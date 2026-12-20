@@ -9,13 +9,21 @@ namespace ArturRios.Fortuna.Data.Exports;
 
 /// <summary>
 ///     How much of an archive a restore reads. The limits are checked on the sizes the ZIP declares, for an early
-///     refusal, and on the bytes actually inflated, since the declared sizes may lie.
+///     refusal, and on the bytes actually inflated, since the declared sizes may lie. The records the manifest counts
+///     are bounded too: a few kilobytes of deflated <c>{}</c> would otherwise count millions of them.
 /// </summary>
 public sealed record ArchiveReadLimits(
     int MaximumEntries = 100_000,
-    long MaximumDataBytes = 512L * 1024 * 1024,
-    long MaximumTotalBytes = 4L * 1024 * 1024 * 1024)
+    long MaximumDataBytes = ArchiveReadLimits.DefaultMaximumDataBytes,
+    long MaximumTotalBytes = 4L * 1024 * 1024 * 1024,
+    int MaximumRecords = ArchiveReadLimits.DefaultMaximumRecords)
 {
+    /// <summary>The default of <c>FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES</c>: 128 MiB.</summary>
+    public const long DefaultMaximumDataBytes = 128L * 1024 * 1024;
+
+    /// <summary>The default of <c>FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS</c>.</summary>
+    public const int DefaultMaximumRecords = 500_000;
+
     public static ArchiveReadLimits Default { get; } = new();
 }
 
@@ -147,7 +155,9 @@ public sealed class ArchiveReader : IDisposable
 
     /// <summary>
     ///     The records of a restored part. A part whose document cannot be read, declares another schema version or
-    ///     holds another number of records than the manifest counts is refused, naming it.
+    ///     holds another number of records than the manifest counts is refused, naming it. The part is parsed as a
+    ///     stream, one record at a time, and refused as soon as it holds one record more than counted: what a part
+    ///     holds past its count is never parsed.
     /// </summary>
     public JsonArray ReadRecords(string part)
     {
@@ -157,42 +167,16 @@ public sealed class ArchiveReader : IDisposable
         }
 
         var path = listed.Path;
-        JsonNode? document;
         try
         {
             using var stream = OpenEntry(path, isData: true);
-            document = JsonNode.Parse(stream);
+
+            return new PartParser(stream, part, path, listed.Count).Parse();
         }
         catch (JsonException exception)
         {
             throw Refusal(ArchiveImportMessages.PartUnreadable, part, path, exception.Message);
         }
-
-        if (document is not JsonObject root)
-        {
-            throw Refusal(ArchiveImportMessages.PartUnreadable, part, path, "not a JSON object");
-        }
-
-        var version = SchemaVersionOf(root);
-        if (version != SchemaVersion.ToString(CultureInfo.InvariantCulture))
-        {
-            throw Refusal(ArchiveImportMessages.SchemaVersionUnsupported, path, version);
-        }
-
-        RefuseUnknownFields(root, path, PartFields);
-        if (root["records"] is not JsonArray records)
-        {
-            throw Refusal(ArchiveImportMessages.PartUnreadable, part, path, "no records list");
-        }
-
-        if (records.Count != listed.Count)
-        {
-            throw Refusal(ArchiveImportMessages.PartCountMismatch, part, listed.Count, path, records.Count);
-        }
-
-        root.Remove("records");
-
-        return records;
     }
 
     /// <summary>The entry at an archive path, or <see langword="null" /> when the archive has none.</summary>
@@ -303,6 +287,7 @@ public sealed class ArchiveReader : IDisposable
         }
 
         var declaredData = entries[ManifestPath].Length;
+        long counted = 0;
         foreach (var part in listed)
         {
             if (part is not JsonObject item ||
@@ -323,6 +308,13 @@ public sealed class ArchiveReader : IDisposable
             if (item["count"] is not JsonValue countValue || !countValue.TryGetValue<int>(out var count) || count < 0)
             {
                 throw Refusal(ArchiveImportMessages.ManifestUnreadable, $"the part {name} has no record count");
+            }
+
+            // Checked before any part is parsed, so an archive counting millions of records is refused unread.
+            counted += count;
+            if (counted > limits.MaximumRecords)
+            {
+                throw Refusal(ArchiveImportMessages.RecordsExceeded, limits.MaximumRecords);
             }
 
             var entry = FindEntry(path) ?? throw Refusal(ArchiveImportMessages.PartMissing, name, path);
@@ -441,6 +433,227 @@ public sealed class ArchiveReader : IDisposable
 
     private static string Format(string template, params object?[] values) =>
         string.Format(CultureInfo.InvariantCulture, template, values);
+
+    /// <summary>
+    ///     Reads a part document, <c>{"schemaVersion": 1, "records": [...]}</c>, from its entry a buffer at a time.
+    ///     Each record is parsed alone once its bytes are all in the buffer, which grows only to hold the largest
+    ///     record; the whole document is never held. Reading goes on to the entry's end, so its length and checksum
+    ///     are checked, unless the part is refused first.
+    /// </summary>
+    private sealed class PartParser(Stream stream, string part, string path, int count)
+    {
+        private const int InitialBuffer = 64 * 1024;
+
+        private readonly JsonArray records = [];
+        private byte[] buffer = new byte[InitialBuffer];
+        private int start;
+        private int end;
+        private bool final;
+        private JsonReaderState state;
+        private Position position = Position.Root;
+        private bool sawVersion;
+        private bool sawRecords;
+        private string? property;
+
+        private enum Position
+        {
+            Root,
+            Fields,
+            FieldValue,
+            Records,
+            Done
+        }
+
+        public JsonArray Parse()
+        {
+            Fill();
+            while (true)
+            {
+                var reader = new Utf8JsonReader(buffer.AsSpan(start, end - start), final, state);
+                var progressed = Step(ref reader);
+                start += (int)reader.BytesConsumed;
+                state = reader.CurrentState;
+                if (progressed)
+                {
+                    continue;
+                }
+
+                if (final)
+                {
+                    break;
+                }
+
+                Fill();
+            }
+
+            if (!sawVersion)
+            {
+                throw Refusal(ArchiveImportMessages.SchemaVersionUnsupported, path, "(none)");
+            }
+
+            if (!sawRecords)
+            {
+                throw Refusal(ArchiveImportMessages.PartUnreadable, part, path, "no records list");
+            }
+
+            if (records.Count != count)
+            {
+                throw Refusal(ArchiveImportMessages.PartCountMismatch, part, count, path, records.Count);
+            }
+
+            return records;
+        }
+
+        // Reads what the buffer holds; answers false when the next token or record needs more bytes, or none are
+        // left. The reader is left after the last token taken, so its consumed bytes are dropped from the buffer.
+        private bool Step(ref Utf8JsonReader reader)
+        {
+            var taken = false;
+            while (true)
+            {
+                if (position is Position.FieldValue or Position.Records)
+                {
+                    var checkpoint = reader;
+                    if (!reader.Read())
+                    {
+                        reader = checkpoint;
+
+                        return taken;
+                    }
+
+                    if (position == Position.Records && reader.TokenType == JsonTokenType.EndArray)
+                    {
+                        position = Position.Fields;
+                        taken = true;
+
+                        continue;
+                    }
+
+                    // The records list is entered, not skipped whole: its records are read one at a time.
+                    if (position == Position.FieldValue && property == "records" && !sawRecords &&
+                        reader.TokenType == JsonTokenType.StartArray)
+                    {
+                        sawRecords = true;
+                        position = Position.Records;
+                        taken = true;
+
+                        continue;
+                    }
+
+                    if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray && !reader.TrySkip())
+                    {
+                        reader = checkpoint;
+
+                        return taken;
+                    }
+
+                    reader = checkpoint;
+                    reader.Read();
+                    if (position == Position.Records)
+                    {
+                        Record(ref reader);
+                    }
+                    else
+                    {
+                        Field(ref reader);
+                    }
+
+                    taken = true;
+
+                    continue;
+                }
+
+                if (!reader.Read())
+                {
+                    return taken;
+                }
+
+                taken = true;
+                switch (position)
+                {
+                    case Position.Root when reader.TokenType == JsonTokenType.StartObject:
+                        position = Position.Fields;
+                        break;
+                    case Position.Root:
+                        throw Refusal(ArchiveImportMessages.PartUnreadable, part, path, "not a JSON object");
+                    case Position.Fields when reader.TokenType == JsonTokenType.PropertyName:
+                        property = reader.GetString();
+                        position = Position.FieldValue;
+                        break;
+                    case Position.Fields:
+                        // The document's closing brace: what may follow is white space, which the reader checks.
+                        position = Position.Done;
+                        break;
+                    default:
+                        throw Refusal(ArchiveImportMessages.PartUnreadable, part, path, "content after the document");
+                }
+            }
+        }
+
+        private void Field(ref Utf8JsonReader reader)
+        {
+            position = Position.Fields;
+            switch (property)
+            {
+                case "schemaVersion" when !sawVersion:
+                    sawVersion = true;
+                    var version = reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var number)
+                        ? number.ToString(CultureInfo.InvariantCulture)
+                        : JsonNode.Parse(ref reader)?.ToJsonString() ?? "null";
+                    if (version != SchemaVersion.ToString(CultureInfo.InvariantCulture))
+                    {
+                        throw Refusal(ArchiveImportMessages.SchemaVersionUnsupported, path, version);
+                    }
+
+                    break;
+                case "records" when !sawRecords:
+                    throw Refusal(ArchiveImportMessages.PartUnreadable, part, path, "no records list");
+                case "schemaVersion" or "records":
+                    throw Refusal(ArchiveImportMessages.PartUnreadable, part, path, $"{property} given twice");
+                default:
+                    throw Refusal(ArchiveImportMessages.DocumentFieldUnknown, path, property);
+            }
+        }
+
+        private void Record(ref Utf8JsonReader reader)
+        {
+            if (records.Count == count)
+            {
+                throw Refusal(ArchiveImportMessages.PartCountExceeded, part, count, path);
+            }
+
+            records.Add(JsonNode.Parse(ref reader));
+        }
+
+        // Moves what is left to the buffer's start, grows it when a record fills it, and reads more of the entry.
+        private void Fill()
+        {
+            var left = end - start;
+            if (left == buffer.Length)
+            {
+                Array.Resize(ref buffer, buffer.Length * 2);
+            }
+            else if (start > 0)
+            {
+                Buffer.BlockCopy(buffer, start, buffer, 0, left);
+            }
+
+            start = 0;
+            end = left;
+            while (end < buffer.Length)
+            {
+                var read = stream.Read(buffer, end, buffer.Length - end);
+                if (read == 0)
+                {
+                    final = true;
+
+                    return;
+                }
+
+                end += read;
+            }
+        }
+    }
 }
 
 /// <summary>

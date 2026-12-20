@@ -60,6 +60,8 @@ public static class ArchiveImportMessages
 
     public const string PartUnlisted = "manifest.json does not list the part {0}.";
     public const string PartCountMismatch = "{0}: the manifest counts {1} records, but {2} holds {3}.";
+    public const string PartCountExceeded = "{0}: the manifest counts {1} records, but {2} holds more.";
+    public const string RecordsExceeded = "The archive's parts count more than {0} records.";
     public const string EntryDuplicated = "The archive holds {0} more than once.";
     public const string EntriesExceeded = "The archive holds more than {0} entries.";
 

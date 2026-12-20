@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using ArturRios.Fortuna.Data.Exports;
 using ArturRios.Fortuna.Integration.Security;
 using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Exports;
@@ -44,6 +45,14 @@ public sealed record FortunaOptions
 
     /// <summary>The largest personal-data archive an import accepts (<c>FORTUNA_ARCHIVE_IMPORT_MAX_BYTES</c>).</summary>
     public long ArchiveImportMaximumBytes { get; init; }
+
+    /// <summary>
+    ///     The most bytes an archive's data parts may inflate to (<c>FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES</c>).
+    /// </summary>
+    public long ArchiveImportMaximumDataBytes { get; init; }
+
+    /// <summary>The most records an archive's restored parts may count (<c>FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS</c>).</summary>
+    public int ArchiveImportMaximumRecords { get; init; }
 
     public int UploadMaximumBytes { get; init; }
     public IReadOnlyCollection<string> UploadAllowedContentTypes { get; init; } = [];
@@ -154,6 +163,12 @@ public sealed record FortunaOptions
             ArchiveImportMaximumBytes = settings.PositiveLong(
                 "FORTUNA_ARCHIVE_IMPORT_MAX_BYTES",
                 ArchiveImportOptions.DefaultMaximumBytes),
+            ArchiveImportMaximumDataBytes = settings.PositiveLong(
+                "FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES",
+                ArchiveReadLimits.DefaultMaximumDataBytes),
+            ArchiveImportMaximumRecords = settings.PositiveInteger(
+                "FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS",
+                ArchiveReadLimits.DefaultMaximumRecords),
             UploadMaximumBytes = settings.PositiveInteger("FORTUNA_UPLOAD_MAX_BYTES", 10 * 1024 * 1024),
             UploadAllowedContentTypes = settings.ContentTypes("FORTUNA_UPLOAD_ALLOWED_CONTENT_TYPES"),
             RunMigrations = settings.Boolean("FORTUNA_RUN_MIGRATIONS", false),

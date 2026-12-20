@@ -35,6 +35,7 @@ using ArturRios.Fortuna.Shared.Transactions;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Fortuna.WebApi.Configuration;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace ArturRios.Fortuna.WebApi.Extensions;
 
@@ -228,7 +229,8 @@ public static class FortunaDataServiceCollectionExtensions
         services.AddScoped<IPersonalDataExportStore>(provider =>
             provider.GetRequiredService<EfDataExportStore>());
         services.AddScoped<IPersonalDataArchiveBuilder, EfPersonalDataArchiveBuilder>();
-        services.AddSingleton(ArchiveReadLimits.Default);
+        // FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES and _MAX_RECORDS replace these defaults (AddFortunaOptions).
+        services.TryAddSingleton(ArchiveReadLimits.Default);
         services.AddScoped<IPersonalDataArchiveRestorer, EfPersonalDataArchiveRestorer>();
         services.AddScoped<EfDataImportStore>();
         services.AddScoped<IDataImportStore>(provider => provider.GetRequiredService<EfDataImportStore>());

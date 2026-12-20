@@ -113,7 +113,18 @@ public sealed class ArchiveReaderTests
     }
 
     [UnitFact]
-    public async Task GivenPartCountThatDisagrees_WhenRecordsRead_ThenRefusedNamingThePart()
+    public async Task GivenPartHoldingFewerRecordsThanCounted_WhenRecordsRead_ThenRefusedNamingThePart()
+    {
+        var files = ValidFiles(manifest => Part(manifest, "tags")["count"] = 2);
+
+        using var reader = await OpenValidAsync(Zip(files));
+
+        var refusal = Assert.Throws<ArchiveRefusalException>(() => reader.ReadRecords("tags"));
+        Assert.Equal(string.Format(ArchiveImportMessages.PartCountMismatch, "tags", 2, TagsPath, 1), refusal.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenPartHoldingMoreRecordsThanCounted_WhenRecordsRead_ThenRefusedNamingThePart()
     {
         var files = ValidFiles();
         files[TagsPath] = "{\"schemaVersion\":1,\"records\":[{\"publicId\":\"a\"},{\"publicId\":\"b\"}]}";
@@ -121,7 +132,96 @@ public sealed class ArchiveReaderTests
         using var reader = await OpenValidAsync(Zip(files));
 
         var refusal = Assert.Throws<ArchiveRefusalException>(() => reader.ReadRecords("tags"));
-        Assert.Equal(string.Format(ArchiveImportMessages.PartCountMismatch, "tags", 1, TagsPath, 2), refusal.Reason);
+        Assert.Equal(string.Format(ArchiveImportMessages.PartCountExceeded, "tags", 1, TagsPath), refusal.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenTinyArchiveCountingMillionsOfEmptyRecords_WhenRead_ThenRefusedBeforeAnyPartIsParsed()
+    {
+        const int records = 3_000_000;
+        var files = ValidFiles(manifest => Part(manifest, "tags")["count"] = records);
+        var content = new StringBuilder("{\"schemaVersion\":1,\"records\":[", 3 * records + 64);
+        for (var index = 0; index < records; index++)
+        {
+            content.Append(index == 0 ? "{}" : ",{}");
+        }
+
+        files[TagsPath] = content.Append("]}").ToString();
+        var archive = Zip(files.Select(item => (item.Key, item.Value)), CompressionLevel.SmallestSize);
+        Assert.True(archive.Length < 1024 * 1024, $"The archive is {archive.Length} bytes.");
+
+        var result = await OpenAsync(archive);
+
+        Assert.Null(result.Reader);
+        Assert.Equal(
+            string.Format(ArchiveImportMessages.RecordsExceeded, ArchiveReadLimits.DefaultMaximumRecords),
+            result.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenPartsCountingMoreRecordsThanTheConfiguredLimit_WhenRead_ThenRefused()
+    {
+        var files = ValidFiles(manifest => Part(manifest, "financial-accounts")["count"] = 2);
+
+        var result = await OpenAsync(Zip(files), new ArchiveReadLimits(MaximumRecords: 2));
+
+        Assert.Null(result.Reader);
+        Assert.Equal(string.Format(ArchiveImportMessages.RecordsExceeded, 2), result.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenPartHoldingMoreRecordsThanCounted_WhenRecordsRead_ThenRefusedBeforeTheRestIsParsed()
+    {
+        // What follows the second record is not JSON: a reader that parsed the whole part would call it unreadable.
+        var files = ValidFiles();
+        files[TagsPath] = "{\"schemaVersion\":1,\"records\":[{\"publicId\":\"a\"},{},{}" + new string('!', 64);
+
+        using var reader = await OpenValidAsync(Zip(files));
+
+        var refusal = Assert.Throws<ArchiveRefusalException>(() => reader.ReadRecords("tags"));
+        Assert.Equal(string.Format(ArchiveImportMessages.PartCountExceeded, "tags", 1, TagsPath), refusal.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenPartLargerThanTheReadBuffer_WhenRecordsRead_ThenEveryRecordIsRead()
+    {
+        const int count = 5_000;
+        var tags = Enumerable.Range(1, count)
+            .Select(index => new JsonObject { ["publicId"] = $"tag-{index}", ["name"] = new string('n', index % 300) })
+            .ToArray<JsonNode?>();
+        var files = ValidFiles(manifest => Part(manifest, "tags")["count"] = count);
+        files[TagsPath] = new JsonObject { ["records"] = new JsonArray(tags), ["schemaVersion"] = 1 }.ToJsonString();
+
+        using var reader = await OpenValidAsync(Zip(files));
+
+        var records = reader.ReadRecords("tags");
+        Assert.Equal(count, records.Count);
+        Assert.Equal("tag-4999", records[4998]!["publicId"]!.GetValue<string>());
+        Assert.Equal(new string('n', 4999 % 300), records[4998]!["name"]!.GetValue<string>());
+    }
+
+    [UnitFact]
+    public async Task GivenRecordLargerThanTheReadBuffer_WhenRecordsRead_ThenItIsReadWhole()
+    {
+        var name = new string('n', 300_000);
+        var files = ValidFiles();
+        files[TagsPath] = "{\"schemaVersion\":1,\"records\":[{\"publicId\":\"a\",\"name\":\"" + name + "\"}]}";
+
+        using var reader = await OpenValidAsync(Zip(files));
+
+        Assert.Equal(name, Assert.Single(reader.ReadRecords("tags"))!["name"]!.GetValue<string>());
+    }
+
+    [UnitFact]
+    public async Task GivenPartWithTrailingContent_WhenRecordsRead_ThenRefusedAsUnreadable()
+    {
+        var files = ValidFiles();
+        files[TagsPath] = TagsContent + "{}";
+
+        using var reader = await OpenValidAsync(Zip(files));
+
+        var refusal = Assert.Throws<ArchiveRefusalException>(() => reader.ReadRecords("tags"));
+        Assert.StartsWith($"The part tags ({TagsPath}) cannot be read: ", refusal.Reason);
     }
 
     [UnitFact]
@@ -459,14 +559,16 @@ public sealed class ArchiveReaderTests
     private static byte[] Zip(Dictionary<string, string> files) => Zip(files.Select(item => (item.Key, item.Value)));
 
     // Stored, not deflated, so a test can find and change an entry's bytes.
-    private static byte[] Zip(IEnumerable<(string Path, string Content)> entries)
+    private static byte[] Zip(
+        IEnumerable<(string Path, string Content)> entries,
+        CompressionLevel compression = CompressionLevel.NoCompression)
     {
         using var output = new MemoryStream();
         using (var archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
         {
             foreach (var (path, content) in entries)
             {
-                using var stream = archive.CreateEntry(path, CompressionLevel.NoCompression).Open();
+                using var stream = archive.CreateEntry(path, compression).Open();
                 stream.Write(Encoding.UTF8.GetBytes(content));
             }
         }
