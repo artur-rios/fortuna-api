@@ -385,6 +385,12 @@ public sealed class OpenApiErrorResponseTests
             expected.Add(429);
         }
 
+        // The local copy routes exist only while the server offers local copies.
+        if (attributes.OfType<SyncEnabledAttribute>().Any())
+        {
+            expected.Add(404);
+        }
+
         // The subscription gate's 402 is on every route of the API that is not one of its open paths; [BillingGate]
         // declares the refusals its own gates add (402, 409, 413).
         if (SubscriptionGateMiddleware.IsGated(new PathString(key[(key.IndexOf(' ') + 1)..])))

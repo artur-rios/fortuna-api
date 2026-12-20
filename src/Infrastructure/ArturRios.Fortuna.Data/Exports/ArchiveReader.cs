@@ -55,9 +55,12 @@ public sealed class ArchiveReader : IDisposable
     private const string ArchiveType = "fortuna-personal-data";
     private const int SchemaVersion = 1;
 
+    // syncCursor and syncSequence: the account's feed position, written by an instance with local copies on for a
+    // copy started from the archive; a restore ignores them.
     private static readonly IReadOnlySet<string> ManifestFields = new HashSet<string>(StringComparer.Ordinal)
     {
-        "schemaVersion", "archiveType", "generatedAt", "expiresAt", "parts", "attachments", "missingAttachments"
+        "schemaVersion", "archiveType", "generatedAt", "expiresAt", "parts", "attachments", "missingAttachments",
+        "syncCursor", "syncSequence"
     };
 
     private static readonly IReadOnlySet<string> PartItemFields =

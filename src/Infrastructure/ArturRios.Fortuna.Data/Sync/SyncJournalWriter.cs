@@ -14,6 +14,12 @@ namespace ArturRios.Fortuna.Data.Sync;
 public sealed record SyncJournalEntry(string Resource, Guid PublicId, SyncChangeKind Kind);
 
 /// <summary>
+///     A journal counter: the last sequence it handed out, and the highest sequence of a tombstone already removed (a
+///     cursor below it has expired).
+/// </summary>
+public readonly record struct SyncCounter(long LastSequence, long RemovedThrough);
+
+/// <summary>
 ///     Writes the sync journal (PostgreSQL only): hands out an account's sequences from its <c>sync_account</c> row and
 ///     keeps one <c>sync_change</c> row per record at its latest change. Every statement is a plain
 ///     <see cref="DbCommand" /> on the context's connection, inside the transaction of the change it records.
@@ -339,35 +345,75 @@ public sealed class SyncJournalWriter
     }
 
     /// <summary>The exchange rates' last sequence (the counter with no user), 0 before the first rate is journaled.</summary>
-    public Task<long> RateSequenceAsync(DbContext context, CancellationToken cancellationToken) =>
-        ScalarAsync(
+    public async Task<long> RateSequenceAsync(DbContext context, CancellationToken cancellationToken) =>
+        (await CounterAsync(context, null, cancellationToken)).LastSequence;
+
+    /// <summary>
+    ///     <paramref name="userId" />'s counter (null: the exchange rates'), read without locking it; zeros before its
+    ///     first change.
+    /// </summary>
+    public static Task<SyncCounter> CounterAsync(DbContext context, long? userId, CancellationToken cancellationToken) =>
+        QueryAsync(
             context,
-            $"SELECT last_sequence FROM {Accounts} WHERE user_id IS NULL",
-            _ => { },
+            $"SELECT last_sequence, removed_through FROM {Accounts} WHERE " +
+            (userId is null ? "user_id IS NULL" : "user_id = @user"),
+            command =>
+            {
+                if (userId is { } user)
+                {
+                    Parameter(command, "user", user, DbType.Int64);
+                }
+            },
+            async reader => await reader.ReadAsync(cancellationToken)
+                ? new SyncCounter(reader.GetInt64(0), reader.GetInt64(1))
+                : new SyncCounter(0, 0),
             cancellationToken);
 
     /// <summary>The record's version: its journal row's sequence, 0 when it has none (never journaled).</summary>
-    public Task<long> CurrentVersionAsync(
+    public async Task<long> CurrentVersionAsync(
         DbContext context,
         long userId,
         Guid publicId,
         CancellationToken cancellationToken) =>
-        ScalarAsync(
+        (await CurrentVersionsAsync(context, userId, [publicId], cancellationToken)).GetValueOrDefault(publicId);
+
+    /// <summary>
+    ///     The version of each of <paramref name="publicIds" /> that has a journal row in <paramref name="userId" />'s
+    ///     account; an id without one (never journaled, or another account's) is absent, its version 0.
+    /// </summary>
+    public static Task<IReadOnlyDictionary<Guid, long>> CurrentVersionsAsync(
+        DbContext context,
+        long userId,
+        IReadOnlyCollection<Guid> publicIds,
+        CancellationToken cancellationToken) =>
+        QueryAsync<IReadOnlyDictionary<Guid, long>>(
             context,
-            $"SELECT max(sequence) FROM {Changes} WHERE user_id = @user AND public_id = @id",
+            $"SELECT public_id, max(sequence) FROM {Changes} WHERE user_id = @user AND public_id = ANY(@ids) " +
+            "GROUP BY public_id",
             command =>
             {
                 Parameter(command, "user", userId, DbType.Int64);
-                Parameter(command, "id", publicId, DbType.Guid);
+                Parameter(command, "ids", publicIds.Distinct().ToArray());
+            },
+            async reader =>
+            {
+                var versions = new Dictionary<Guid, long>();
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    versions[reader.GetGuid(0)] = reader.GetInt64(1);
+                }
+
+                return versions;
             },
             cancellationToken);
 
-    // One number read on the context's connection (opened for the read when closed), in its transaction if one is
-    // open; 0 when the statement finds nothing.
-    private static async Task<long> ScalarAsync(
+    // One statement read on the context's connection (opened for the read when closed), in its transaction if one is
+    // open.
+    private static async Task<T> QueryAsync<T>(
         DbContext context,
         string sql,
         Action<DbCommand> parameters,
+        Func<DbDataReader, Task<T>> read,
         CancellationToken cancellationToken)
     {
         var database = context.Database;
@@ -381,8 +427,9 @@ public sealed class SyncJournalWriter
         {
             await using var command = Command(context, database.CurrentTransaction?.GetDbTransaction(), sql);
             parameters(command);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
 
-            return await command.ExecuteScalarAsync(cancellationToken) is long value ? value : 0;
+            return await read(reader);
         }
         finally
         {

@@ -66,6 +66,7 @@ public sealed partial class OpenApiLayerAuditTests
         typeof(BillingGateAttribute), // 402, 409, 413 DataOutput<BillingRefusal>, declared through IApiResponseMetadataProvider
         typeof(UploadLimitAttribute), // 400 DataOutput (ErrorSource.UploadLimit)
         typeof(AllowedQueryAttribute), // 400 with the action's envelope (ErrorSource.AllowedQuery)
+        typeof(SyncEnabledAttribute), // 404 DataOutput while local copies are off (ErrorSource.LocalCopies)
         typeof(RequestSizeLimitAttribute), // nothing itself: Kestrel's 413 as the body is read (ErrorSource.RequestBody)
         typeof(ResponseCacheAttribute) // nothing: a Cache-Control header on the answer
     ];

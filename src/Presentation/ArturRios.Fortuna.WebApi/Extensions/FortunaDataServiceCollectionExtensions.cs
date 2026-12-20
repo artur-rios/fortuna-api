@@ -57,6 +57,7 @@ public static class FortunaDataServiceCollectionExtensions
         // One writer for the process: it holds the per-transaction lock memory every context of a request shares.
         services.AddSingleton<SyncJournalWriter>();
         services.AddScoped<ISyncVersionReader, EfSyncVersionReader>();
+        services.AddScoped<ISyncFeedReader, EfSyncFeedReader>();
         services.AddScoped<ISyncSupersededStore, EfSyncSupersededStore>();
         services.AddScoped<IReplayReceiptStore, EfReplayReceiptStore>();
         services.AddScoped<IAssignedIdChecker, EfAssignedIdChecker>();

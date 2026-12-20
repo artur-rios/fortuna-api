@@ -2837,6 +2837,33 @@
     ],
     "relayed": []
   },
+  "Sync.Changes": {
+    "handlers": [
+      "GetSyncChangesQueryHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "SyncMessages.CursorExpired",
+      "SyncMessages.InvalidCursor",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Sync.Records": {
+    "handlers": [
+      "GetSyncRecordsQueryHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "SyncMessages.InvalidCursor",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
   "Tags.Create": {
     "handlers": [
       "CreateTagCommandHandler",

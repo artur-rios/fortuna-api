@@ -21,12 +21,14 @@ internal sealed class SyncJournalDatabase : IAsyncDisposable
 
     private SyncJournalDatabase(bool enabled)
     {
-        Writer = new SyncJournalWriter(
-            enabled ? new SyncOptions(true, SyncOptions.DefaultTombstoneDays, SyncOptions.DefaultReceiptDays)
-                : SyncOptions.Disabled,
-            Requests,
-            new FixedTime(StoreTestData.Now));
+        Options = enabled
+            ? new SyncOptions(true, SyncOptions.DefaultTombstoneDays, SyncOptions.DefaultReceiptDays)
+            : SyncOptions.Disabled;
+        Writer = new SyncJournalWriter(Options, Requests, new FixedTime(StoreTestData.Now));
     }
+
+    /// <summary>The settings the database's writer journals under.</summary>
+    public SyncOptions Options { get; }
 
     public StubSyncRequestAccessor Requests { get; } = new();
     public SyncJournalWriter Writer { get; }

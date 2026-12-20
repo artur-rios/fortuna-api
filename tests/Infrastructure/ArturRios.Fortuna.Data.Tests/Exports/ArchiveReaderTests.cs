@@ -443,6 +443,20 @@ public sealed class ArchiveReaderTests
     }
 
     [UnitFact]
+    public async Task GivenManifestOfAnInstanceWithLocalCopies_WhenRead_ThenAccepted()
+    {
+        // An archive built with local copies on names the account's feed cursor; restoring it ignores both.
+        var result = await OpenAsync(Zip(ValidFiles(manifest =>
+        {
+            manifest["syncCursor"] = "MTowYjdjNWEyZTZmMWQ0YzNhOWU4YjFkMmMzYjRhNWY2MDo0Mjo3";
+            manifest["syncSequence"] = 42;
+        })));
+
+        Assert.NotNull(result.Reader);
+        Assert.Null(result.Reason);
+    }
+
+    [UnitFact]
     public async Task GivenPartFieldThisServerDoesNotKnow_WhenRecordsRead_ThenRefusedNamingIt()
     {
         var files = ValidFiles();

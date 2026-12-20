@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using System.Threading.RateLimiting;
 using ArturRios.Fortuna.Data.Classification;
 using ArturRios.Fortuna.Shared.Reporting;
@@ -106,6 +107,14 @@ public static class FortunaWebApiServiceCollectionExtensions
                 Type = JsonSchemaType.String,
                 Format = "decimal",
                 Pattern = @"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$"
+            });
+            // A synced record (SyncChangeOutput.Record): an object in the personal-data archive's record format for
+            // its resource, whose fields the archive's part schemas describe.
+            document.MapType<JsonObject>(() => new OpenApiSchema
+            {
+                Type = JsonSchemaType.Object,
+                AdditionalProperties = new OpenApiSchema(),
+                Description = "The record in the personal-data archive's record format for its resource."
             });
             document.SwaggerDoc("v1", new()
             {

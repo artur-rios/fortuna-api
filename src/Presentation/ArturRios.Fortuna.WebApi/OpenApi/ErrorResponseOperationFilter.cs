@@ -39,6 +39,12 @@ public enum ErrorSource
     /// <summary>The handler, through the controller's status map: the action's envelope, <c>data</c> null.</summary>
     Handler,
 
+    /// <summary>
+    ///     <c>[SyncEnabled]</c>: a local copy route while the server offers no local copies; 404,
+    ///     <c>DataOutput&lt;object?&gt;</c>.
+    /// </summary>
+    LocalCopies,
+
     /// <summary>JWT bearer authentication's challenge: no body, <c>WWW-Authenticate: Bearer</c>.</summary>
     Challenge,
 
@@ -191,6 +197,7 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
         [StatusCodes.Status404NotFound] = "Not Found",
         [StatusCodes.Status408RequestTimeout] = "Request Timeout",
         [StatusCodes.Status409Conflict] = "Conflict",
+        [StatusCodes.Status410Gone] = "Gone",
         [StatusCodes.Status413PayloadTooLarge] = "Payload Too Large",
         [StatusCodes.Status414UriTooLong] = "URI Too Long",
         [StatusCodes.Status415UnsupportedMediaType] = "Unsupported Media Type",
@@ -270,6 +277,11 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
         foreach (var status in handlerStatuses)
         {
             Add(status, ErrorSource.Handler);
+        }
+
+        if (metadata.OfType<SyncEnabledAttribute>().Any())
+        {
+            Add(StatusCodes.Status404NotFound, ErrorSource.LocalCopies);
         }
 
         if (!metadata.OfType<IAllowAnonymous>().Any())
@@ -468,6 +480,9 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             "controller's status map answers with 400 or does not hold.",
         ErrorSource.Handler =>
             "The handler refused the request with a message the controller's status map answers with this status.",
+        ErrorSource.LocalCopies =>
+            "The server offers no local copies (`FORTUNA_SYNC_ENABLED` is off), so the route does not exist; " +
+            "`errors` says so.",
         ErrorSource.Challenge =>
             "No valid bearer token: none was sent, or it is malformed, expired or not signed by a trusted key. " +
             "No body.",
