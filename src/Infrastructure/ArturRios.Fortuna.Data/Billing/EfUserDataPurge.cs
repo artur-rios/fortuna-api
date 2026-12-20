@@ -109,7 +109,8 @@ public sealed class EfUserDataPurge(
             await context.SaveChangesAsync(cancellationToken);
 
             var records = await UserRecordsDeletion.CollectAsync(context, user, cancellationToken);
-            await UserRecordsDeletion.DeleteRecordsAsync(context, records, cancellationToken);
+            // FR-SY-22: the account stays, so its local copies are told every record is gone.
+            await UserRecordsDeletion.DeleteRecordsAsync(context, records, SyncJournalMode.Tombstones, cancellationToken);
             objectKeys = records.ObjectKeys;
 
             context.AuditEntries.Add(new AuditEntry(

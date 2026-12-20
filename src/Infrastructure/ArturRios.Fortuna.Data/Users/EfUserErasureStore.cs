@@ -1,5 +1,6 @@
 using System.Data;
 using ArturRios.Fortuna.Data.Configuration;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Auditing;
 using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Domain.Ingestion;
@@ -118,7 +119,7 @@ public sealed class EfUserErasureStore(
         }
 
         await context.SaveChangesAsync(cancellationToken);
-        await UserRecordsDeletion.DeleteRecordsAsync(context, records, cancellationToken);
+        await UserRecordsDeletion.DeleteRecordsAsync(context, records, SyncJournalMode.Forget, cancellationToken);
         await DeleteAccountStateAsync(user.Id, cancellationToken);
 
         if (liveConnections.Count > 0)
@@ -149,6 +150,8 @@ public sealed class EfUserErasureStore(
         await context.AuditSubjects
             .Where(item => item.UserId == user.Id)
             .ExecuteDeleteAsync(cancellationToken);
+        // Once more right before the profile: a save since the records' deletion may have journaled again.
+        await SyncJournal.ForgetAccountAsync(context, user.Id, cancellationToken);
         await context.UserProfiles
             .Where(item => item.Id == user.Id)
             .ExecuteDeleteAsync(cancellationToken);

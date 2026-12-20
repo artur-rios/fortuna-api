@@ -1,5 +1,7 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.EntityMaps;
+using ArturRios.Fortuna.Data.Exports;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Shared.Classification;
 using ArturRios.Fortuna.Shared.Pagination;
@@ -168,22 +170,32 @@ public sealed class EfCounterpartyStore(AppDbContext context)
         }
 
         await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
-        var reassignedCount = await context.FinancialTransactions
+
+        // The updates bypass the change tracker: the moved records are read first, in this transaction, and journaled.
+        var movedTransactions = context.FinancialTransactions
             .Where(item =>
                 item.UserId == source.UserId &&
-                item.CounterpartyId == source.Id)
+                item.CounterpartyId == source.Id);
+        var movedRules = context.RecurringTransactions
+            .Where(item =>
+                item.UserId == source.UserId &&
+                item.CounterpartyId == source.Id);
+        var transactionIds = await movedTransactions.Select(item => item.PublicId).ToArrayAsync(cancellationToken);
+        var ruleIds = await movedRules.Select(item => item.PublicId).ToArrayAsync(cancellationToken);
+        var reassignedCount = await movedTransactions
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.CounterpartyId, target.Id)
                 .SetProperty(item => item.UpdatedAt, merge.ChangedAt),
                 cancellationToken);
-        await context.RecurringTransactions
-            .Where(item =>
-                item.UserId == source.UserId &&
-                item.CounterpartyId == source.Id)
+        await movedRules
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.CounterpartyId, target.Id)
                 .SetProperty(item => item.UpdatedAt, merge.ChangedAt),
                 cancellationToken);
+        await SyncJournal.RecordUpsertsAsync(
+            context, source.UserId, PersonalDataArchiveCoverage.Transactions.Name, transactionIds, cancellationToken);
+        await SyncJournal.RecordUpsertsAsync(
+            context, source.UserId, PersonalDataArchiveCoverage.RecurringTransactions.Name, ruleIds, cancellationToken);
         source.SoftDelete(merge.ChangedAt);
         await context.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);

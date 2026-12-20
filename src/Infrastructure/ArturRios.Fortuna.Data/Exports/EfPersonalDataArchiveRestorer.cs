@@ -908,7 +908,7 @@ public sealed partial class EfPersonalDataArchiveRestorer(
         await EfBillingConnectionStore.RevokeLiveConnectionsAsync(context, user.Id, time.GetUtcNow(), cancellationToken);
         await context.SaveChangesAsync(cancellationToken);
         var records = await UserRecordsDeletion.CollectAsync(context, user, cancellationToken, keepImports: true);
-        await UserRecordsDeletion.DeleteRecordsAsync(context, records, cancellationToken);
+        await UserRecordsDeletion.DeleteRecordsAsync(context, records, SyncJournalMode.Tombstones, cancellationToken);
 
         // Bulk deletes bypassed the change tracker: what it still holds of the deleted rows is stale.
         context.ChangeTracker.Clear();

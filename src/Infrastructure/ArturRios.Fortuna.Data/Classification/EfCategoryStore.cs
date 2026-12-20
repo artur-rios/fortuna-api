@@ -1,5 +1,7 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.EntityMaps;
+using ArturRios.Fortuna.Data.Exports;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Transactions;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Lifecycle;
@@ -293,15 +295,24 @@ public sealed class EfCategoryStore(
         }
 
         sourceCategoryIds.Remove(target.Id);
-        var reassignedCount = await context.FinancialTransactions
-            .Where(transaction =>
-                transaction.UserId == source.UserId &&
-                !transaction.IsDeleted &&
-                sourceCategoryIds.Contains(transaction.CategoryId))
+
+        // The update bypasses the change tracker: the moved transactions are read first, in the same transaction, and
+        // journaled.
+        await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
+        var moved = context.FinancialTransactions
+            .Where(item =>
+                item.UserId == source.UserId &&
+                !item.IsDeleted &&
+                sourceCategoryIds.Contains(item.CategoryId));
+        var movedIds = await moved.Select(item => item.PublicId).ToArrayAsync(cancellationToken);
+        var reassignedCount = await moved
             .ExecuteUpdateAsync(setters => setters
-                .SetProperty(transaction => transaction.CategoryId, target.Id)
-                .SetProperty(transaction => transaction.UpdatedAt, reassignment.ChangedAt),
+                .SetProperty(item => item.CategoryId, target.Id)
+                .SetProperty(item => item.UpdatedAt, reassignment.ChangedAt),
                 cancellationToken);
+        await SyncJournal.RecordUpsertsAsync(
+            context, source.UserId, PersonalDataArchiveCoverage.Transactions.Name, movedIds, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
 
         return new CategoryTransactionReassignmentResult(
             reassignedCount,

@@ -186,7 +186,7 @@ public sealed class SyncLockOrderTests
     }
 
     /// <summary>Every statement Npgsql runs for one data source, and where each transaction began, in order.</summary>
-    private sealed class StatementLog : ILoggerFactory, ILoggerProvider
+    internal sealed class StatementLog : ILoggerFactory, ILoggerProvider
     {
         private const string Begin = "<begin>";
         private readonly ConcurrentQueue<string> entries = new();
