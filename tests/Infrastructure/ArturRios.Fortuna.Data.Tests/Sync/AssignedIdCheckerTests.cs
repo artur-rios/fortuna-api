@@ -1,6 +1,7 @@
 using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Tests.Billing;
 using ArturRios.Fortuna.Domain.Accounts;
+using ArturRios.Fortuna.Domain.Cards;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Domain.Users;
@@ -168,6 +169,32 @@ public sealed class AssignedIdCheckerTests
             data.User.PublicId, Ids("transaction", held.PublicId), CancellationToken.None);
 
         Assert.True(taken);
+    }
+
+    [FunctionalTheory]
+    [InlineData("counterparty:acme")]
+    [InlineData("counterparty: ACME")]
+    [InlineData("statement:garbage")]
+    [InlineData("statement:{card}:2026-09-20T00:00")]
+    public async Task GivenMalformedDerivedRoleHeldByTheAccountsRecordOfItsResource_WhenChecked_ThenTaken(string role)
+    {
+        // Only the contract's form of a natural key is the record the resolver would find again.
+        await using var database = await SqliteTestDatabase.CreateAsync();
+        await using var context = database.CreateContext();
+        var data = await StoreTestData.SeedAsync(context);
+        var card = new CreditCard(data.User, "Card", "Issuer", data.Currency, 1000m, 20, 5, null, StoreTestData.Now);
+        var statement = new CreditCardStatement(
+            card, BillingCycle.Containing(StoreTestData.Today, 20, 5), StoreTestData.Now);
+        var counterparty = new Counterparty(data.User, "Acme", StoreTestData.Now);
+        context.AddRange(card, statement, counterparty);
+        await context.SaveChangesAsync();
+        var held = role.StartsWith("statement:", StringComparison.Ordinal) ? statement.PublicId : counterparty.PublicId;
+        var ids = Ids(role.Replace("{card}", card.PublicId.ToString("D")), held);
+
+        var taken = await new EfAssignedIdChecker(context).IsTakenAsync(data.User.PublicId, ids, CancellationToken.None);
+
+        Assert.True(taken);
+        Assert.Empty(ids.Repeated);
     }
 
     [FunctionalFact]

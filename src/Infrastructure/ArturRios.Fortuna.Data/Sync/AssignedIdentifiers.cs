@@ -108,6 +108,23 @@ public static class AssignedIdentifiers
         request.Observed(publicId, await journal.CurrentVersionAsync(context, userId, publicId, cancellationToken));
     }
 
+    /// <summary>
+    ///     Gives a record a natural key's resolver creates the id assigned to <paramref name="role" />. The resolver
+    ///     found no record by the key, so an assigned id the account already holds (<see cref="AssignedIds.Repeated" />)
+    ///     names a record that no longer answers to it (renamed by another device, or deleted): creating under it would
+    ///     break the public-id index, so the write is refused with <see cref="AssignedIdTakenException" /> (409
+    ///     <c>id-taken</c>), which a device can settle, where a 5xx would be retried forever.
+    /// </summary>
+    public static void ApplyNaturalKey(RecordLifecycleEntity entity, AssignedIds ids, string role)
+    {
+        if (ids.TryGet(role, out var assigned) && ids.Repeated.Contains(assigned))
+        {
+            throw new AssignedIdTakenException(assigned);
+        }
+
+        Apply(entity, ids, role);
+    }
+
     /// <summary>Gives a new record the id assigned to <paramref name="role" />, when the request assigned one.</summary>
     public static void Apply(RecordLifecycleEntity entity, AssignedIds ids, string role)
     {
@@ -137,7 +154,8 @@ public static class AssignedIdentifiers
     ///             too: the store answers that earlier application unchanged.
     ///         </item>
     ///     </list>
-    ///     Every other record of the user takes the id, a role outside the contract's vocabulary included.
+    ///     Every other record of the user takes the id, a role outside the contract's vocabulary or not in its exact form
+    ///     (<see cref="SyncRoles.IsKnown" />) included.
     /// </summary>
     internal static bool IsTaken(
         string role,
@@ -156,7 +174,10 @@ public static class AssignedIdentifiers
             return resource is not null && !string.Equals(holder.Resource, resource, StringComparison.Ordinal);
         }
 
-        if (ResourceOf(role) is not { } named || !string.Equals(holder.Resource, named, StringComparison.Ordinal))
+        // Only the contract's exact form names the record a resolver would find again (counterparty:acme does not).
+        if (!SyncRoles.IsKnown(role) ||
+            ResourceOf(role) is not { } named ||
+            !string.Equals(holder.Resource, named, StringComparison.Ordinal))
         {
             return true;
         }

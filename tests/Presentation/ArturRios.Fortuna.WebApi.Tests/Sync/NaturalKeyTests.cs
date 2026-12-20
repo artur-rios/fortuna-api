@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -303,6 +304,263 @@ public sealed class NaturalKeyTests : IAsyncLifetime
         }
     }
 
+    [FunctionalFact]
+    public async Task GivenStatementPaymentSentAgain_WhenItsIdsExist_ThenTheFirstPaymentIsAnswered()
+    {
+        await using var factory = Start();
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var closed = await ClosedStatementAsync(client);
+        var ids = new Dictionary<string, Guid>
+        {
+            [SyncRoles.Id] = Guid.NewGuid(),
+            [SyncRoles.Outbound] = Guid.NewGuid(),
+            [SyncRoles.Inbound] = Guid.NewGuid()
+        };
+        using var first = await SendAsync(client, HttpMethod.Post, "/api/transfers", Payment(closed, 300m), ids);
+        Assert.Equal(HttpStatusCode.Created, first.StatusCode);
+        var rows = await RowsAsync();
+
+        using var again = await SendAsync(client, HttpMethod.Post, "/api/transfers", Payment(closed, 300m), ids);
+
+        var body = await again.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.Created, again.StatusCode);
+        AssertSameAnswer(Data(await first.Content.ReadAsStringAsync()), Data(body));
+        Assert.Equal(rows, await RowsAsync());
+        var versions = Versions(again);
+        foreach (var id in ids.Values)
+        {
+            Assert.Equal(await VersionAsync(id), versions[id]);
+        }
+    }
+
+    [FunctionalTheory]
+    [InlineData("counterparty")]
+    [InlineData("transfer")]
+    public async Task GivenIdHeldByAnotherRecord_WhenAStatementIsPaidUnderIt_ThenIdTakenAndNothingWritten(string holder)
+    {
+        await using var factory = Start();
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var closed = await ClosedStatementAsync(client);
+        var held = Guid.NewGuid();
+        using (var made = holder == "counterparty"
+                   ? await SendAsync(client, HttpMethod.Post, "/api/counterparties", new { Name = "Acme" },
+                       new() { [SyncRoles.Id] = held })
+                   : await SendAsync(client, HttpMethod.Post, "/api/transfers",
+                       Transfer(closed.Account, await CreatedIdAsync(client, "/api/accounts", NewAccount("Savings"))),
+                       new() { [SyncRoles.Id] = held }))
+        {
+            Assert.True(made.IsSuccessStatusCode, await made.Content.ReadAsStringAsync());
+        }
+
+        var rows = await RowsAsync();
+
+        using var response = await SendAsync(client, HttpMethod.Post, "/api/transfers", Payment(closed, 300m),
+            new() { [SyncRoles.Id] = held });
+
+        await GateSupport.AssertRefusalAsync(response, HttpStatusCode.Conflict, SyncRefusal.IdTaken);
+        Assert.Equal(rows, await RowsAsync());
+    }
+
+    [FunctionalTheory]
+    [InlineData("renamed")]
+    [InlineData("deleted")]
+    public async Task GivenNaturalKeyRoleWhoseRecordLostTheKey_WhenCreatedAgain_ThenIdTaken(string change)
+    {
+        // The account's counterparty holds the id but no longer answers to the name: another device renamed it, or it
+        // was deleted. The resolver would create a new one under a held id; the write is refused instead.
+        await using var factory = Start();
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var setup = await AccountSetupAsync(client);
+        var held = Guid.NewGuid();
+        using (var made = await SendAsync(client, HttpMethod.Post, "/api/counterparties", new { Name = "Acme" },
+                   new() { [SyncRoles.Id] = held }))
+        {
+            Assert.Equal(HttpStatusCode.Created, made.StatusCode);
+        }
+
+        using (var changed = change == "renamed"
+                   ? await client.PutAsJsonAsync($"/api/counterparties/{held}", new { Name = "Bolt" })
+                   : await client.DeleteAsync($"/api/counterparties/{held}"))
+        {
+            Assert.True(changed.IsSuccessStatusCode, await changed.Content.ReadAsStringAsync());
+        }
+
+        var rows = await RowsAsync();
+
+        using var response = await SendAsync(client, HttpMethod.Post, "/api/transactions",
+            Expense(setup, counterparty: "Acme"),
+            new() { [SyncRoles.Id] = Guid.NewGuid(), [SyncRoles.Counterparty("ACME")] = held });
+
+        await GateSupport.AssertRefusalAsync(response, HttpStatusCode.Conflict, SyncRefusal.IdTaken);
+        Assert.Equal(rows, await RowsAsync());
+    }
+
+    [FunctionalTheory]
+    [InlineData("transfer leg")]
+    [InlineData("installment charge")]
+    [InlineData("recurring occurrence")]
+    public async Task GivenIdOfATransactionAnotherRouteMade_WhenRecordedAsATransaction_ThenIdTaken(string made)
+    {
+        await using var factory = Start();
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var setup = await AccountSetupAsync(client);
+        var held = await ForeignTransactionAsync(client, made, setup);
+        var rows = await RowsAsync();
+
+        using var response = await SendAsync(client, HttpMethod.Post, "/api/transactions", Expense(setup),
+            new() { [SyncRoles.Id] = held });
+
+        await GateSupport.AssertRefusalAsync(response, HttpStatusCode.Conflict, SyncRefusal.IdTaken);
+        Assert.Equal(rows, await RowsAsync());
+    }
+
+    [FunctionalTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GivenCarryCycleRole_WhenSettleLeavesACarry_ThenTheCarryIsTheDevicesStatementOrSupersedes(
+        bool cycleHasAStatement)
+    {
+        // R28: the device opened its own statement for the next cycle when the last one closed; the carry is that one.
+        await using var factory = Start();
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var closed = await ClosedStatementAsync(client);
+        Guid? existing = cycleHasAStatement
+            ? (await CreatedAsync(client, "/api/transactions", Charge(closed.Card, new DateOnly(2026, 1, 25), 20m)))
+            .GetProperty("statementId").GetGuid()
+            : null;
+        var device = Guid.NewGuid();
+        var role = SyncRoles.Statement(closed.Card.Card, Closing.AddMonths(1));
+
+        using var response = await SendAsync(client, HttpMethod.Post, $"/api/statements/{closed.Statement}/settle",
+            new { FinancialAccountId = closed.Account, Amount = 100m, PaymentDate = new DateOnly(2026, 1, 25) },
+            new() { [role] = device });
+
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.True(response.IsSuccessStatusCode, body);
+        var carry = existing ?? device;
+        Assert.Equal(carry, Data(body).GetProperty("carryStatementId").GetGuid());
+        Assert.Equal(await VersionAsync(carry), Versions(response)[carry]);
+        if (existing is { } server)
+        {
+            Assert.Equal(new Dictionary<Guid, Guid> { [device] = server }, Superseded(response));
+        }
+        else
+        {
+            Assert.False(response.Headers.Contains(SyncHeaders.Superseded));
+        }
+
+        await using var context = CreateContext();
+        Assert.Equal(2, await context.CreditCardStatements.CountAsync());
+    }
+
+    /// <summary>
+    ///     The same answer: every property equal, decimals by value ("300" and "300.0000" are one amount) and times to the
+    ///     microsecond the database keeps.
+    /// </summary>
+    private static void AssertSameAnswer(JsonElement expected, JsonElement actual)
+    {
+        var properties = expected.EnumerateObject().ToArray();
+        Assert.Equal(properties.Select(item => item.Name), actual.EnumerateObject().Select(item => item.Name));
+        foreach (var property in properties)
+        {
+            var other = actual.GetProperty(property.Name);
+            if (property.Value.ValueKind == JsonValueKind.String &&
+                decimal.TryParse(property.Value.GetString(), CultureInfo.InvariantCulture, out var amount) &&
+                other.ValueKind == JsonValueKind.String &&
+                decimal.TryParse(other.GetString(), CultureInfo.InvariantCulture, out var otherAmount))
+            {
+                Assert.Equal(amount, otherAmount);
+            }
+            else if (property.Value.ValueKind == JsonValueKind.String &&
+                     property.Value.GetString()!.Contains('T') &&
+                     DateTimeOffset.TryParse(property.Value.GetString(), CultureInfo.InvariantCulture, out var time) &&
+                     other.TryGetDateTimeOffset(out var otherTime))
+            {
+                // PostgreSQL keeps microseconds: the first answer's time, read back, lost its last tick digit.
+                Assert.Equal(time.Ticks / 10, otherTime.Ticks / 10);
+            }
+            else
+            {
+                Assert.Equal(property.Value.ToString(), other.ToString());
+            }
+        }
+    }
+
+    private sealed record ClosedStatement(CardSetup Card, Guid Statement, Guid Account);
+
+    /// <summary>A card whose first cycle (closing 2026-01-20) holds a 300 charge and is closed, and an account.</summary>
+    private static async Task<ClosedStatement> ClosedStatementAsync(HttpClient client)
+    {
+        var card = await CardSetupAsync(client);
+        var statement = (await CreatedAsync(client, "/api/transactions", Charge(card, 300m)))
+            .GetProperty("statementId").GetGuid();
+        using (var closed = await client.PostAsync($"/api/statements/{statement}/close", null))
+        {
+            Assert.True(closed.IsSuccessStatusCode, await closed.Content.ReadAsStringAsync());
+        }
+
+        return new ClosedStatement(card, statement, await CreatedIdAsync(client, "/api/accounts", NewAccount("Checking")));
+    }
+
+    private static object Payment(ClosedStatement closed, decimal amount) => new
+    {
+        OriginFinancialAccountId = closed.Account,
+        DestinationStatementId = closed.Statement,
+        Amount = amount,
+        OccurredOn = new DateOnly(2026, 1, 25)
+    };
+
+    /// <summary>The id of a transaction <paramref name="made" /> by a route other than <c>POST /api/transactions</c>.</summary>
+    private async Task<Guid> ForeignTransactionAsync(HttpClient client, string made, AccountSetup setup)
+    {
+        switch (made)
+        {
+            case "transfer leg":
+                {
+                    var savings = await CreatedIdAsync(client, "/api/accounts", NewAccount("Savings"));
+
+                    return (await CreatedAsync(client, "/api/transfers", Transfer(setup.Account, savings)))
+                        .GetProperty("outboundTransactionId").GetGuid();
+                }
+            case "installment charge":
+                {
+                    var card = await CreatedIdAsync(client, "/api/credit-cards", new
+                    {
+                        Name = "Card",
+                        Issuer = "Example Bank",
+                        CurrencyCode = "BRL",
+                        CreditLimit = 5000m,
+                        ClosingDay = 20,
+                        DueDay = 5,
+                        LastFourDigits = "1234"
+                    });
+                    var plan = await CreatedIdAsync(client, "/api/installment-plans", new
+                    {
+                        CreditCardId = card,
+                        CategoryId = setup.Category,
+                        TotalAmount = 300m,
+                        InstallmentCount = 2,
+                        PurchasedOn = OnTheTenth
+                    });
+                    await using var context = CreateContext();
+
+                    return await context.FinancialTransactions
+                        .Where(item => item.InstallmentPlan != null && item.InstallmentPlan.PublicId == plan)
+                        .Select(item => item.PublicId).FirstAsync();
+                }
+            case "recurring occurrence":
+                {
+                    var rule = await CreatedIdAsync(client, "/api/recurring-transactions", Rule(setup, null));
+                    (await client.PostAsJsonAsync("/api/recurring-transactions/materialize", new { }))
+                        .EnsureSuccessStatusCode();
+
+                    return (await OccurrencesAsync(rule)).Values.First();
+                }
+            default:
+                throw new ArgumentOutOfRangeException(nameof(made), made, null);
+        }
+    }
+
     /// <summary>A write whose derived role names a record that exists under the server's id, for each natural key.</summary>
     private async Task<HttpResponseMessage> SupersedingAsync(HttpClient client, string naturalKey, Guid? replayId)
     {
@@ -493,9 +751,12 @@ public sealed class NaturalKeyTests : IAsyncLifetime
         Tags = tags ?? []
     };
 
-    private static object Charge(CardSetup setup, decimal amount, string? counterparty = null) => new
+    private static object Charge(CardSetup setup, decimal amount, string? counterparty = null) =>
+        Charge(setup, OnTheTenth, amount, counterparty);
+
+    private static object Charge(CardSetup setup, DateOnly occurredOn, decimal amount, string? counterparty = null) => new
     {
-        OccurredOn = OnTheTenth,
+        OccurredOn = occurredOn,
         Amount = amount,
         Direction = TransactionDirection.Expense,
         CreditCardId = setup.Card,

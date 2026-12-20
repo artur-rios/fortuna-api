@@ -266,7 +266,9 @@ public sealed class EfRecurringTransactionStore(
                 cancellationToken);
             if (existing is not null)
             {
-                // The occurrence's natural key (rule and date): an assigned id for it is answered with this one.
+                // The occurrence's natural key (rule and date): an assigned id for it is answered with this one. If no
+                // later write of the run carries the mapping, SyncJournalWriter.StoreUnstoredSupersededAsync stores it
+                // after the last commit; a crash between those two commits loses it (see there).
                 ids.Supersede(SyncRoles.Occurrence(rule.PublicId, dueDate), existing.PublicId);
                 if (markerCanAdvance)
                 {
@@ -298,8 +300,11 @@ public sealed class EfRecurringTransactionStore(
                     },
                     logger));
             }
-            catch (Exception exception) when (exception is not OperationCanceledException)
+            catch (Exception exception) when (exception is not OperationCanceledException &&
+                                              !AssignedIdTakenException.IsIn(exception))
             {
+                // A held occurrence id refuses the whole request (409 id-taken): no record under it is made, and a
+                // failed occurrence would hold the marker back and fail again on every run.
                 logger.LogError(
                     exception,
                     "Failed to materialize recurring transaction {RecurringTransactionId} on {OccurredOn}",
@@ -345,7 +350,7 @@ public sealed class EfRecurringTransactionStore(
                     rule.User, rule.CreditCard!, rule.Category, rule.Direction, rule.Amount,
                     dueDate, run.MaterializedAt, rule.Description, counterparty);
             transaction.MarkAsRecurringOccurrence(rule, possibleDuplicate, run.MaterializedAt);
-            AssignedIdentifiers.Apply(transaction, ids, SyncRoles.Occurrence(rule.PublicId, dueDate));
+            AssignedIdentifiers.ApplyNaturalKey(transaction, ids, SyncRoles.Occurrence(rule.PublicId, dueDate));
             context.FinancialTransactions.Add(transaction);
             if (rule.CreditCard is not null)
             {

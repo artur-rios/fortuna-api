@@ -301,8 +301,12 @@ public sealed class SyncJournalWriter
     /// <summary>
     ///     Stores, in a transaction of their own, the request's superseded mappings no write of it stored: a request
     ///     that supersedes without writing (a resend whose records all exist) has no write transaction to carry them.
-    ///     Called before the answer starts; nothing when every mapping is stored or the request has no replay id. A crash
-    ///     before it leaves nothing applied, so the replay supersedes again.
+    ///     Called before the answer starts; nothing when every mapping is stored or the request has no replay id. When the
+    ///     request wrote nothing, a crash before it leaves nothing applied, so the replay supersedes again.
+    ///     Known gap: materialization commits each occurrence on its own, and an occurrence found by rule and date after
+    ///     the run's last write is superseded too late for any write to carry it. Its mapping is stored here, after that
+    ///     commit, so a crash between the two commits leaves the occurrences applied and that mapping unstored: an answer
+    ///     given by the crash rule then misses it.
     /// </summary>
     public async Task StoreUnstoredSupersededAsync(DbContext context, CancellationToken cancellationToken)
     {

@@ -128,7 +128,7 @@ internal static class CreditCardStatementResolver
             }
 
             var statement = new CreditCardStatement(card, cycle, changedAt);
-            AssignedIdentifiers.Apply(statement, ids, role);
+            AssignedIdentifiers.ApplyNaturalKey(statement, ids, role);
             context.CreditCardStatements.Add(statement);
             try
             {

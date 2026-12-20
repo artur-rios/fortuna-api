@@ -40,7 +40,9 @@ copy at `native/fortuna-core/tests/fixtures/sync-roles.json` lists, per write ro
 e.g. the next cycle's statement the core opens when one is closed) and `serverOnly` (the server creates it with its own
 id, e.g. a tag created by name). The server's test asserts it produces exactly `roles` + `serverOnly` and honours
 `roles`; the core's test asserts it produces exactly `roles` + `deviceOnly`. A test on each side fails when the two
-files differ. The file is `{"schemaVersion": 1, "cases": [...]}`; a case has a `name`, `given` steps (requests that
+files differ. A settle that leaves a balance carries it into the next cycle's statement, the one the device opened when
+the last one closed: the device sends that statement's id under its `statement:{cardId}:{closingDate}` role, and the
+server's carry takes it, or supersedes it with the server's statement for that cycle (R28). The file is `{"schemaVersion": 1, "cases": [...]}`; a case has a `name`, `given` steps (requests that
 make what the case needs, each answer kept under its `as`), a `request` (`method`, `path`, `route`, `query`, `body`)
 and the three lists. In a path, body or role, `{name}` is the `data.id` of the given step whose `as` is `name`, and
 `{name.a.b}` any other path of that step's answer (`{charge.data.statementId}`); the lists are sorted ordinally after

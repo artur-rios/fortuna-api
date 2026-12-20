@@ -130,7 +130,7 @@ public sealed class RecordTransferCommandHandler(
                 AppliedRate = settlement.AppliedRate,
                 RateDate = settlement.RateDate,
                 OccurredOn = settlement.PaymentDate,
-                CreatedAt = createdAt
+                CreatedAt = settlement.CreatedAt ?? createdAt
             })
             .WithMessage(TransferMessages.RecordedSuccessfully);
     }

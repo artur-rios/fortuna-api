@@ -135,7 +135,7 @@ internal static class ClassificationResolver
             }
 
             var created = create();
-            AssignedIdentifiers.Apply(created, ids, role);
+            AssignedIdentifiers.ApplyNaturalKey(created, ids, role);
             context.Add(created);
             try
             {

@@ -52,4 +52,8 @@ public sealed record CreditCardStatementSettlementSnapshot(
     decimal CreditAmount,
     decimal? AppliedRate,
     DateOnly? RateDate,
-    DateOnly PaymentDate);
+    DateOnly PaymentDate)
+{
+    /// <summary>When the paying transfer was recorded: a payment sent again answers its first application's time.</summary>
+    public DateTimeOffset? CreatedAt { get; init; }
+}

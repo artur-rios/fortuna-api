@@ -1760,12 +1760,11 @@
         "category:transfers",
         "inbound",
         "outbound",
+        "statement:{card}:2026-02-20",
         "transfer"
       ],
       "deviceOnly": [],
-      "serverOnly": [
-        "statement:{card}:2026-02-20"
-      ]
+      "serverOnly": []
     },
     {
       "name": "create a tag",

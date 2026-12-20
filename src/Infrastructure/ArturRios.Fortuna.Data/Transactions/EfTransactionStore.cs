@@ -94,7 +94,14 @@ public sealed class EfTransactionStore(
 
         var user = account?.User ?? card!.User;
         var ids = AssignedIds.Of(syncRequests);
-        if (await AssignedIdentifiers.FindExistingAsync<FinancialTransaction>(context, ids, user.Id, cancellationToken)
+        // Only a transaction this route made answers a repeat: a transfer's leg, an installment's charge or a rule's
+        // occurrence holds the id for another route's record, so the id is taken.
+        var transferLeg = ids.Main is { } main && await context.Transfers.AnyAsync(
+            transfer => transfer.OutboundTransaction.PublicId == main || transfer.InboundTransaction!.PublicId == main,
+            cancellationToken);
+        if (await AssignedIdentifiers.FindExistingAsync<FinancialTransaction>(
+                context, ids, user.Id, cancellationToken,
+                belongs: item => !transferLeg && item.InstallmentPlanId is null && item.RecurringTransactionId is null)
             is { } existing)
         {
             await context.Entry(existing).Collection(item => item.Tags).LoadAsync(cancellationToken);
