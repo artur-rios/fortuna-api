@@ -51,10 +51,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     one whose attachments pass the plan's allowance with payments on (`attachment-quota`). The `DataImport` job
     validates the whole archive first, then restores in one transaction; a refusal names the part or file at fault, and
     an archive whose records already belong to another account on the instance is refused as a collision.
+    `FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES` (default 128 MiB) bounds what the manifest and data parts inflate to, and
+    `FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS` (default 500 000) the records the manifest counts, checked before any part is
+    parsed; each part is parsed a record at a time and refused as soon as it holds more records than counted. A
+    storage outage or a lost database connection leaves the import running and retries it (up to three claims), and
+    an instance that keeps serving queues again, every 5 minutes, an import left by a run that went away. Files a
+    stopped run stored are deleted by the next run, by the failure of an import interrupted too often, and by an
+    erasure or the deletion of the account's data.
   - **Migration:** `AddDataImports`, in both databases (SQLite and PostgreSQL).
   - **Native core:** imports an archive through two new exports, `fortuna_api_me_data_import_post` and
     `fortuna_api_me_data_import_by_job_id_get`, and answers the new status `FORTUNA_STATUS_PAYLOAD_TOO_LARGE` (413).
-    An archive is limited to 512 MiB on native hosts and 128 MiB in the web core. Core schema version 10.
+    An archive is limited to 512 MiB on desktop hosts and 128 MiB in the web core and on Android, and to 500 000
+    records; invalid base64 answers `400`, and a `replace` while another import or a data export of the account is
+    pending or running answers `409`. Core schema version 10.
 
 ### Changed
 
@@ -67,6 +76,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   away from zero when the core writes them; the core's manual exchange rates are no longer in its archive; and an
   export with a malformed record fails, naming the part, record and field.
 - A restored statement keeps an imported invoice's own totals.
+- The native core refuses to delete for good (`?hard=true`) a record that live or soft-deleted records still name,
+  answering `409` with the API's wording, so its archives never hold a dangling reference; one left by a hand-edited
+  database is written as `null` (or dropped from a list), and a required one fails the export naming it.
 
 ## [4.5.1] - 2026-12-19
 

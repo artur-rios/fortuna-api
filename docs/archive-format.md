@@ -597,14 +597,32 @@ Core fields not in the archive (*derived, not archived*):
    file; its `archivePath` is `null`.
 9. **Size.** The core refuses an archive over its limit before reading it, answering 413, since
    the archive is held whole in memory and each file is stored as base64 `content` inside its
-   record. A native host (desktop, Android) takes up to 512 MiB (`MAX_IMPORT_ARCHIVE_BYTES`);
-   the web core takes up to 128 MiB (`MAX_WEB_IMPORT_ARCHIVE_BYTES`), because wasm32's memory
-   is 4 GiB at most, never shrinks, and holds the request and the decoded archive at once: a
-   larger archive is imported on a desktop or Android build. What an archive inflates to is
-   limited too, on the bytes actually inflated: a native host reads up to 512 MiB of data parts
-   and 1 GiB in all, the web core up to 128 MiB of data parts and 256 MiB in all
-   (`ReadLimits::for_target`), since the parts are held parsed while the restore is planned.
-   The API's limit is `FORTUNA_ARCHIVE_IMPORT_MAX_BYTES` (2 GiB by default).
+   record. A desktop host takes up to 512 MiB (`MAX_IMPORT_ARCHIVE_BYTES`); the web core and
+   Android take up to 128 MiB (`MAX_WEB_IMPORT_ARCHIVE_BYTES`), because wasm32's memory is 4 GiB
+   at most, never shrinks, and holds the request and the decoded archive at once, and a phone's
+   low-memory killer stops an app long before that: a larger archive is imported on a desktop
+   build. What an archive inflates to is limited too, on the bytes actually inflated: a desktop
+   host reads up to 512 MiB of data parts and 1 GiB in all, the web core and Android up to
+   128 MiB of data parts and 256 MiB in all (`ReadLimits::for_target`), since the parts are held
+   parsed while the restore is planned. The API's limits are `FORTUNA_ARCHIVE_IMPORT_MAX_BYTES`
+   (the upload, 2 GiB by default) and `FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES` (the manifest and
+   data parts inflated, 128 MiB by default); it reads at most 4 GiB in all.
+10. **Records.** A few kilobytes of deflated `{}` count millions of records, so bytes alone do
+    not bound what a restore holds. The counts the manifest gives the restored parts are summed
+    before any part is parsed, and an archive counting more than 500 000 records is refused
+    ("The archive's parts count more than 500000 records."): the API's
+    `FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS` (500 000 by default) and the core's
+    `MAX_IMPORT_RECORDS`, on every target. Each part is then parsed as a stream, a record at a
+    time, and refused as soon as it holds one record more than its count ("{part}: the manifest
+    counts {n} records, but {path} holds more."); what follows is never parsed. A part holding
+    fewer records than its count is refused once it is read whole.
+11. **References the core writes.** The core never writes an archive whose references name a
+    record it no longer holds. It refuses to delete for good (`?hard=true`) a record that live or
+    soft-deleted records still name, answering 409 with the API's wording (a category with
+    transactions, an account, card or investment with dependents). A reference made dangling
+    another way (the database edited by hand) is settled when the archive is written: a nullable
+    one is written as `null`, a dangling id is dropped from a list, and a required one fails the
+    export, naming the part, record and field.
 
 ## Comparing archives
 

@@ -3113,8 +3113,9 @@ Natively the core answers the same two routes: the archive travels as base64 in 
 archive (UC-79) and imports it into the core in `empty` mode, or `replace` mode when the device's own data
 is to be replaced. The core holds the archive in memory only, so an import interrupted when its process stops
 is failed as "interrupted" and is not run again (unlike AF-05): the database is unchanged, and the owner imports
-again. The core refuses an archive over 512 MiB on native hosts and over 128 MiB in the web core, answering
-`413 Content Too Large`.
+again. The core refuses an archive over 512 MiB on desktop hosts and over 128 MiB in the web core and on
+Android, answering `413 Content Too Large`; on every target, and on the server, an archive whose parts count
+more than 500 000 records is refused before any part is parsed.
 
 ---
 

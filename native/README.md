@@ -464,8 +464,13 @@ tables are never read by the builder.
 local database. The archive travels as base64 in the JSON body's `content`, with `mode` `empty` or
 `replace`; the route answers `202` with a job read at `GET /api/me/data-import/{jobId}`. `empty` on a
 database that holds records answers `409`, and an archive over the limit answers `413`
-(`FORTUNA_STATUS_PAYLOAD_TOO_LARGE`): 512 MiB on native hosts (desktop, Android) and 128 MiB in the web
-core, whose wasm memory never shrinks. The archive is held in memory only, so an import interrupted when
+(`FORTUNA_STATUS_PAYLOAD_TOO_LARGE`): 512 MiB on desktop hosts and 128 MiB in the web core, whose wasm
+memory never shrinks, and on Android, whose low-memory killer stops an app long before. An archive whose
+parts count more than 500 000 records, or a part holding more records than its manifest count, is refused
+before what is past the count is parsed; invalid base64 in `content` answers `400`, and a `replace` while
+another import or a data export of the account is pending or running answers `409`. A record that other
+records still name is not deleted for good (`?hard=true` answers `409`), so the core's archives never hold
+a dangling reference. The archive is held in memory only, so an import interrupted when
 the process stops is failed as "interrupted" and is not run again; the account is unchanged, and the
 person imports again.
 
