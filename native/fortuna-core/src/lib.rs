@@ -36,6 +36,7 @@ mod planning;
 mod projection;
 mod reconcile;
 mod recurrence;
+mod replica;
 mod search;
 mod statement;
 mod table;
@@ -773,6 +774,20 @@ pub extern "C" fn fortuna_api_local_accounts_authenticate(
     })
 }
 
+/// `GET /api/replica`, core-only (not in `fortuna_capabilities`): the local copy's summary,
+/// `{serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh}`.
+///
+/// Request: `{"token":"..."}`. Answers 409 `not-a-replica` in a core without a copy and 401 for a
+/// token that is not the copy's owner's. The response is library-owned and must be released with
+/// `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_state(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::state(request_json))
+}
+
 /// Mirror `GET /api/accounts/{id}` for the authenticated native local account.
 ///
 /// Transport metadata and route values are carried in one JSON object:
@@ -1341,6 +1356,12 @@ mod tests {
                     || path.starts_with("/api/sync")
             })
         }));
+        // The replica exports are core-only: no operation's path is theirs.
+        assert!(!operations.iter().any(|operation| {
+            operation["path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with("/api/replica"))
+        }));
         assert!(operations.iter().any(|operation| {
             operation["method"] == "POST" && operation["path"] == "/api/me/erasure"
         }));
@@ -1411,7 +1432,7 @@ mod tests {
         use super::*;
 
         /// The C exports written by hand in this file; every other export is generated per route.
-        const HAND_WRITTEN_EXPORTS: [&str; 7] = [
+        const HAND_WRITTEN_EXPORTS: [&str; 8] = [
             "fortuna_capabilities",
             "fortuna_initialize",
             "fortuna_shutdown",
@@ -1419,6 +1440,7 @@ mod tests {
             "fortuna_health",
             "fortuna_api_local_accounts_authenticate",
             "fortuna_api_accounts_get_by_id",
+            "fortuna_replica_state",
         ];
 
         /// Asserts that `symbol` reached an export: the answer is the core's own JSON envelope,
@@ -1446,7 +1468,7 @@ mod tests {
                 )
                 .chain(HAND_WRITTEN_EXPORTS)
                 .collect();
-            assert_eq!(125, symbols.len());
+            assert_eq!(118 + HAND_WRITTEN_EXPORTS.len(), symbols.len());
             for symbol in symbols {
                 assert_dispatched(symbol);
             }
@@ -1468,7 +1490,7 @@ mod tests {
                         .map(|(symbol, _)| symbol)
                 })
                 .collect();
-            assert_eq!(125, symbols.len());
+            assert_eq!(118 + HAND_WRITTEN_EXPORTS.len(), symbols.len());
             for symbol in symbols {
                 assert_dispatched(symbol);
             }
@@ -12530,6 +12552,96 @@ mod tests {
 
             // The job ran inline, on the one connection, before the request returned.
             assert_eq!(3, body_of(&polled)["data"]["status"], "{}", polled.body);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    mod replica {
+        use super::*;
+
+        fn state(token: &str) -> Response {
+            call(
+                fortuna_replica_state,
+                &serde_json::json!({"token": token}).to_string(),
+            )
+        }
+
+        fn body_of(response: &Response) -> Value {
+            serde_json::from_str(&response.body).unwrap()
+        }
+
+        #[test]
+        fn given_core_without_copy_when_state_is_read_then_409_not_a_replica() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+
+            let refused = state(&token);
+
+            assert_eq!(FORTUNA_STATUS_CONFLICT, refused.status, "{}", refused.body);
+            let body = body_of(&refused);
+            assert_eq!(serde_json::json!({"code": "not-a-replica"}), body["data"]);
+            assert_eq!(false, body["success"]);
+            assert_eq!(
+                serde_json::json!(["This core does not hold a local copy."]),
+                body["errors"]
+            );
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_uninitialized_core_when_state_is_read_then_503() {
+            let _guard = test_guard();
+            stop();
+
+            let refused = state("any");
+
+            assert_eq!(
+                FORTUNA_STATUS_NOT_INITIALIZED, refused.status,
+                "{}",
+                refused.body
+            );
+        }
+
+        #[test]
+        fn given_core_with_copy_when_state_is_read_with_a_foreign_token_then_401() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+
+            // Without a marker, even a token nobody holds answers 409 first.
+            assert_eq!(FORTUNA_STATUS_CONFLICT, state("nobody").status);
+            let connection = Connection::open(&path).unwrap();
+            let user: String = connection
+                .query_row("SELECT public_id FROM native_user_profile", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO native_replica(singleton, user_id, server_address, subject,
+                         cursor, device_key_hash, import_job_id, ready, started_at)
+                     VALUES (1, ?1, 'https://fortuna.example', 'sub-1', NULL, zeroblob(32),
+                         ?2, 1, 't')",
+                    params![user, Uuid::new_v4().to_string()],
+                )
+                .unwrap();
+            drop(connection);
+
+            assert_eq!(FORTUNA_STATUS_UNAUTHORIZED, state("nobody").status);
+            let summary = state(&token);
+            assert_eq!(FORTUNA_STATUS_OK, summary.status, "{}", summary.body);
+            assert_eq!(
+                serde_json::json!({
+                    "serverAddress": "https://fortuna.example", "subject": "sub-1",
+                    "cursor": null, "pending": 0, "conflicts": 0,
+                    "missingAttachments": 0, "toRefresh": []
+                }),
+                body_of(&summary)["data"]
+            );
             stop();
             let _ = std::fs::remove_file(path);
         }

@@ -122,6 +122,16 @@ int fortuna_health(const char *request_json, char **response_json);
 int fortuna_api_local_accounts_authenticate(const char *request_json, char **response_json);
 
 /**
+ * `GET /api/replica`, core-only (not in `fortuna_capabilities`): the local copy's summary,
+ * `{serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh}`.
+ *
+ * Request: `{"token":"..."}`. Answers 409 `not-a-replica` in a core without a copy and 401 for a
+ * token that is not the copy's owner's. The response is library-owned and must be released with
+ * `fortuna_string_free`.
+ */
+int fortuna_replica_state(const char *request_json, char **response_json);
+
+/**
  * Mirror `GET /api/accounts/{id}` for the authenticated native local account.
  *
  * Transport metadata and route values are carried in one JSON object:

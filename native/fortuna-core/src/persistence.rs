@@ -12,6 +12,10 @@ use crate::connection::{Connections, Lent};
 use crate::operation::DEFAULT_CURRENCY;
 use crate::personal_archive::{self, PersonalDataSnapshot, StoredRecord};
 
+mod replica_store;
+
+pub(crate) use replica_store::ReplicaMarker;
+
 /// What a soft delete, a restore or a hard delete did to a record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeletionOutcome {
@@ -2189,6 +2193,84 @@ fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
         )?;
         transaction.commit()?;
     }
+    // Version 11: a local copy, a replica of a server account (`docs/openapi` is untouched: the
+    // replica exports are core-only). `native_replica` is the marker (one row once a start
+    // began), the outbox holds the writes waiting for the server, a conflict is an outbox entry
+    // the server refused (it keeps its sequence), and `sync_version` is a record's version on
+    // the server.
+    let has_v11: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = 11)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v11 {
+        let transaction = connection.transaction()?;
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS native_replica (
+                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                 user_id TEXT NOT NULL
+                     REFERENCES native_user_profile(public_id) ON DELETE CASCADE,
+                 server_address TEXT NOT NULL,
+                 subject TEXT NOT NULL,
+                 cursor TEXT NULL,
+                 device_key_hash BLOB NOT NULL CHECK(length(device_key_hash) = 32),
+                 import_job_id TEXT NOT NULL,
+                 ready INTEGER NOT NULL DEFAULT 0 CHECK(ready IN (0, 1)),
+                 started_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS native_replica_outbox (
+                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                 replay_id TEXT NOT NULL UNIQUE,
+                 method TEXT NOT NULL,
+                 route TEXT NOT NULL,
+                 query_json TEXT NOT NULL,
+                 body_json TEXT NULL,
+                 upload_json TEXT NULL,
+                 assigned_ids_json TEXT NOT NULL,
+                 base_versions_json TEXT NOT NULL,
+                 target_id TEXT NULL,
+                 touched_json TEXT NOT NULL,
+                 made_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS native_replica_conflict (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 sequence INTEGER NOT NULL UNIQUE,
+                 replay_id TEXT NOT NULL,
+                 method TEXT NOT NULL,
+                 route TEXT NOT NULL,
+                 query_json TEXT NOT NULL,
+                 body_json TEXT NULL,
+                 upload_json TEXT NULL,
+                 assigned_ids_json TEXT NOT NULL,
+                 base_versions_json TEXT NOT NULL,
+                 target_id TEXT NULL,
+                 touched_json TEXT NOT NULL,
+                 made_at TEXT NOT NULL,
+                 refused_at TEXT NOT NULL,
+                 status INTEGER NOT NULL,
+                 code TEXT NULL,
+                 message TEXT NOT NULL,
+                 depends_on INTEGER NULL
+             );
+             CREATE TABLE IF NOT EXISTS native_replica_dirty_statement (
+                 statement_id TEXT PRIMARY KEY NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS native_replica_refresh (
+                 record_id TEXT PRIMARY KEY NOT NULL
+             );",
+        )?;
+        if !table_has_column(&transaction, "native_offline_record", "sync_version")? {
+            transaction.execute(
+                "ALTER TABLE native_offline_record ADD COLUMN sync_version INTEGER NULL",
+                [],
+            )?;
+        }
+        transaction.execute(
+            "INSERT INTO native_schema_migration(version) VALUES (11)",
+            [],
+        )?;
+        transaction.commit()?;
+    }
     Ok(())
 }
 
@@ -2574,6 +2656,62 @@ mod tests {
             )
             .unwrap();
         assert!(applied);
+        drop(connection);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_version_ten_database_when_initialized_then_replica_tables_and_sync_version_exist() {
+        let path = temp_database();
+        drop(NativeStore::initialize(path.clone()).unwrap());
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE native_replica_refresh;
+                 DROP TABLE native_replica_dirty_statement;
+                 DROP TABLE native_replica_conflict;
+                 DROP TABLE native_replica_outbox;
+                 DROP TABLE native_replica;
+                 ALTER TABLE native_offline_record DROP COLUMN sync_version;
+                 DELETE FROM native_schema_migration WHERE version = 11;",
+            )
+            .unwrap();
+        drop(connection);
+
+        drop(NativeStore::initialize(path.clone()).unwrap());
+        // Initializing again is harmless.
+        drop(NativeStore::initialize(path.clone()).unwrap());
+
+        let connection = Connection::open(&path).unwrap();
+        for table in [
+            "native_replica",
+            "native_replica_outbox",
+            "native_replica_conflict",
+            "native_replica_dirty_statement",
+            "native_replica_refresh",
+        ] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "{table}");
+        }
+        for column in ["target_id", "touched_json", "base_versions_json"] {
+            assert!(table_has_column(&connection, "native_replica_conflict", column).unwrap());
+            assert!(table_has_column(&connection, "native_replica_outbox", column).unwrap());
+        }
+        assert!(table_has_column(&connection, "native_offline_record", "sync_version").unwrap());
+        let applied: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM native_schema_migration WHERE version = 11",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(1, applied);
         drop(connection);
         remove_database(&path);
     }
