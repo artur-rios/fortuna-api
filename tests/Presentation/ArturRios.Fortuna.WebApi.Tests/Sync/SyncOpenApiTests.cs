@@ -74,6 +74,9 @@ public sealed class SyncOpenApiTests
         Assert.Contains("POST /api/transactions", replayable);
         Assert.Contains("PUT /api/accounts/{id}", replayable);
         Assert.DoesNotContain("POST /api/exchange-rates", replayable);
+        Assert.DoesNotContain("POST /api/exports", replayable);
+        Assert.DoesNotContain("POST /api/reports/table", replayable);
+        Assert.DoesNotContain("POST /api/me/data-export", replayable);
         Assert.DoesNotContain("POST /api/me/data-import", replayable);
         Assert.DoesNotContain("POST /api/transactions/{id}/reconcile", replayable);
         Assert.DoesNotContain("POST /api/billing/{provider}/webhook", replayable);

@@ -26,10 +26,17 @@ public static partial class CoreWriteRoutes
         return All()
             .Where(route => !excluded.Excludes(route.Path) &&
                             !DeadlockRetryRouteTests.CoreRoutesRunOnce.ContainsKey(route.Name) &&
-                            !ReplicaServerOnly(route))
+                            !ReplicaServerOnly(route) &&
+                            !CoreReadsNeverReplayed.Contains(route.Name))
             .Select(route => route.Name)
             .ToHashSet(StringComparer.Ordinal);
     }
+
+    /// <summary>Core reads sent as POST, which the core's <c>captured()</c> never puts in the outbox (ruling R34).</summary>
+    private static readonly string[] CoreReadsNeverReplayed =
+    [
+        "POST /api/exchange-rates/convert", "POST /api/exports", "POST /api/reports/table", "POST /api/me/data-export"
+    ];
 
     /// <summary>The contract's §4 list: what a local copy leaves to the server.</summary>
     private static bool ReplicaServerOnly(WriteRoute route) =>

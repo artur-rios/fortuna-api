@@ -72,9 +72,7 @@ public sealed class OpenApiFileResponseTests
             .GetProperty("post").GetProperty("responses");
 
         // File(content, type, name) without range processing: Content-Disposition, nothing about ranges.
-        // (A write the core answers also lists the sync headers, which SyncOpenApiTests checks.)
-        Assert.Equal(["Content-Disposition"], CommittedOpenApiDocument.Headers("POST /api/exports", 200)
-            .Where(header => !header.StartsWith("Fortuna-", StringComparison.Ordinal)));
+        Assert.Equal(["Content-Disposition"], CommittedOpenApiDocument.Headers("POST /api/exports", 200));
         Assert.False(responses.TryGetProperty("206", out _));
         Assert.False(responses.TryGetProperty("416", out _));
     }

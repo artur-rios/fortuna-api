@@ -29793,25 +29793,6 @@
     },
     "/api/exports": {
       "post": {
-        "parameters": [
-          {
-            "description": "Ids the client gave the records this request creates, as a JSON object of role to GUID (for example `{\"account\":\"<guid>\"}`); the server uses them instead of making its own. Honoured whatever `FORTUNA_SYNC_ENABLED` says. A malformed value is refused as `invalid-assigned-ids` (400) and an id already used as `id-taken` (409). An id a natural key answers with an existing server record comes back in `Fortuna-Superseded`.",
-            "in": "header",
-            "name": "Fortuna-Assigned-Ids",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "Names this delivery of the request, so that sending it again after a lost answer applies it once: the second delivery gets the first one's answer, with `Fortuna-Replayed: true`. Used only while `FORTUNA_SYNC_ENABLED` is on, ignored otherwise; not a GUID is refused (400). While the first delivery is still being applied the answer is 503 with `Retry-After`.",
-            "in": "header",
-            "name": "Fortuna-Replay-Id",
-            "schema": {
-              "format": "uuid",
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -29861,24 +29842,6 @@
                 "schema": {
                   "type": "string"
                 }
-              },
-              "Fortuna-Replayed": {
-                "description": "`true` when the answer is a stored one: the request carried a `Fortuna-Replay-Id` the server had already applied, so nothing was done again.",
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Fortuna-Superseded": {
-                "description": "A JSON object of the client's assigned id to the server's id, for each id a natural key (a counterparty or tag name, a card's statement, the transfers category, a recurring occurrence) answered with a record the server already had. Never capped.",
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
-                "schema": {
-                  "type": "string"
-                }
               }
             }
           },
@@ -29895,42 +29858,22 @@
                 }
               }
             },
-            "description": "Accepted",
-            "headers": {
-              "Fortuna-Replayed": {
-                "description": "`true` when the answer is a stored one: the request carried a `Fortuna-Replay-Id` the server had already applied, so nothing was done again.",
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Fortuna-Superseded": {
-                "description": "A JSON object of the client's assigned id to the server's id, for each id a natural key (a counterparty or tag name, a card's statement, the transfers category, a recurring occurrence) answered with a record the server already had. Never capped.",
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
+            "description": "Accepted"
           },
           "400": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SyncRefusalDataOutput"
+                  "$ref": "#/components/schemas/RequestDataExportCommandOutputDataOutput"
                 }
               },
               "text/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SyncRefusalDataOutput"
+                  "$ref": "#/components/schemas/RequestDataExportCommandOutputDataOutput"
                 }
               }
             },
-            "description": "Bad Request. The request could not be bound: a body, form or query value is missing or malformed; `errors` names it. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. A local copy header is refused: `Fortuna-Assigned-Ids` is not a JSON object of role to GUID (`data.code` is `invalid-assigned-ids`), `Fortuna-Replay-Id` is not a GUID, or `If-Match` is not a version (the last two carry no code). Kestrel refused the request body as the action read it: it is malformed or badly chunked. As `application/json` only. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+            "description": "Bad Request. The request could not be bound: a body, form or query value is missing or malformed; `errors` names it. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. Kestrel refused the request body as the action read it: it is malformed or badly chunked. As `application/json` only. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
           },
           "401": {
             "description": "Unauthorized. No valid bearer token: none was sent, or it is malformed, expired or not signed by a trusted key. No body. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body.",
@@ -29998,21 +29941,6 @@
             },
             "description": "Request Timeout. Kestrel refused the request body as the action read it: it arrived slower than the minimum data rate (240 bytes a second after a 5-second grace period, by default). As `application/json` only. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
           },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SyncRefusalDataOutput"
-                }
-              },
-              "text/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SyncRefusalDataOutput"
-                }
-              }
-            },
-            "description": "Conflict. An id sent in `Fortuna-Assigned-Ids` is already used by another account, or by another resource of this account (`data.code` is `id-taken`); the write is not applied."
-          },
           "413": {
             "content": {
               "application/json": {
@@ -30058,24 +29986,6 @@
               }
             },
             "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RequestDataExportCommandOutputDataOutput"
-                }
-              }
-            },
-            "description": "Service Unavailable. The request with this `Fortuna-Replay-Id` is still being applied (`ReplayInProgress`); send it again after `Retry-After`. As `application/json` only.",
-            "headers": {
-              "Retry-After": {
-                "description": "Seconds to wait before sending the same request again.",
-                "schema": {
-                  "type": "integer"
-                }
-              }
-            }
           },
           "504": {
             "content": {
@@ -37482,25 +37392,6 @@
     },
     "/api/me/data-export": {
       "post": {
-        "parameters": [
-          {
-            "description": "Ids the client gave the records this request creates, as a JSON object of role to GUID (for example `{\"account\":\"<guid>\"}`); the server uses them instead of making its own. Honoured whatever `FORTUNA_SYNC_ENABLED` says. A malformed value is refused as `invalid-assigned-ids` (400) and an id already used as `id-taken` (409). An id a natural key answers with an existing server record comes back in `Fortuna-Superseded`.",
-            "in": "header",
-            "name": "Fortuna-Assigned-Ids",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "Names this delivery of the request, so that sending it again after a lost answer applies it once: the second delivery gets the first one's answer, with `Fortuna-Replayed: true`. Used only while `FORTUNA_SYNC_ENABLED` is on, ignored otherwise; not a GUID is refused (400). While the first delivery is still being applied the answer is 503 with `Retry-After`.",
-            "in": "header",
-            "name": "Fortuna-Replay-Id",
-            "schema": {
-              "format": "uuid",
-              "type": "string"
-            }
-          }
-        ],
         "responses": {
           "202": {
             "content": {
@@ -37515,42 +37406,22 @@
                 }
               }
             },
-            "description": "Accepted",
-            "headers": {
-              "Fortuna-Replayed": {
-                "description": "`true` when the answer is a stored one: the request carried a `Fortuna-Replay-Id` the server had already applied, so nothing was done again.",
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Fortuna-Superseded": {
-                "description": "A JSON object of the client's assigned id to the server's id, for each id a natural key (a counterparty or tag name, a card's statement, the transfers category, a recurring occurrence) answered with a record the server already had. Never capped.",
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
+            "description": "Accepted"
           },
           "400": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SyncRefusalDataOutput"
+                  "$ref": "#/components/schemas/RequestPersonalDataExportCommandOutputDataOutput"
                 }
               },
               "text/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SyncRefusalDataOutput"
+                  "$ref": "#/components/schemas/RequestPersonalDataExportCommandOutputDataOutput"
                 }
               }
             },
-            "description": "Bad Request. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. A local copy header is refused: `Fortuna-Assigned-Ids` is not a JSON object of role to GUID (`data.code` is `invalid-assigned-ids`), `Fortuna-Replay-Id` is not a GUID, or `If-Match` is not a version (the last two carry no code). Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+            "description": "Bad Request. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
           },
           "401": {
             "description": "Unauthorized. No valid bearer token: none was sent, or it is malformed, expired or not signed by a trusted key. No body. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body.",
@@ -37596,21 +37467,6 @@
           "408": {
             "description": "Request Timeout. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
           },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SyncRefusalDataOutput"
-                }
-              },
-              "text/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SyncRefusalDataOutput"
-                }
-              }
-            },
-            "description": "Conflict. An id sent in `Fortuna-Assigned-Ids` is already used by another account, or by another resource of this account (`data.code` is `id-taken`); the write is not applied."
-          },
           "414": {
             "description": "URI Too Long. Kestrel refused the request before the API saw it: its request line is longer than the limit (8 KB by default). No body."
           },
@@ -37636,24 +37492,6 @@
               }
             },
             "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RequestPersonalDataExportCommandOutputDataOutput"
-                }
-              }
-            },
-            "description": "Service Unavailable. The request with this `Fortuna-Replay-Id` is still being applied (`ReplayInProgress`); send it again after `Retry-After`. As `application/json` only.",
-            "headers": {
-              "Retry-After": {
-                "description": "Seconds to wait before sending the same request again.",
-                "schema": {
-                  "type": "integer"
-                }
-              }
-            }
           },
           "504": {
             "content": {
@@ -40759,25 +40597,6 @@
     },
     "/api/reports/table": {
       "post": {
-        "parameters": [
-          {
-            "description": "Ids the client gave the records this request creates, as a JSON object of role to GUID (for example `{\"account\":\"<guid>\"}`); the server uses them instead of making its own. Honoured whatever `FORTUNA_SYNC_ENABLED` says. A malformed value is refused as `invalid-assigned-ids` (400) and an id already used as `id-taken` (409). An id a natural key answers with an existing server record comes back in `Fortuna-Superseded`.",
-            "in": "header",
-            "name": "Fortuna-Assigned-Ids",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "description": "Names this delivery of the request, so that sending it again after a lost answer applies it once: the second delivery gets the first one's answer, with `Fortuna-Replayed: true`. Used only while `FORTUNA_SYNC_ENABLED` is on, ignored otherwise; not a GUID is refused (400). While the first delivery is still being applied the answer is 503 with `Retry-After`.",
-            "in": "header",
-            "name": "Fortuna-Replay-Id",
-            "schema": {
-              "format": "uuid",
-              "type": "string"
-            }
-          }
-        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -40812,42 +40631,22 @@
                 }
               }
             },
-            "description": "OK",
-            "headers": {
-              "Fortuna-Replayed": {
-                "description": "`true` when the answer is a stored one: the request carried a `Fortuna-Replay-Id` the server had already applied, so nothing was done again.",
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Fortuna-Superseded": {
-                "description": "A JSON object of the client's assigned id to the server's id, for each id a natural key (a counterparty or tag name, a card's statement, the transfers category, a recurring occurrence) answered with a record the server already had. Never capped.",
-                "schema": {
-                  "type": "string"
-                }
-              },
-              "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
+            "description": "OK"
           },
           "400": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SyncRefusalDataOutput"
+                  "$ref": "#/components/schemas/TableReportOutputDataOutput"
                 }
               },
               "text/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SyncRefusalDataOutput"
+                  "$ref": "#/components/schemas/TableReportOutputDataOutput"
                 }
               }
             },
-            "description": "Bad Request. The request could not be bound: a body, form or query value is missing or malformed; `errors` names it. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. A local copy header is refused: `Fortuna-Assigned-Ids` is not a JSON object of role to GUID (`data.code` is `invalid-assigned-ids`), `Fortuna-Replay-Id` is not a GUID, or `If-Match` is not a version (the last two carry no code). Kestrel refused the request body as the action read it: it is malformed or badly chunked. As `application/json` only. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
+            "description": "Bad Request. The request could not be bound: a body, form or query value is missing or malformed; `errors` names it. The handler refused the request: its input is invalid, or it failed with a message the controller's status map answers with 400 or does not hold. Kestrel refused the request body as the action read it: it is malformed or badly chunked. As `application/json` only. Kestrel refused the request before the API saw it: a malformed request line or header, a missing or invalid Host, or an invalid Content-Length or transfer coding. No body."
           },
           "401": {
             "description": "Unauthorized. No valid bearer token: none was sent, or it is malformed, expired or not signed by a trusted key. No body. A token that validates names no Fortuna identity, or a Heimdall token carries no display name. No body.",
@@ -40915,21 +40714,6 @@
             },
             "description": "Request Timeout. Kestrel refused the request body as the action read it: it arrived slower than the minimum data rate (240 bytes a second after a 5-second grace period, by default). As `application/json` only. Kestrel refused the request before the API saw it: its headers arrived too slowly. No body."
           },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SyncRefusalDataOutput"
-                }
-              },
-              "text/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SyncRefusalDataOutput"
-                }
-              }
-            },
-            "description": "Conflict. An id sent in `Fortuna-Assigned-Ids` is already used by another account, or by another resource of this account (`data.code` is `id-taken`); the write is not applied."
-          },
           "413": {
             "content": {
               "application/json": {
@@ -40975,24 +40759,6 @@
               }
             },
             "description": "Bad Gateway. Traefik, in front of the API where it is deployed behind it, could not reach the API, or the connection to it was refused or reset: `text/plain`, \"Bad Gateway\"."
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TableReportOutputDataOutput"
-                }
-              }
-            },
-            "description": "Service Unavailable. The request with this `Fortuna-Replay-Id` is still being applied (`ReplayInProgress`); send it again after `Retry-After`. As `application/json` only.",
-            "headers": {
-              "Retry-After": {
-                "description": "Seconds to wait before sending the same request again.",
-                "schema": {
-                  "type": "integer"
-                }
-              }
-            }
           },
           "504": {
             "content": {
