@@ -57,6 +57,7 @@ public static class FortunaOptionsServiceCollectionExtensions
             options.UploadMaximumBytes,
             options.UploadAllowedContentTypes));
         services.AddSingleton(options.Billing);
+        services.AddSingleton(options.Sync);
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton(new UserProfileProvisioningOptions(
             options.DefaultDisplayCurrency,

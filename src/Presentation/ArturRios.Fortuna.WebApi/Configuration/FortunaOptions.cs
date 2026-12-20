@@ -5,6 +5,7 @@ using ArturRios.Fortuna.Integration.Security;
 using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Exports;
 using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Users;
 
 namespace ArturRios.Fortuna.WebApi.Configuration;
@@ -111,6 +112,9 @@ public sealed record FortunaOptions
     /// <summary>The payment settings; payments are off unless <c>FORTUNA_PAYMENTS_ENABLED</c> is true.</summary>
     public BillingOptions Billing { get; init; } = BillingOptions.Disabled;
 
+    /// <summary>The local copy settings; sync is off unless <c>FORTUNA_SYNC_ENABLED</c> is true.</summary>
+    public SyncOptions Sync { get; init; } = SyncOptions.Disabled;
+
     /// <summary>
     /// Reverse-proxy networks whose <c>X-Forwarded-For</c>/<c>X-Forwarded-Proto</c> headers are
     /// trusted, so rate limiting and logs see the real client instead of the proxy.
@@ -134,6 +138,7 @@ public sealed record FortunaOptions
     {
         var settings = new SettingsReader(read);
         var paymentsEnabled = settings.Boolean("FORTUNA_PAYMENTS_ENABLED", false);
+        var syncEnabled = settings.Boolean("FORTUNA_SYNC_ENABLED", false);
         var options = new FortunaOptions
         {
             DataConnectionString = settings.Text("FORTUNA_DATA_CONNECTIONSTRING"),
@@ -214,6 +219,15 @@ public sealed record FortunaOptions
                     : BillingOptions.DefaultWarningDays,
                 paymentsEnabled ? settings.OptionalAbsoluteUri("FORTUNA_HERMES_BASE_URL") : null,
                 paymentsEnabled ? settings.OptionalText("FORTUNA_HERMES_API_KEY") : null),
+            Sync = new SyncOptions(
+                syncEnabled,
+                // The day counts are read only with sync on: off, no journal is kept.
+                syncEnabled
+                    ? settings.PositiveInteger("FORTUNA_SYNC_TOMBSTONE_DAYS", SyncOptions.DefaultTombstoneDays)
+                    : SyncOptions.DefaultTombstoneDays,
+                syncEnabled
+                    ? settings.PositiveInteger("FORTUNA_SYNC_RECEIPT_DAYS", SyncOptions.DefaultReceiptDays)
+                    : SyncOptions.DefaultReceiptDays),
             ApiPorts = settings.PortList("ASPNETCORE_HTTP_PORTS", "ASPNETCORE_HTTPS_PORTS")
         };
 
