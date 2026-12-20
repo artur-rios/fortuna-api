@@ -1,11 +1,13 @@
 using ArturRios.Fortuna.Data.Configuration;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Attachments;
 using ArturRios.Fortuna.Shared.Attachments;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Attachments;
 
-public sealed class EfAttachmentMetadataStore(AppDbContext context)
+public sealed class EfAttachmentMetadataStore(AppDbContext context, ISyncRequestAccessor? syncRequests = null)
     : IAttachmentMetadataStore, IAttachmentMetadataReader
 {
     public Task<AttachmentReadSnapshot?> FindOwnedAsync(
@@ -72,6 +74,23 @@ public sealed class EfAttachmentMetadataStore(AppDbContext context)
             return new AttachmentMetadataResult(AttachmentMetadataOutcome.TransactionNotFound);
         }
 
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<Attachment>(
+                context, ids, transaction.UserId, cancellationToken) is { } repeated)
+        {
+            if (repeated.TransactionId != transaction.Id)
+            {
+                // The id names the account's attachment of another transaction: another record, not this one.
+                throw new AssignedIdTakenException(repeated.PublicId);
+            }
+
+            // A repeated upload (FR-SY-12): the attachment as it is; the caller drops the object it just wrote.
+            return new AttachmentMetadataResult(
+                AttachmentMetadataOutcome.Succeeded,
+                Snapshot(repeated),
+                Existing: true);
+        }
+
         var attachment = new Attachment(
             transaction,
             write.FileName,
@@ -79,17 +98,18 @@ public sealed class EfAttachmentMetadataStore(AppDbContext context)
             write.SizeInBytes,
             write.StorageKey,
             write.CreatedAt);
+        AssignedIdentifiers.Apply(attachment, ids, SyncRoles.Id);
         context.Attachments.Add(attachment);
         await context.SaveChangesAsync(cancellationToken);
 
-        return new AttachmentMetadataResult(
-            AttachmentMetadataOutcome.Succeeded,
-            new AttachmentSnapshot(
-                attachment.PublicId,
-                transaction.PublicId,
-                attachment.FileName,
-                attachment.ContentType,
-                attachment.SizeInBytes,
-                attachment.CreatedAt));
+        return new AttachmentMetadataResult(AttachmentMetadataOutcome.Succeeded, Snapshot(attachment));
     }
+
+    private static AttachmentSnapshot Snapshot(Attachment attachment) => new(
+        attachment.PublicId,
+        attachment.Transaction.PublicId,
+        attachment.FileName,
+        attachment.ContentType,
+        attachment.SizeInBytes,
+        attachment.CreatedAt);
 }

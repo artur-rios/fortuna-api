@@ -5,11 +5,12 @@ using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Shared.Classification;
 using ArturRios.Fortuna.Shared.Pagination;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Classification;
 
-public sealed class EfCounterpartyStore(AppDbContext context)
+public sealed class EfCounterpartyStore(AppDbContext context, ISyncRequestAccessor? syncRequests = null)
     : ICounterpartyStore,
         ICounterpartyReader,
         ICounterpartyUpdater,
@@ -24,6 +25,17 @@ public sealed class EfCounterpartyStore(AppDbContext context)
         var user = await context.UserProfiles.SingleAsync(
             item => item.PublicId == creation.UserId,
             cancellationToken);
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<Counterparty>(context, ids, user.Id, cancellationToken) is
+            { } repeated)
+        {
+            // A repeat of the create (FR-SY-12): the record as it is, answered as the create first answered it.
+            return new CounterpartyCreationResult(
+                Snapshot(repeated),
+                Reused: false,
+                CounterpartyMutationOutcome.Succeeded);
+        }
+
         var existing = await FindLiveByNameAsync(
             user.Id,
             creation.Name,
@@ -37,6 +49,7 @@ public sealed class EfCounterpartyStore(AppDbContext context)
         }
 
         var counterparty = new Counterparty(user, creation.Name, creation.CreatedAt);
+        AssignedIdentifiers.Apply(counterparty, ids, SyncRoles.Id);
         context.Counterparties.Add(counterparty);
         try
         {

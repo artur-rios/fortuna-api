@@ -1,11 +1,13 @@
 using ArturRios.Fortuna.Data.Configuration;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Investments;
 using ArturRios.Fortuna.Shared.Investments;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Investments;
 
-public sealed class EfInvestmentValuationStore(AppDbContext context)
+public sealed class EfInvestmentValuationStore(AppDbContext context, ISyncRequestAccessor? syncRequests = null)
     : IInvestmentValuationStore
 {
     private const long ValuationLockNamespace = 0x49564C0000000000;
@@ -29,6 +31,20 @@ public sealed class EfInvestmentValuationStore(AppDbContext context)
             return Result(InvestmentValuationRecordOutcome.InvestmentNotFound);
         }
 
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<InvestmentValuation>(
+                context, ids, investment.UserId, cancellationToken) is { } repeated)
+        {
+            if (repeated.InvestmentId != investment.Id)
+            {
+                // The id names the account's valuation of another investment: another record, not this one.
+                throw new AssignedIdTakenException(repeated.PublicId);
+            }
+
+            // A repeat of the create (FR-SY-12): the valuation as it is; nothing is written.
+            return await AnswerAsync(investment, repeated, replacedExisting: false, cancellationToken);
+        }
+
         var lockId = ValuationLockNamespace | (investment.Id & uint.MaxValue);
         await DatabaseLock.AcquireAsync(context, lockId, cancellationToken);
         var valuation = await context.InvestmentValuations.SingleOrDefaultAsync(item =>
@@ -44,14 +60,29 @@ public sealed class EfInvestmentValuationStore(AppDbContext context)
                 record.Value,
                 record.ValuedOn,
                 record.RecordedAt);
+            AssignedIdentifiers.Apply(valuation, ids, SyncRoles.Id);
             context.InvestmentValuations.Add(valuation);
         }
         else
         {
+            // The date's valuation is updated in place under its own id: the assigned one is dropped.
             valuation.ReplaceValue(record.Value, record.RecordedAt);
         }
 
         await context.SaveChangesAsync(cancellationToken);
+        var answer = await AnswerAsync(investment, valuation, replacedExisting, cancellationToken);
+        await databaseTransaction.CommitAsync(cancellationToken);
+
+        return answer;
+    }
+
+    /// <summary>The valuation's answer, with the investment's position as the valuations now give it.</summary>
+    private async Task<InvestmentValuationRecordResult> AnswerAsync(
+        Investment investment,
+        InvestmentValuation valuation,
+        bool replacedExisting,
+        CancellationToken cancellationToken)
+    {
         var movements = await context.InvestmentMovements
             .Where(item => item.InvestmentId == investment.Id)
             .ToArrayAsync(cancellationToken);
@@ -59,7 +90,6 @@ public sealed class EfInvestmentValuationStore(AppDbContext context)
             .Where(item => item.InvestmentId == investment.Id)
             .ToArrayAsync(cancellationToken);
         var position = InvestmentPositionCalculator.Calculate(movements, valuations);
-        await databaseTransaction.CommitAsync(cancellationToken);
 
         return Result(
             InvestmentValuationRecordOutcome.Succeeded,

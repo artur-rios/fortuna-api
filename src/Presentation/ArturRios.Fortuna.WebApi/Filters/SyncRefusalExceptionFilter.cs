@@ -21,15 +21,14 @@ public sealed class SyncRefusalExceptionFilter : IExceptionFilter
         {
             var refusal = exception switch
             {
-                AssignedIdTakenException => (Status: StatusCodes.Status409Conflict, Code: SyncRefusal.IdTaken,
-                    Message: SyncMessages.IdTaken),
-                SyncVersionMismatchException => (StatusCodes.Status412PreconditionFailed, SyncRefusal.ChangedSince,
-                    SyncMessages.ChangedSince),
-                _ => ((int Status, string Code, string Message)?)null
+                AssignedIdTakenException => IdTaken(),
+                SyncVersionMismatchException => Result(StatusCodes.Status412PreconditionFailed,
+                    SyncRefusal.ChangedSince, SyncMessages.ChangedSince),
+                _ => null
             };
-            if (refusal is { } answer)
+            if (refusal is not null)
             {
-                context.Result = Result(answer.Status, answer.Code, answer.Message);
+                context.Result = refusal;
                 context.ExceptionHandled = true;
 
                 return;
@@ -54,6 +53,13 @@ public sealed class SyncRefusalExceptionFilter : IExceptionFilter
             yield return nested;
         }
     }
+
+    /// <summary>
+    ///     The one answer to an assigned id another record holds: 409 <c>id-taken</c>, naming no record (an id another
+    ///     account holds is never confirmed to exist).
+    /// </summary>
+    public static ObjectResult IdTaken() =>
+        Result(StatusCodes.Status409Conflict, SyncRefusal.IdTaken, SyncMessages.IdTaken);
 
     /// <summary>A sync refusal's answer: <paramref name="status" /> with <see cref="Body" />.</summary>
     public static ObjectResult Result(int status, string code, string message) =>

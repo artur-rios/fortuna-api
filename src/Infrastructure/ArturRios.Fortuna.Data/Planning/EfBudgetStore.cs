@@ -1,5 +1,6 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Currencies;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Currencies;
 using ArturRios.Fortuna.Domain.Planning;
@@ -7,11 +8,12 @@ using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Pagination;
 using ArturRios.Fortuna.Shared.Planning;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Planning;
 
-public sealed class EfBudgetStore(AppDbContext context)
+public sealed class EfBudgetStore(AppDbContext context, ISyncRequestAccessor? syncRequests = null)
     : IBudgetStore,
         IBudgetReader,
         IBudgetUpdater,
@@ -25,6 +27,21 @@ public sealed class EfBudgetStore(AppDbContext context)
         var user = await context.UserProfiles.SingleAsync(
             item => item.PublicId == creation.UserId,
             cancellationToken);
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<Budget>(context, ids, user.Id, cancellationToken) is
+            { } existing)
+        {
+            // A repeat of the create (FR-SY-12): the record as it is, read with what its answer shows.
+            var repeated = await BudgetQuery().SingleAsync(item => item.Id == existing.Id, cancellationToken);
+
+            return new BudgetMutationResult(
+                await SnapshotAsync(
+                    repeated,
+                    DateOnly.FromDateTime(creation.CreatedAt.UtcDateTime),
+                    cancellationToken),
+                BudgetMutationOutcome.Succeeded);
+        }
+
         var currency = await context.Currencies.SingleOrDefaultAsync(
             item => item.Code == creation.CurrencyCode,
             cancellationToken);
@@ -51,6 +68,7 @@ public sealed class EfBudgetStore(AppDbContext context)
             categories,
             creation.IncludeDescendants,
             creation.CreatedAt);
+        AssignedIdentifiers.Apply(budget, ids, SyncRoles.Id);
         context.Budgets.Add(budget);
         await context.SaveChangesAsync(cancellationToken);
 

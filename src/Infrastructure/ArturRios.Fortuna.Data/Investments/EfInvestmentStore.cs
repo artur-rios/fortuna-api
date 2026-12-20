@@ -1,17 +1,20 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.EntityMaps;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Transactions;
 using ArturRios.Fortuna.Domain.Investments;
 using ArturRios.Fortuna.Domain.Lifecycle;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Investments;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Investments;
 
 public sealed class EfInvestmentStore(
     AppDbContext context,
-    IAttachmentLifecycleStore attachments)
+    IAttachmentLifecycleStore attachments,
+    ISyncRequestAccessor? syncRequests = null)
     : IInvestmentStore, IInvestmentReader, IInvestmentUpdater, IInvestmentLifecycleStore
 {
     public IQueryable<InvestmentPositionSnapshot> QueryPositions()
@@ -130,6 +133,14 @@ public sealed class EfInvestmentStore(
         var user = await context.UserProfiles.SingleAsync(
             profile => profile.PublicId == creation.UserId,
             cancellationToken);
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<Investment>(context, ids, user.Id, cancellationToken) is
+            { } existing)
+        {
+            // A repeat of the create (FR-SY-12): the record as it is.
+            return new InvestmentCreationResult(Snapshot(existing), DuplicateInstrument: false);
+        }
+
         var currency = await context.Currencies.SingleAsync(
             item => item.Code == creation.CurrencyCode,
             cancellationToken);
@@ -140,6 +151,7 @@ public sealed class EfInvestmentStore(
             creation.InvestmentType,
             currency,
             creation.CreatedAt);
+        AssignedIdentifiers.Apply(investment, ids, SyncRoles.Id);
         context.Investments.Add(investment);
 
         try
@@ -154,18 +166,7 @@ public sealed class EfInvestmentStore(
             return new InvestmentCreationResult(null, DuplicateInstrument: true);
         }
 
-        return new InvestmentCreationResult(
-            new InvestmentSnapshot(
-                investment.PublicId,
-                investment.User.PublicId,
-                investment.Instrument,
-                investment.Institution,
-                investment.InvestmentType,
-                investment.Currency.Code,
-                investment.IsDeleted,
-                investment.CreatedAt,
-                investment.UpdatedAt),
-            DuplicateInstrument: false);
+        return new InvestmentCreationResult(Snapshot(investment), DuplicateInstrument: false);
     }
 
     public async Task<InvestmentUpdateResult> UpdateAsync(
@@ -401,4 +402,15 @@ public sealed class EfInvestmentStore(
         InvestmentLifecycleOutcome outcome,
         Guid? id = null,
         string? referencingGoal = null) => new(id, outcome, referencingGoal);
+
+    private static InvestmentSnapshot Snapshot(Investment investment) => new(
+        investment.PublicId,
+        investment.User.PublicId,
+        investment.Instrument,
+        investment.Institution,
+        investment.InvestmentType,
+        investment.Currency.Code,
+        investment.IsDeleted,
+        investment.CreatedAt,
+        investment.UpdatedAt);
 }

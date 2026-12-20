@@ -8,4 +8,18 @@ public sealed class AssignedIdTakenException(Guid assignedId)
     : Exception($"The assigned id {assignedId:D} is already used by another record.")
 {
     public Guid AssignedId { get; } = assignedId;
+
+    /// <summary>Whether <paramref name="exception" /> is this refusal or wraps one (a save can wrap what it raised).</summary>
+    public static bool IsIn(Exception? exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is AssignedIdTakenException)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }

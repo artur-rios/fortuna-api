@@ -91,6 +91,12 @@ public sealed class AttachDocumentCommandHandler(
             await TryDeleteAsync(key);
             throw;
         }
+        catch (Exception exception) when (AssignedIdTakenException.IsIn(exception))
+        {
+            // The assigned id names another record (409 id-taken): nothing is kept.
+            await TryDeleteAsync(key);
+            throw;
+        }
         catch (Exception exception)
         {
             logger.LogWarning(exception, "Attachment metadata persistence failed");
@@ -104,6 +110,12 @@ public sealed class AttachDocumentCommandHandler(
             await TryDeleteAsync(key);
 
             return output.WithError(AttachmentMessages.TransactionNotFound);
+        }
+
+        if (result.Existing)
+        {
+            // A repeated upload: the attachment already has its object, so the one just written goes.
+            await TryDeleteAsync(key);
         }
 
         var attachment = result.Attachment;

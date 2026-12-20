@@ -5,15 +5,18 @@ using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Transactions;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Lifecycle;
+using ArturRios.Fortuna.Domain.Users;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Classification;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Classification;
 
 public sealed class EfCategoryStore(
     AppDbContext context,
-    IAttachmentLifecycleStore attachments)
+    IAttachmentLifecycleStore attachments,
+    ISyncRequestAccessor? syncRequests = null)
     : ICategoryStore,
         ICategoryReader,
         ICategoryUpdater,
@@ -30,6 +33,13 @@ public sealed class EfCategoryStore(
         var user = await context.UserProfiles.SingleAsync(
             profile => profile.PublicId == creation.UserId,
             cancellationToken);
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<Category>(context, ids, user.Id, cancellationToken) is
+            { } existing)
+        {
+            // A repeat of the create (FR-SY-12): the record as it is.
+            return new CategoryCreationResult(Snapshot(existing, user), CategoryCreationOutcome.Succeeded);
+        }
 
         Category? parent = null;
         if (creation.ParentId.HasValue)
@@ -65,6 +75,7 @@ public sealed class EfCategoryStore(
         }
 
         var category = new Category(user, creation.Name, creation.CreatedAt, parent);
+        AssignedIdentifiers.Apply(category, ids, SyncRoles.Id);
         context.Categories.Add(category);
 
         try
@@ -79,17 +90,17 @@ public sealed class EfCategoryStore(
             return Result(CategoryCreationOutcome.DuplicateSiblingName);
         }
 
-        return new CategoryCreationResult(
-            new CategorySnapshot(
-                category.PublicId,
-                user.PublicId,
-                category.Name,
-                parent?.PublicId,
-                category.IsDeleted,
-                category.CreatedAt,
-                category.UpdatedAt),
-            CategoryCreationOutcome.Succeeded);
+        return new CategoryCreationResult(Snapshot(category, user), CategoryCreationOutcome.Succeeded);
     }
+
+    private static CategorySnapshot Snapshot(Category category, UserProfile user) => new(
+        category.PublicId,
+        user.PublicId,
+        category.Name,
+        category.Parent?.PublicId,
+        category.IsDeleted,
+        category.CreatedAt,
+        category.UpdatedAt);
 
     public async Task<IReadOnlyCollection<CategoryReadSnapshot>> ListAsync(
         Guid userId,

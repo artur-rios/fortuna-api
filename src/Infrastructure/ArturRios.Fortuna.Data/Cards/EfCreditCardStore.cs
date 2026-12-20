@@ -1,17 +1,20 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.EntityMaps;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Transactions;
 using ArturRios.Fortuna.Domain.Cards;
 using ArturRios.Fortuna.Domain.Lifecycle;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Cards;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Cards;
 
 public sealed class EfCreditCardStore(
     AppDbContext context,
-    IAttachmentLifecycleStore attachments)
+    IAttachmentLifecycleStore attachments,
+    ISyncRequestAccessor? syncRequests = null)
     : ICreditCardStore, ICreditCardReader, ICreditCardUpdater, ICreditCardLifecycleStore
 {
     public IQueryable<CreditCardLimitSnapshot> QueryLimits() => context.CreditCards
@@ -56,6 +59,14 @@ public sealed class EfCreditCardStore(
         var user = await context.UserProfiles.SingleAsync(
             profile => profile.PublicId == creation.UserId,
             cancellationToken);
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<CreditCard>(context, ids, user.Id, cancellationToken) is
+            { } existing)
+        {
+            // A repeat of the create (FR-SY-12): the record as it is.
+            return new CreditCardCreationResult(Snapshot(existing), DuplicateName: false);
+        }
+
         var currency = await context.Currencies.SingleAsync(
             item => item.Code == creation.CurrencyCode,
             cancellationToken);
@@ -69,6 +80,7 @@ public sealed class EfCreditCardStore(
             creation.DueDay,
             creation.LastFourDigits,
             creation.CreatedAt);
+        AssignedIdentifiers.Apply(card, ids, SyncRoles.Id);
         context.CreditCards.Add(card);
 
         try
@@ -83,19 +95,7 @@ public sealed class EfCreditCardStore(
             return new CreditCardCreationResult(null, DuplicateName: true);
         }
 
-        return new CreditCardCreationResult(new CreditCardSnapshot(
-            card.PublicId,
-            card.User.PublicId,
-            card.Name,
-            card.Issuer,
-            card.Currency.Code,
-            card.CreditLimit,
-            card.ClosingDay,
-            card.DueDay,
-            card.LastFourDigits,
-            card.IsDeleted,
-            card.CreatedAt,
-            card.UpdatedAt), DuplicateName: false);
+        return new CreditCardCreationResult(Snapshot(card), DuplicateName: false);
     }
 
     public async Task<CreditCardUpdateResult> UpdateAsync(

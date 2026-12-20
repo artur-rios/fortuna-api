@@ -48,6 +48,7 @@ public sealed partial class OpenApiLayerAuditTests
     private static readonly string[] SyncGlobalFilters =
     [
         "SyncRefusalExceptionFilter", // 409 id-taken, 412 changed-since, DataOutput<SyncRefusal>
+        "SyncAssignedIdsFilter", // 409 id-taken, DataOutput<SyncRefusal>
         "SyncPreconditionFilter" // 400 DataOutput for a malformed If-Match; 412 changed-since, DataOutput<SyncRefusal>
     ];
 
@@ -125,6 +126,14 @@ public sealed partial class OpenApiLayerAuditTests
         // Every global filter is added in the one form read above, and the services add the protocol once.
         Assert.Equal(filters.Length, Regex.Matches(protocol, @"Filters\.Add").Count);
         Assert.Single(Regex.Matches(services, @"\.AddSyncProtocol\(\)"));
+    }
+
+    [UnitFact]
+    public void GivenTheSyncGlobalFilters_WhenOrdered_ThenAssignedIdsRunAfterActionFiltersAndBeforeThePrecondition()
+    {
+        // The filters an action carries (the billing gate) run at order 0, so their 402, 409 and 413 answer first; a
+        // taken id refuses the write whatever its target's version, so its 409 answers before a 412.
+        Assert.InRange(SyncAssignedIdsFilter.FilterOrder, 1, SyncPreconditionFilter.FilterOrder - 1);
     }
 
     private static string Repository()
