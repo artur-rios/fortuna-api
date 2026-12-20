@@ -185,7 +185,7 @@
   - `ReplicaState {serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh}`, where `toRefresh` is `List<String>`: ids a `refuse` answered that no `records` call has applied yet;
   - `OutboxEntry {sequence, replayId, method, route, query, body, upload, assignedIds, baseVersions, ifMatch, madeAt}`, where `upload` is `OutboxUpload {fileName, contentType, content(base64)}?`, `assignedIds` is `Map<String, String>`, `baseVersions` is `Map<String, int>`, and `ifMatch` is `int?`;
   - `ReplicaConflict {entry, id, refusedAt, status, code, message, dependsOn}`;
-  - `SettleHeaders {versions, purged, superseded}`, with `factory SettleHeaders.fromResponseHeaders(Headers)` (`Fortuna-Versions`, and `Fortuna-Superseded`, `{}` when absent) and `Map<String, Object?> toJson()`. `Fortuna-Versions` has two forms (contract §2). The list form fills `versions` and `purged`, and its `observed` ids (versions reported without the request having written the records, R35) are read through `GET /api/sync/records?ids=` and applied with the settlement: a version is never taken without its body. The range form, `{"range":{"after":"<cursor>","through":B}}`, leaves them empty and sets `SettleRange? range` (`{String after, int through}`). Before `settle`, the sender pages `GET /api/sync/changes?after=<cursor>` and stops at the first change whose `sequence` is greater than `through`, ignoring `rates`: each `upsert` goes into `versions` (`id` → `version`), each `purge` into `purged`. It also reads `GET /api/sync/records?ids=` for the server ids in `superseded` and for every assigned id the range doesn't name (the range holds only what the request changed) and puts each `upsert`'s version into `versions`, applying its body as for `observed`. It then clears `range`, so `toJson()` and the core only ever see the list form.
+  - `SettleHeaders {versions, purged, superseded, records}`, with `factory SettleHeaders.fromResponseHeaders(Headers)` (`Fortuna-Versions`, and `Fortuna-Superseded`, `{}` when absent) and `Map<String, Object?> toJson()`. `Fortuna-Versions` has two forms (contract §2). The list form fills `versions` and `purged`, and its `observed` ids (versions reported without the request having written the records, R35) are read through `GET /api/sync/records?ids=` **before** `settle` and passed to it as `records` (`[Change]`, in the settle body): a version is never taken without its body. `observed` is always present in the list form (`[]` when none). The range form, `{"range":{"after":"<cursor>","through":B}}`, leaves them empty and sets `SettleRange? range` (`{String after, int through}`). Before `settle`, the sender pages `GET /api/sync/changes?after=<cursor>` and stops at the first change whose `sequence` is greater than `through`, ignoring `rates`: each `upsert` goes into `versions` (`id` → `version`), each `purge` into `purged`. It also reads `GET /api/sync/records?ids=` for the server ids in `superseded` and for every assigned id the range doesn't name (the range holds only what the request changed) and puts each `upsert`'s version into `versions`, applying its body as for `observed`. It then clears `range`, so `toJson()` and the core only ever see the list form.
 - Create: `lib/features/local_copy/data/replica_repository.dart`.
 - Test: `test/features/local_copy/data/replica_repository_test.dart`, with `test/support/api_stub.dart`.
 
@@ -206,7 +206,7 @@
 
 - [ ] **Step 1: Write the failing tests.**
   - `GivenOutboxPage_WhenRead_ThenEntriesInOrderWithUploadAssignedIdsBaseVersionsAndIfMatch` (versions as `int`; a null `ifMatch` stays null).
-  - `GivenServerHeaders_WhenSettled_ThenBodyIsVersionsPurgedSuperseded`: `POST /api/replica/outbox/7/settle`, with the exact body.
+  - `GivenServerHeaders_WhenSettled_ThenBodyIsVersionsPurgedSupersededRecords`: `POST /api/replica/outbox/7/settle`, with the exact body.
   - `GivenNoSupersededHeader_WhenParsed_ThenEmptyMap`.
   - `GivenRefusal_WhenRefused_ThenStatusCodeMessageSentAndIdsReturned`: `{status: 412, code: 'changed-since', …}`.
   - `GivenPage_WhenChangesApplied_ThenBodyIsThePageVerbatim`. A rate `"5.1234"` stays a string.
@@ -252,7 +252,7 @@
   - `GivenNullIfMatch_WhenSent_ThenNoIfMatchHeader`.
   - `GivenBodyWithDecimalAndNull_WhenSent_ThenBodySentVerbatim`.
   - `GivenUploadEntry_WhenSent_ThenMultipartWithCapitalFileFieldNameTypeAndBytes`: the part is named `File`, not `file`.
-  - `GivenOkWithHeaders_WhenSent_ThenSettledWithVersionsPurgedSuperseded`.
+  - `GivenOkWithHeaders_WhenSent_ThenSettledWithVersionsPurgedSupersededRecords`.
   - `GivenReplayedAnswer_WhenSent_ThenSettledReplayed`.
   - `GivenEachRefusedStatus_WhenSent_ThenRefusedWithCodeAndApiMessage`, one test per status in `refusedStatuses`.
   - `GivenNoResponseTimeout503Or429_WhenSent_ThenStoppedUnreachable`.
