@@ -1,7 +1,7 @@
 # Fortuna local copies synced with the server — design
 
 **Date:** 2026-12-20
-**Status:** draft, for the owner's review
+**Status:** approved by the owner, 2026-12-20
 **Parent:** `2026-12-18-fortuna-billing-and-sync-design.md`, Project 3. That document's decisions stand: approach A
 (replay and change feed), server wins, a conflict list, file imports processed on the server. This one settles what
 it left to the builder (§6 there): the feed's mechanism, the outbox's storage, and how ids made offline are accepted.
@@ -38,6 +38,9 @@ The server copy stays the real one.
 
 ### 3.1 The change journal and record versions (server)
 
+- **Synced records** are the financial, classification, planning and attachment records a local copy holds, the
+  user's **profile** (display name and display currency, `PUT /api/me`; its journal resource is the profile) and the
+  exchange rates (below). Import jobs and imported records are not synced (§3.6).
 - A table **`sync_change`**: one row per synced record, `(owner, resource, public_id) → (sequence, kind)`, where
   kind is *upsert* or *purge*. Every write to a synced record replaces its row with a new sequence, in the **same
   transaction** as the write. Purge rows are the tombstones.
@@ -49,8 +52,12 @@ The server copy stays the real one.
   operation that commits several times journals each part as it commits. They are written by an EF Core `SaveChanges` interceptor that reads the tracked entries of synced entity types, so
   derived records, cascades, Pluggy synchronizations, server-side imports and the archive restore are covered without
   each command knowing. Bulk statements (`ExecuteUpdate`/`ExecuteDelete`: category reassignment, counterparty merge,
-  replace-mode restore, the subscription-end purge, erasure) bypass the tracker; each writes its journal rows
+  replace-mode restore, the subscription-end purge) bypass the tracker; each writes its journal rows
   explicitly, inside a transaction (category reassignment gets one), and an architecture test fails on a bulk statement against a synced table that doesn't.
+  The subscription-end purge and the replace-mode restore leave a tombstone for each record they remove. **Erasure**
+  removes the account's journal rows, its counter and its replay receipts with the rest of its data.
+- The journal is written only while **`FORTUNA_SYNC_ENABLED`** is on (§6). An instance that turns it on later needs
+  nothing more: a device starts its copy from the archive anyway (§3.6).
 - **Exchange rates** get the same table with no owner and their own instance-wide counter.
 - Tombstones are kept **180 days** (`FORTUNA_SYNC_TOMBSTONE_DAYS`). A cursor older than the oldest kept tombstone
   gets **410 Gone**: the device sends its pending changes, then takes a fresh copy (§3.6).
@@ -64,7 +71,7 @@ The server copy stays the real one.
   rate part. It returns the new cursor and `hasMore`.
 - The cursor is opaque to the device (it encodes the account and rate sequences).
 - **`GET /api/sync/records?ids=…`**: the current body and version of chosen records, or *purged* for ones that don't
-  exist. The device uses it to undo a refused change (§3.5).
+  exist; at most **500 ids** per call, more answers **400**. The device uses it to undo a refused change (§3.5).
 - Both need an active server subscription (or a grant, or payments disabled), as every hosted route does since
   Project 2. A 402 pauses sync; it is not a conflict.
 
@@ -78,7 +85,8 @@ The server copy stays the real one.
   implement the same role vocabulary, pinned by shared test fixtures.
 - The **core** fills that map for every write it executes (it assigns the ids, as today) and returns it with the
   response. fortuna-api uses the map's id for a role when it creates that record, and a new random id otherwise; an
-  id must be a well-formed GUID, not used by another account (else **409 `id-taken`**, which says nothing about the
+  id must be a well-formed GUID, not used by another account, nor by another resource of the same account (else
+  **409 `id-taken`**, which says nothing about the
   record that has it).
 - A create whose `id` already exists **in the same account and resource** is treated as already applied: it answers
   the existing record, unchanged.
@@ -98,8 +106,7 @@ The server copy stays the real one.
   different current version is refused with **412 `changed-since`**. Writes without `If-Match` behave as today (last
   writer wins).
 - Every replayed request carries **`Fortuna-Replay-Id`** (its outbox entry's id). The server keeps a **receipt** per
-  account and replay id (the status and the response headers and body), written in the write's own transaction and
-  kept **90 days**. A repeat answers the receipt, so a response lost on the way back never becomes a duplicate or a
+  account and replay id (the status and the response headers and body), kept **90 days**. A repeat answers the receipt, so a response lost on the way back never becomes a duplicate or a
   false conflict.
 - The receipt is written **right after** the write commits (the write may be several transactions, §2). For a crash
   between the two, the journal rows the write produced carry its replay id: a repeat that finds no receipt but finds
@@ -127,15 +134,22 @@ The server copy stays the real one.
   | unreachable, timeout, 5xx | Stop; retry with backoff (5 s doubling to 5 min). |
   | 401 | Stop until the same Heimdall subject signs in again. |
   | 402 | Stop; the billing notice shows (Project 2). |
-  | 400, 403, 404, 409, 412, 413, 422 | The entry moves to the **conflict list** with the server's message, and the device takes the server's current state of every record the entry touched or created (`/api/sync/records`). The replayer goes on with the next entry. |
+  | 400, 403, 404, 409, 412, 413, 422 | The entry moves to the **conflict list** with the server's message (see below), and the device takes the server's current state of every record the entry touched or created (`/api/sync/records`). The replayer goes on with the next entry. |
+
+- **A refused entry takes its dependants with it.** When an entry is refused, every later pending entry that
+  **names** a record the refused entry touched or created (its route or body contains that record's id) moves to the
+  conflict list too, unsent, with the reason "depends on a refused change"; this cascades transitively. Only then,
+  in the same core operation, does the core take in the server's state of those records: no pending entry touches
+  them any more, so a server change still never overwrites an unsent local one (§3.6).
 
 - The **conflict list** shows each refused change: what it was (in words, from the route and body), when it was made,
   and the server's reason. **Redo** sends it straight to the server, online only, against the server's current data:
   a new replay id, the same body and assigned-ids map, the current version as base. It doesn't go back through the
-  core, whose data was already reverted. On success the device takes the server's state of the records it touched; a
+  core, whose data was already reverted. On success the conflict leaves the list, and the records it touched arrive
+  through the next feed pull, which waits for an empty outbox (§3.6); nothing is applied directly. A
   second refusal keeps it in the list with the new reason. **Discard** removes it. Nothing leaves the list any other
   way. Conflicts are listed oldest first, because a later one may depend on an earlier one (a transaction in an
-  account whose creation was refused).
+  account whose creation was refused), so a dependent change is redone after the one it depends on.
 - FR-SE-20 (never replay an action interrupted by an authentication failure) is about actions on screen. The outbox
   is the designed exception: it resumes only after the **same** subject signs in again, and never sends one subject's
   changes under another's session.
@@ -149,9 +163,12 @@ The server copy stays the real one.
 - After the last page of a catch-up (`hasMore: false`), the core recomputes the statement offsets of every statement
   whose record or charges changed in it, so its totals equal the server's stored ones.
 - A superseded id is rewritten in every record that refers to it, then removed.
+- A profile entry is applied to the core's own profile, as the archive import does.
 - **Starting a local copy** uses Project 2's archive import into an empty core: the server reads its account cursor,
   then builds the archive, and the device imports it and pulls from that cursor. A record changed between the two
-  comes again through the feed, and applying it twice is harmless.
+  comes again through the feed, and applying it twice is harmless. In replica mode the core's import **skips the
+  import jobs and imported records**, which stay on the server; a transaction's reconciliation fields arrive as
+  plain fields of the transaction.
 
 ### 3.7 The device (fortuna-ui)
 
@@ -164,8 +181,12 @@ The server copy stays the real one.
 - **One data path in a local copy:** routes the core answers go to the core, whose writes fill the outbox. Routes it
   doesn't answer go to the server and need a connection: sign-in, billing, Open Finance, consents, users, rate
   synchronization, manual exchange rates (administrator-only on the server), import jobs, their review and
-  reconciliation. So do file imports (Excel, PDF; the core refuses them in a local copy as a backstop), the
-  personal-data import, and erasure. Offline, they show the existing "needs a connection" message.
+  reconciliation. So do file imports (Excel, PDF), the personal-data import, and erasure. Offline, they show the
+  existing "needs a connection" message.
+- **The core's backstop:** in a local copy the core refuses every route the app sends to the server — file imports,
+  import jobs, their retry and review, reconciliation, manual exchange rates, the personal-data import, erasure and
+  the local-account routes — with **409 `replica-server-only`**, doing no work. A replica operation called outside a
+  local copy answers **409 `not-a-replica`**.
 - **Opening the copy without a password:** the core gets a **device key** (32 random bytes, kept in the platform's
   secure store beside the session token) when the copy is made; the app opens the core with it. The key
   authenticates the app to the core; like free local mode's database, the file itself is not encrypted on disk.
@@ -185,8 +206,9 @@ The server copy stays the real one.
   save the whole copy as a personal-data archive and sign out, or cancel. Signing out **erases the copy** (and its
   device key); the next sign-in on that device downloads it again.
 - **The subscription ends** (Project 2's designer's call stands): a device with a local copy keeps it as its free local
-  data. Its pending changes stay applied locally, its outbox is dropped, and the user sets a local-account password
-  to go on in local mode.
+  data. Its pending changes stay applied locally. The app tells the user how many changes won't reach the server;
+  then the outbox and the conflict list are dropped, and the user sets a local-account password to go on in local
+  mode.
 
 ## 4. Approaches considered
 
@@ -237,15 +259,20 @@ The server copy stays the real one.
   the contract (`docs/openapi/fortuna.json`). The sync routes (`/api/sync/*`) are server-only, so the core build
   excludes them, and the core's replica operations are core-only exports.
 - Local copies are offered by instances that sign users in through Heimdall and run on PostgreSQL: the hosted one
-  and its development and homologation instances. `GET /api/server` says whether an instance offers them. A
-  self-hosted server stays server only, as the parent design's table has it.
+  and its development and homologation instances. An explicit setting, **`FORTUNA_SYNC_ENABLED`** (default
+  `false`), turns them on; the server refuses to start with it `true` unless it runs on PostgreSQL with Heimdall
+  sign-in and local accounts disabled. The owner turns it on for the hosted development, homologation and
+  production instances before release. `GET /api/server` reports it, and with it off the sync routes answer
+  **404** and no journal is written. A self-hosted server stays server only, as the parent design's table has it.
 - Builds on the machine stay within 6 CPUs and 8 GB; Android and WASM go through `ci-check`.
 
 ## 7. Left to the plans
 
 - The exact route vocabulary for the "what it was" line in the conflict list.
-- The table layouts, the interceptor's registration, and the receipt clean-up job (it runs with the existing daily
-  billing run).
+- The table layouts, the interceptor's registration, and the daily clean-up of tombstones and receipts. It runs every
+  day on an instance with `FORTUNA_SYNC_ENABLED` on, **whether or not payments are enabled** (the billing run itself
+  stops when payments are off): on its own schedule, or on the billing run's timer regardless of payments; the plan
+  decides which.
 - How the replica stores per-record versions (a column beside `body_json` is the likely choice).
 
 ## 8. Requirements changes this needs (Project 3's first step)
