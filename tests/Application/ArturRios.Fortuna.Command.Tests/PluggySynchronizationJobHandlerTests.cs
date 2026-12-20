@@ -7,6 +7,7 @@ using ArturRios.Fortuna.Shared.Ingestion;
 using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Util.Test.Attributes;
+using Microsoft.Extensions.Logging;
 
 namespace ArturRios.Fortuna.Command.Tests;
 
@@ -144,16 +145,36 @@ public sealed class PluggySynchronizationJobHandlerTests
     private static BillingOptions Payments(bool enabled) =>
         enabled ? new BillingOptions(true, 30, 7, new Uri("https://hermes.test/"), "key") : BillingOptions.Disabled;
 
+    [UnitFact]
+    public async Task GivenCompletionDeadlocksOnce_WhenExecuted_ThenItRunsOnceMoreAndAWarningIsLogged()
+    {
+        var store = new StubStore { DeadlocksFirst = 1 };
+        var logger = new RecordingLogger<PluggySynchronizationJobHandler>();
+        var handler = Handler(
+            store,
+            new StubGateway(new(PluggySynchronizationFetchOutcome.Succeeded, new PluggySynchronizationBatch([], []))),
+            logger: logger);
+
+        var result = await handler.ExecuteAsync(Payload(store.JobId), CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Equal(2, store.CompleteCalls);
+        Assert.Null(store.FailureReason);
+        Assert.Single(logger.Lines, line => line.Level == LogLevel.Warning);
+    }
+
     private static PluggySynchronizationJobHandler Handler(
         StubStore store,
         StubGateway gateway,
         BillingOptions? billing = null,
-        StubSubscriptionStore? subscriptions = null) => new(
+        StubSubscriptionStore? subscriptions = null,
+        RecordingLogger<PluggySynchronizationJobHandler>? logger = null) => new(
         store,
         gateway,
         new SynchronizationGate(billing ?? BillingOptions.Disabled, new StubBillingProfiles(),
             subscriptions ?? new StubSubscriptionStore()),
-        new FixedTimeProvider(Now));
+        new FixedTimeProvider(Now),
+        logger);
 
     private static string Payload(Guid jobId) => JsonSerializer.Serialize(
         new PluggySynchronizationJobPayload(jobId));
@@ -163,6 +184,8 @@ public sealed class PluggySynchronizationJobHandlerTests
         public ImportCompletionResult CompletionResult { get; init; } =
             ImportCompletionResult.Completed;
         public Exception? CompleteFailure { get; init; }
+        public int DeadlocksFirst { get; init; }
+        public int CompleteCalls { get; private set; }
         public const long OwnerId = 42;
 
         public Guid JobId { get; } = Guid.NewGuid();
@@ -186,6 +209,11 @@ public sealed class PluggySynchronizationJobHandlerTests
             DateTimeOffset completedAt,
             CancellationToken cancellationToken)
         {
+            if (++CompleteCalls <= DeadlocksFirst)
+            {
+                return Task.FromException<ImportCompletionResult>(new TestDeadlockException());
+            }
+
             if (CompleteFailure is not null)
             {
                 return Task.FromException<ImportCompletionResult>(CompleteFailure);

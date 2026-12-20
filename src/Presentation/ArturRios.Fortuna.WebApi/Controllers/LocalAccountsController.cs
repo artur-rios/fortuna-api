@@ -4,6 +4,7 @@ using ArturRios.Fortuna.Query.Input;
 using ArturRios.Fortuna.Query.Output;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Users;
+using ArturRios.Fortuna.WebApi.Sync;
 using ArturRios.Output;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -33,6 +34,7 @@ public sealed class LocalAccountsController(
 
     protected override IReadOnlyDictionary<string, int> StatusMap => Statuses;
 
+    [RetriedOnDeadlock]
     [HttpPost]
     [AllowAnonymous]
     [ProducesResponseType(typeof(DataOutput<CreateLocalAccountCommandOutput?>),
@@ -55,6 +57,7 @@ public sealed class LocalAccountsController(
         return await QueryAsync<GetLocalAccountStatusQuery, GetLocalAccountStatusQueryOutput>(new());
     }
 
+    [RetriedOnDeadlock]
     [HttpPost("authenticate")]
     [AllowAnonymous]
     [EnableRateLimiting(AuthController.AnonymousRateLimitPolicy)]
@@ -64,6 +67,7 @@ public sealed class LocalAccountsController(
         return await SendAsync<AuthenticateLocalAccountCommand, AuthenticateLocalAccountCommandOutput>(command);
     }
 
+    [RetriedOnDeadlock]
     [HttpPost("recover")]
     [AllowAnonymous]
     [EnableRateLimiting(AuthController.AnonymousRateLimitPolicy)]
@@ -73,6 +77,7 @@ public sealed class LocalAccountsController(
         return await SendAsync<RecoverLocalAccountCommand, RecoverLocalAccountCommandOutput>(command);
     }
 
+    [RetriedOnDeadlock]
     [HttpPost("recovery-codes/regenerate")]
     public async Task<ActionResult<DataOutput<RegenerateLocalAccountRecoveryCodesCommandOutput?>>> Regenerate(
         [FromBody] RegenerateLocalAccountRecoveryCodesCommand command)

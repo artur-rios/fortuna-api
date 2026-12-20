@@ -1,5 +1,6 @@
 using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Sync;
+using ArturRios.Fortuna.WebApi.Sync;
 using ArturRios.Mediator.Command;
 using ArturRios.Mediator.Query;
 using ArturRios.Output;
@@ -32,6 +33,12 @@ public abstract class FortunaController : Controller
         where TCommand : BaseCommand
         where TOutput : CommandOutput
     {
+        if (!RetriedOnDeadlock)
+        {
+            // A server-only command can call an outside service before it writes: it never runs twice.
+            return Respond(await Commands.ExecuteCommandAsync<TCommand, TOutput>(command), statusMap);
+        }
+
         // A deadlock aborts the command's transaction: it runs once more, in a fresh scope (each execution builds its
         // own), with what the first attempt recorded for the response forgotten.
         var sync = HttpContext.RequestServices.GetService<ISyncRequestAccessor>()?.Current;
@@ -50,6 +57,13 @@ public abstract class FortunaController : Controller
 
         return Respond(result, statusMap);
     }
+
+    /// <summary>
+    ///     Whether the action's route is one the core also answers (<see cref="RetriedOnDeadlockAttribute" /> on the
+    ///     action or its controller), whose command may run once more after a deadlock.
+    /// </summary>
+    private bool RetriedOnDeadlock =>
+        ControllerContext.ActionDescriptor?.EndpointMetadata.OfType<RetriedOnDeadlockAttribute>().Any() == true;
 
     protected async Task<ActionResult<DataOutput<TOutput?>>> QueryAsync<TQuery, TOutput>(
         TQuery query,

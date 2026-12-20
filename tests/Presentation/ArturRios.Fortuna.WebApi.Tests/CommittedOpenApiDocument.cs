@@ -144,7 +144,7 @@ internal static class CommittedOpenApiDocument
     public static bool DocumentsFile(string operation, int status, string mediaType) =>
         Content(operation, status).Any(media => media.Key == mediaType && IsBinary(media.Value));
 
-    private static string RepositoryRoot()
+    internal static string RepositoryRoot()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
         while (directory is not null &&

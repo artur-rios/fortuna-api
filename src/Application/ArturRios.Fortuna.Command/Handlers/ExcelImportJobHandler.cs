@@ -3,13 +3,15 @@ using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Output;
+using Microsoft.Extensions.Logging;
 
 namespace ArturRios.Fortuna.Command.Handlers;
 
 public sealed class ExcelImportJobHandler(
     IExcelImportStore imports,
     IExcelWorkbookParser parser,
-    TimeProvider timeProvider) : IBackgroundJobHandler
+    TimeProvider timeProvider,
+    ILogger<ExcelImportJobHandler>? logger = null) : IBackgroundJobHandler
 {
     public string JobType => ExcelImportJob.Type;
 
@@ -49,7 +51,8 @@ public sealed class ExcelImportJobHandler(
                     request.CreateMissingCategories,
                     parsed.Rows,
                     timeProvider.GetUtcNow(),
-                    cancellationToken));
+                    cancellationToken),
+                    logger);
             }
 
             return completion.Outcome switch

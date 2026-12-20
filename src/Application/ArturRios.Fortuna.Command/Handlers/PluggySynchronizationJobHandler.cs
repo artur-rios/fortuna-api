@@ -4,6 +4,7 @@ using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Output;
+using Microsoft.Extensions.Logging;
 
 namespace ArturRios.Fortuna.Command.Handlers;
 
@@ -11,7 +12,8 @@ public sealed class PluggySynchronizationJobHandler(
     IPluggySynchronizationStore synchronizations,
     IPluggySynchronizationGateway pluggy,
     SynchronizationGate gate,
-    TimeProvider timeProvider) : IBackgroundJobHandler
+    TimeProvider timeProvider,
+    ILogger<PluggySynchronizationJobHandler>? logger = null) : IBackgroundJobHandler
 {
     public string JobType => PluggySynchronizationJob.Type;
 
@@ -70,7 +72,8 @@ public sealed class PluggySynchronizationJobHandler(
                     request.ImportJobId,
                     result.Batch!,
                     timeProvider.GetUtcNow(),
-                    cancellationToken));
+                    cancellationToken),
+                    logger);
             }
 
             return completion.Outcome switch

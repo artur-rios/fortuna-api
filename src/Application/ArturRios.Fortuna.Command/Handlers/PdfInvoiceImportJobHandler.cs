@@ -3,13 +3,15 @@ using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Output;
+using Microsoft.Extensions.Logging;
 
 namespace ArturRios.Fortuna.Command.Handlers;
 
 public sealed class PdfInvoiceImportJobHandler(
     IPdfInvoiceImportStore imports,
     IPdfInvoiceParser parser,
-    TimeProvider timeProvider) : IBackgroundJobHandler
+    TimeProvider timeProvider,
+    ILogger<PdfInvoiceImportJobHandler>? logger = null) : IBackgroundJobHandler
 {
     public string JobType => PdfInvoiceImportJob.Type;
 
@@ -47,7 +49,8 @@ public sealed class PdfInvoiceImportJobHandler(
                     request.CreditCardId,
                     parsed.Invoice,
                     timeProvider.GetUtcNow(),
-                    cancellationToken));
+                    cancellationToken),
+                    logger);
             }
 
             return completion.Outcome switch

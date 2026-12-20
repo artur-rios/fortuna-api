@@ -4,6 +4,8 @@ using System.Net.Http.Json;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
 using System.Text.Json;
+using ArturRios.Fortuna.Command.Input;
+using ArturRios.Fortuna.Command.Output;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Accounts;
@@ -20,6 +22,9 @@ using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Security;
 using ArturRios.Fortuna.Shared.Transactions;
 using ArturRios.Fortuna.WebApi.Tests.Billing;
+using ArturRios.Mediator.Command;
+using ArturRios.Mediator.Command.Interfaces;
+using ArturRios.Output;
 using ArturRios.Util.Test.Attributes;
 using ClosedXML.Excel;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -134,6 +139,43 @@ public sealed class SyncJobLockTests : IAsyncLifetime
         var counterparty = await context.Counterparties.SingleAsync();
         var change = await context.SyncChanges.SingleAsync(item => item.Resource == "counterparties");
         Assert.Equal(counterparty.PublicId, change.PublicId);
+    }
+
+    [FunctionalTheory]
+    [InlineData("connection")]
+    [InlineData("cancellation")]
+    public async Task GivenServerOnlyCommandDeadlocks_WhenSent_ThenItRunsExactlyOnce(string command)
+    {
+        // A server-only command can call an outside service before it writes (a Pluggy item, the billing
+        // provider): a second run would repeat that call, so a deadlock there answers the failure instead.
+        await using var factory = SyncTestHost.Start(database, payments: command == "cancellation", configure: services =>
+        {
+            services.AddSingleton<IHeimdallPersonGateway>(new NoEmailGateway());
+            if (command == "connection")
+            {
+                DeadlockingHandler<CreateConnectionCommand, CreateConnectionCommandOutput>.Replace(services, calls);
+            }
+            else
+            {
+                DeadlockingHandler<CancelSubscriptionCommand, CancelSubscriptionCommandOutput>.Replace(services, calls);
+            }
+        });
+        using var client = GateSupport.Signed(factory, Guid.NewGuid());
+
+        try
+        {
+            using var response = command == "connection"
+                ? await client.PostAsJsonAsync("/api/connections",
+                    new { dataSource = "pluggy", externalReference = Guid.NewGuid().ToString() })
+                : await client.PostAsync("/api/subscription/cancellation", null);
+            Assert.False(response.IsSuccessStatusCode);
+        }
+        catch (DbUpdateException)
+        {
+            // The test server may hand the handler's exception to the client.
+        }
+
+        Assert.Equal(1, calls.Value);
     }
 
     private WebApplicationFactory<Program> Start(string job, Action<IServiceCollection>? configure = null) =>
@@ -362,6 +404,25 @@ public sealed class SyncJobLockTests : IAsyncLifetime
 
                 throw;
             }
+        }
+    }
+
+    /// <summary>A command's handler that counts its runs and deadlocks on every one.</summary>
+    private sealed class DeadlockingHandler<TCommand, TOutput>(CallCount count) : ICommandHandlerAsync<TCommand, TOutput>
+        where TCommand : BaseCommand
+        where TOutput : CommandOutput
+    {
+        public static void Replace(IServiceCollection services, CallCount count)
+        {
+            services.RemoveAll<ICommandHandlerAsync<TCommand, TOutput>>();
+            services.AddScoped<ICommandHandlerAsync<TCommand, TOutput>>(_ => new DeadlockingHandler<TCommand, TOutput>(count));
+        }
+
+        public Task<DataOutput<TOutput?>> HandleAsync(TCommand command, CancellationToken cancellationToken = default)
+        {
+            count.Increment();
+
+            throw new DbUpdateException("deadlock", new PostgresException("deadlock detected", "ERROR", "ERROR", "40P01"));
         }
     }
 

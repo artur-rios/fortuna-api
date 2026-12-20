@@ -13,7 +13,11 @@ public sealed record SyncExpectation(Guid PublicId, long BaseVersion);
 public sealed class SyncRequest
 {
     private readonly Dictionary<Guid, long> versions = [];
-    private readonly List<Guid> purged = [];
+
+    // Each removed record with when it was removed: a save can record thousands (a cascade), so each check is O(1);
+    // the order is rebuilt once, when the response reads it.
+    private readonly Dictionary<Guid, long> purged = [];
+    private long removals;
 
     /// <summary>The acting profile's public id.</summary>
     public Guid? AccountId { get; set; }
@@ -29,7 +33,8 @@ public sealed class SyncRequest
     public IReadOnlyDictionary<Guid, long> Versions => versions;
 
     /// <summary>The records the writes removed, in the order they were removed.</summary>
-    public IReadOnlyCollection<Guid> Purged => purged;
+    public IReadOnlyCollection<Guid> Purged =>
+        purged.OrderBy(removal => removal.Value).Select(removal => removal.Key).ToArray();
 
     /// <summary>
     ///     Starts another attempt of the work (a deadlock retry): the aborted attempt's writes were rolled back, so
@@ -47,10 +52,7 @@ public sealed class SyncRequest
         if (kind == SyncChangeKind.Purge)
         {
             versions.Remove(publicId);
-            if (!purged.Contains(publicId))
-            {
-                purged.Add(publicId);
-            }
+            purged.TryAdd(publicId, removals++);
 
             return;
         }

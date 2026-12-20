@@ -8,6 +8,7 @@ using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.WebApi.Filters;
 using ArturRios.Fortuna.WebApi.OpenApi;
 using ArturRios.Fortuna.WebApi.Requests;
+using ArturRios.Fortuna.WebApi.Sync;
 using ArturRios.Output;
 using ArturRios.Util.WebApi.Security.Attributes;
 using Microsoft.AspNetCore.Mvc;
@@ -78,6 +79,7 @@ public sealed class MeController(UploadLimits uploadLimits) : FortunaController
             EraseUserCommandOutput>(command);
     }
 
+    [RetriedOnDeadlock]
     [HttpPost("data-export")]
     [RoleRequirement((int)HeimdallRoles.User, (int)HeimdallRoles.SystemAdmin)]
     [ProducesResponseType(typeof(DataOutput<RequestPersonalDataExportCommandOutput?>),
@@ -127,6 +129,7 @@ public sealed class MeController(UploadLimits uploadLimits) : FortunaController
     ///     account that holds records, <c>replace</c> removes them first. Answers a job handle; the restore runs in the
     ///     background, all or nothing.
     /// </summary>
+    [RetriedOnDeadlock]
     [HttpPost("data-import")]
     [Consumes("multipart/form-data")]
     [UploadLimit(UploadKind.ArchiveImport)]

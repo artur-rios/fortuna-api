@@ -99,7 +99,7 @@ public sealed class AttachDocumentCommandHandlerTests
         var metadata = new StubMetadataStore { DeadlockOnCreate = true };
         var storage = new StubAttachmentStore();
 
-        await Assert.ThrowsAsync<DeadlockException>(() => Handler(metadata, storage).HandleAsync(Command()));
+        await Assert.ThrowsAsync<TestDeadlockException>(() => Handler(metadata, storage).HandleAsync(Command()));
 
         Assert.NotNull(storage.WrittenKey);
         Assert.Equal(storage.WrittenKey, storage.DeletedKey);
@@ -193,7 +193,7 @@ public sealed class AttachDocumentCommandHandlerTests
 
             if (DeadlockOnCreate)
             {
-                throw new DeadlockException();
+                throw new TestDeadlockException();
             }
 
             var snapshot = Outcome == AttachmentMetadataOutcome.Succeeded
@@ -268,10 +268,5 @@ public sealed class AttachDocumentCommandHandlerTests
     private sealed class FixedTimeProvider : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => Now;
-    }
-
-    private sealed class DeadlockException() : System.Data.Common.DbException("deadlock detected")
-    {
-        public override string SqlState => "40P01";
     }
 }
