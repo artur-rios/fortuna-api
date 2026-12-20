@@ -53,7 +53,7 @@ specific to this document.
 | **Admits the server** | Said of a subscription whose state lets its user read and write their data on a hosted instance that takes payments (§4.13.2). |
 | **Drill-down key** | The value an aggregated bucket carries so a caller can request the finer breakdown behind it. |
 | **Local copy** | A copy of a user's data kept by the native core on a device and synced with the server, whose copy stays the real one (§3.16). |
-| **Synced record** | A record a local copy holds and the change journal tracks: the financial, classification, planning and attachment records the personal-data archive restores (FR-EX-19), and the instance's exchange rates. |
+| **Synced record** | A record a local copy holds and the change journal tracks: the financial, classification, planning and attachment records the personal-data archive restores (FR-EX-19), the user's profile (display name and display currency), and the instance's exchange rates. |
 | **Change journal** | The server's one row per synced record, with the sequence of its last change (§4.14). |
 | **Version** | A synced record's current sequence in the change journal. |
 | **Cursor** | An opaque position in an account's change journal and the exchange rates', after which the change feed answers. |
@@ -496,23 +496,24 @@ A subscriber, or a user granted a plan, may keep a **local copy** of their data 
 device, use it offline, and have it synced with the server, whose copy stays the real one (BR-58). The core
 records each write made in a local copy in an **outbox**, which the client replays against the server; the
 server keeps a **change journal**, from which the client takes in every change made elsewhere. Import jobs,
-imported records and reconciliation stay on the server. The device's side — its mode, the sync loop and the
+imported records and reconciliation stay on the server; a transaction's reconciliation fields travel as
+plain fields of the transaction. The device's side — its mode, the sync loop and the
 conflict list on screen — is specified in fortuna-ui's requirements. The journal is in §4.14, the routes and
 headers in §5.12 and the core's replica operations in §5.13.
 
 | ID | Requirement |
 | --- | --- |
-| FR-SY-01 | The system shall keep a change journal holding one row per synced record of an account — its resource, public identifier, sequence, kind (*upsert* or *purge*) and the replay identifier of the request that last changed it (FR-SY-16) — and shall replace a record's row with one under a new sequence in the same transaction as every write to that record; a purge row is the record's tombstone |
+| FR-SY-01 | While local copies are enabled (FR-SY-19), the system shall keep a change journal holding one row per synced record of an account — its resource, public identifier, sequence, kind (*upsert* or *purge*) and the replay identifier of the request that last changed it (FR-SY-16) — and shall replace a record's row with one under a new sequence in the same transaction as every write to that record; a purge row is the record's tombstone |
 | FR-SY-02 | The system shall take an account's sequences from a counter of that account updated inside the write's transaction, so that one account's writes commit in sequence order and a change committed in the same instant as another is never missed by a cursor; writes of different accounts shall not wait on each other |
 | FR-SY-03 | A synced record's version shall be its current sequence in the journal; the business tables shall carry no version of their own |
 | FR-SY-04 | The system shall journal every write to a synced record, whoever makes it: derived records and cascades, Pluggy synchronizations, imports processed on the server, the archive import (FR-EX-16), background jobs, and bulk statements such as category reassignment, counterparty merging, replace-mode restore and the deletion of FR-BL-16; an operation that commits several times shall journal each part in the transaction it commits in (IR-31) |
 | FR-SY-05 | The system shall journal exchange rates as instance data: rows with no owner, sequenced by an instance-wide counter of their own |
 | FR-SY-06 | The system shall answer the acting user's change feed after a cursor: the account's journal rows after it, in sequence order, at most the requested limit (500 by default, at most 1 000), each with its resource, public identifier, version and kind and, for an upsert, the record's current body in the personal-data archive's record format, a purge carrying none; then the exchange rates changed after the cursor's rate part; with the new cursor and whether more remain |
 | FR-SY-07 | A cursor shall be opaque to the client and encode the account's and the exchange rates' sequences; a cursor that is not one of the acting user's shall be refused as invalid input |
-| FR-SY-08 | The system shall answer, for chosen public identifiers, each record's current body and version, or *purged* for an identifier the account holds no record under, another user's included (FR-ID-08) |
+| FR-SY-08 | The system shall answer, for chosen public identifiers, each record's current body and version, or *purged* for an identifier the account holds no record under, another user's included (FR-ID-08); it shall take at most 500 identifiers per call and refuse more as invalid input |
 | FR-SY-09 | The system shall keep a tombstone for the configured number of days (180 by default) and then remove it; a cursor older than the tombstones kept — one that a removed tombstone came after — shall be answered `410 Gone`, and the client then sends its pending changes and takes a fresh copy (FR-SY-21) |
 | FR-SY-10 | The system shall accept on every write, from any client, a `Fortuna-Assigned-Ids` header: a JSON map from a role to a public identifier for the records the write creates — `id` for the main record, and `outbound`, `inbound`, `transfer`, `charge:{n}`, `statement:{cardId}:{closingDate}`, `occurrence:{ruleId}:{date}`, `counterparty:{normalizedName}`, `tag:{normalizedName}`, `category:{normalizedPath}`, `category:transfers`, `movement` and `transaction` for derived records — and create each record under its role's identifier, or under a new random one when the map names none. The hosted API and the native core shall implement the same roles, pinned by shared test fixtures |
-| FR-SY-11 | The system shall refuse an assigned identifier that is not a well-formed GUID as invalid input, and one another account uses with `409 Conflict`, code `id-taken`, saying nothing about the record that has it |
+| FR-SY-11 | The system shall refuse an assigned identifier that is not a well-formed GUID as invalid input, and one another account uses, or another resource of the same account uses, with `409 Conflict`, code `id-taken`, saying nothing about the record that has it |
 | FR-SY-12 | The system shall treat a create whose `id` already names a record of the same account and resource as already applied, answering the existing record unchanged |
 | FR-SY-13 | When a write finds an existing record by natural key instead of creating its role's record — a statement by card and closing date; a counterparty, tag or category by normalized name; the "Transfers" category; a recurring occurrence by rule and date — the system shall use the existing record and report the assigned identifier and the existing record's in a `Fortuna-Superseded` header (`{deviceId: serverId}`) |
 | FR-SY-14 | The system shall answer every write with a `Fortuna-Versions` header: the new version of each record it changed and the identifiers it purged. An assigned identifier the write neither created a record under nor superseded is *dropped* |
@@ -520,22 +521,22 @@ headers in §5.12 and the core's replica operations in §5.13.
 | FR-SY-16 | The system shall keep, for a write carrying a `Fortuna-Replay-Id` header, a receipt per account and replay identifier — the status, the response headers and the body — written right after the write commits and kept the configured number of days (90 by default); a repeat of that replay identifier shall be answered from the receipt and applied no second time |
 | FR-SY-17 | A repeat that finds no receipt but finds its target's journal row carrying its replay identifier shall be answered as applied, with the current versions |
 | FR-SY-18 | The system shall apply a replayed write by its own rules and data, converting a foreign-currency amount at its own rate; that result is the server's (BR-58), reaches the device through the feed and is not a refusal |
-| FR-SY-19 | The system shall offer local copies only when it signs users in through Heimdall and runs on PostgreSQL, shall say whether it does in `GET /api/server` (FR-BL-02), and shall answer the sync routes `404 Not Found` when it does not |
+| FR-SY-19 | The system shall offer local copies only while its configuration enables them (`FORTUNA_SYNC_ENABLED`, off by default), and shall refuse to start with them enabled unless it runs on PostgreSQL with Heimdall sign-in and local accounts disabled; it shall say whether they are enabled in `GET /api/server` (FR-BL-02), and while they are not it shall answer the sync routes `404 Not Found` and write no change journal |
 | FR-SY-20 | With payments enabled, the sync routes shall need the user's subscription to admit the server, as every route on the user's financial data does (FR-BL-11): otherwise `402 Payment Required`, code `subscription-required`. A grant admits the server; without payments nothing is gated |
 | FR-SY-21 | The system shall read the account's cursor before it builds a personal-data archive (FR-EX-09) and report that cursor with the finished archive, so that a local copy started from the archive takes in through the feed every change made after that read |
 | FR-SY-22 | The system shall remove, once a day, the tombstones and replay receipts older than their retention (IR-32); an account's erasure (FR-RL-12) shall remove its journal rows, counter and receipts with it, while the deletion of FR-BL-16 and a replace-mode archive import leave a tombstone for each record they remove |
-| FR-SY-23 | The native core shall hold a local copy only once started as one, and keep then a replica marker with the server's address, the Heimdall subject the copy was made for and the cursor, which it reports, so that the client replays the outbox only under that subject's session (BR-60) |
+| FR-SY-23 | The native core shall hold a local copy only once started as one, and keep then a replica marker with the server's address, the Heimdall subject the copy was made for and the cursor, which it reports, so that the client replays the outbox only under that subject's session (BR-60); a replica operation (§5.13) other than starting a copy shall answer `409 Conflict`, code `not-a-replica`, outside a local copy |
 | FR-SY-24 | The native core shall take, when a local copy is started, a device key of 32 random bytes, which the client keeps in the platform's secure store beside the session token, keep only its hash, and open a session on the copy with that key and no password. The key authenticates the client to the core; the database file is not encrypted on disk, as in free local mode |
 | FR-SY-25 | The native core shall fill the assigned-identifier map (FR-SY-10) for every write it executes, with the identifiers it assigned, derived records' included, and return it with the response |
 | FR-SY-26 | In a local copy, the native core shall record each successful write in its outbox in the same transaction as the write — sequence, replay identifier, method, route, query, body (an upload with its bytes, file name and content type), the assigned-identifier map and the base version of each record the write targets — so that a write and its entry commit together or not at all; reads, exports, reports and refused writes shall add no entry |
 | FR-SY-27 | The native core shall keep, for each record of a local copy, the version the server last delivered or returned for it, and take an outbox entry's base versions from them |
-| FR-SY-28 | The native core shall refuse in a local copy, doing no work and adding no outbox entry, the file imports (Excel, PDF), recording a manual exchange rate, and the local-account routes; the first two run on the server |
+| FR-SY-28 | The native core shall refuse in a local copy, with `409 Conflict`, code `replica-server-only`, doing no work and adding no outbox entry, every route the client sends to the server instead: the file imports (Excel, PDF), the import jobs, their retry and review, reconciliation, recording a manual exchange rate, the personal-data import, erasure, and the local-account routes |
 | FR-SY-29 | The native core shall give the client its pending outbox entries in order, and settle an entry the server accepted: store the versions the server returned, rewrite each superseded identifier in every record that refers to it and then remove the device's record, and remove each dropped record |
-| FR-SY-30 | The native core shall move an entry the server refused to a conflict list, with the server's status and message, taking in with it the server's current state of every record the entry touched or created (FR-SY-08); it shall list conflicts oldest first, record the new reason of a conflict redone and refused again, and remove a conflict only when the client reports it redone or the user discards it |
-| FR-SY-31 | The native core shall apply a page of feed entries verbatim — an upsert by public identifier keeping the server's timestamps, lifecycle state and server-owned fields through the archive's record mapping, or a purge — running no business rule, adding no outbox entry, and storing each record's version and the new cursor; it shall refuse a page with `409 Conflict`, code `outbox-not-empty`, while any outbox entry is pending |
+| FR-SY-30 | The native core shall move an entry the server refused to a conflict list, with the server's status and message, and with it, unsent, every later pending entry whose route or body names a record a moved entry touched or created, transitively, with the reason "depends on a refused change"; only then, in the same operation, shall it take in the server's current state of the records the refused entry touched or created (FR-SY-08), which no pending entry then touches. It shall list conflicts oldest first, so a dependent change is redone after the one it depends on, record the new reason of a conflict redone and refused again, and remove a conflict only when the client reports it redone — its records then arrive through the feed, never applied directly — or the user discards it |
+| FR-SY-31 | The native core shall apply a page of feed entries verbatim — an upsert by public identifier keeping the server's timestamps, lifecycle state and server-owned fields through the archive's record mapping, or a purge — applying a profile entry to the core's own profile as the archive import does, running no business rule, adding no outbox entry, and storing each record's version and the new cursor; it shall refuse a page with `409 Conflict`, code `outbox-not-empty`, while any outbox entry is pending |
 | FR-SY-32 | After the last page of a catch-up, the native core shall recompute the statement offsets of every statement whose record or charges changed in it, so that its totals equal the server's stored ones; applying an entry twice shall leave the copy as applying it once |
-| FR-SY-33 | The native core shall start a local copy only in an empty database, by importing the archive of FR-SY-21 (FR-EX-16, natively) and recording the cursor reported with it |
-| FR-SY-34 | The native core shall, on the client's request, either end a local copy keeping its data — its pending changes stay applied, its outbox is dropped, and it becomes free local data that a local account then opens — or erase the copy and its device key |
+| FR-SY-33 | The native core shall start a local copy only in an empty database, by importing the archive of FR-SY-21 (FR-EX-16, natively) in replica mode, which skips the import jobs and imported records, and recording the cursor reported with it |
+| FR-SY-34 | The native core shall, on the client's request, either end a local copy keeping its data — its pending changes stay applied, its outbox and conflict list are dropped once the client has told the user how many changes will not reach the server, and it becomes free local data that a local account then opens — or erase the copy and its device key |
 
 ---
 
@@ -967,7 +968,7 @@ The native core keeps a local copy's state in its own schema (IR-26):
 | Conflict field | Description |
 | --- | --- |
 | The entry | The refused outbox entry's replay identifier, request, assigned identifiers and creation time. |
-| Status / Reason | The server's status and message; replaced when a redo is refused again (FR-SY-30). |
+| Status / Reason | The server's status and message, or "depends on a refused change" for an entry moved with one; replaced when a redo is refused again (FR-SY-30). |
 | RefusedAt | When the server refused it. |
 
 ---
@@ -1205,8 +1206,8 @@ beside the message, so a client tells them apart without reading the text.
 | `Fortuna-Versions` | Response, on every write | The new version of each record changed, and the identifiers purged | FR-SY-14 |
 | `Fortuna-Superseded` | Response, on a write that matched a natural key | `{deviceId: serverId}` for each assigned identifier the server replaced with an existing record's | FR-SY-13 |
 
-The sync routes are server-only: the native core generates neither, and an instance that does not offer
-local copies answers them `404 Not Found` (FR-SY-19). The headers are part of the contract published in
+The sync routes are server-only: the native core generates neither, and an instance whose
+`FORTUNA_SYNC_ENABLED` is off answers them `404 Not Found` (FR-SY-19). The headers are part of the contract published in
 `docs/openapi/fortuna.json`; a client in server-only mode sends none of them, and its writes behave as
 before. The refusals `409 id-taken` and `412 changed-since` carry their code in the failure envelope's
 `data.code`.
@@ -1214,8 +1215,9 @@ before. The refusals `409 id-taken` and `412 changed-since` carry their code in 
 ### 5.13 Native Replica Operations
 
 These are core-only exports (§5): a client calls them to keep a local copy, and they have no HTTP route.
-Their symbols and request shapes are the plans' to name. Every one but *Start* and *Open* is refused
-outside a local copy.
+Their symbols and request shapes are the plans' to name. Every one but *Start* answers `409 Conflict`,
+code `not-a-replica`, outside a local copy (FR-SY-23); in a local copy, the routes the client sends to the
+server answer `409 Conflict`, code `replica-server-only` (FR-SY-28).
 
 | Operation | Description | Requirement |
 | --- | --- | --- |
@@ -1224,10 +1226,10 @@ outside a local copy.
 | Read the replica | Whether the database holds a local copy, and its server, subject and cursor | FR-SY-23 |
 | Read the outbox | The pending entries, in order | FR-SY-26, FR-SY-29 |
 | Settle an entry | Store the server's versions, rewrite superseded identifiers, remove dropped records | FR-SY-27, FR-SY-29 |
-| Refuse an entry | Move it to the conflict list with the server's reason, taking in the server's records | FR-SY-30 |
-| List, update and remove conflicts | Oldest first; a new reason; removed when redone or discarded | FR-SY-30 |
+| Refuse an entry | Move it, and the later entries that depend on it, to the conflict list, then take in the server's records | FR-SY-30 |
+| List, update and remove conflicts | Oldest first; a new reason; removed when redone, its records then arriving through the feed, or discarded | FR-SY-30 |
 | Apply feed entries | A page applied verbatim, refused while the outbox is not empty; offsets recomputed after the last page | FR-SY-31, FR-SY-32 |
-| End a local copy | Keep the data as free local data and drop the outbox | FR-SY-34 |
+| End a local copy | Keep the data as free local data and drop the outbox and the conflict list | FR-SY-34 |
 | Erase a local copy | Remove the copy and its device key | FR-SY-34 |
 
 ---
@@ -1317,7 +1319,7 @@ financial data. Granting a plan (UC-90) reads and changes only the user's subscr
 With payments enabled, the rows on an owner's financial data are further subject to their subscription
 admitting the server (FR-BL-11), and Open Finance to their plan (FR-BL-12, FR-BL-13).
 
-The sync routes serve only the signed-in owner's own account, on an instance that offers local copies
+The sync routes serve only the signed-in owner's own account, on an instance with local copies enabled
 (FR-SY-19): the change feed, a record read by id and a replay never name another user's record, and an
 identifier another account uses is refused without saying whose it is (FR-SY-08, FR-SY-11).
 

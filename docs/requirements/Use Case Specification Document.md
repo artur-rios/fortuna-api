@@ -3187,7 +3187,7 @@ account's changes commit in sequence order (FR-SY-02).
 | ID | Condition | Outcome |
 | --- | --- | --- |
 | AF-01 | The account holds no record under an identifier, another user's record included | That identifier is answered *purged*, and the device removes its record |
-| AF-02 | An identifier is not a well-formed GUID | `400 Bad Request` |
+| AF-02 | An identifier is not a well-formed GUID, or the call names more than 500 | `400 Bad Request` |
 | AF-03 | With payments enabled, the subscription does not admit the server | `402 Payment Required`, code `subscription-required` |
 | AF-04 | The instance does not offer local copies | `404 Not Found` |
 
@@ -3225,7 +3225,7 @@ account's changes commit in sequence order (FR-SY-02).
 | AF-02 | No receipt, but the target's journal row carries the replay identifier (the process stopped between the write and its receipt) | Answered as applied, with the current versions |
 | AF-03 | The target's current version differs from `If-Match` | `412 Precondition Failed`, code `changed-since`; nothing changes |
 | AF-04 | A create's `id` already names a record of the same account and resource | Treated as already applied: the existing record is answered, unchanged |
-| AF-05 | An assigned identifier is used by another account | `409 Conflict`, code `id-taken`, saying nothing about the record that has it; nothing changes |
+| AF-05 | An assigned identifier is used by another account, or by another resource of the same account | `409 Conflict`, code `id-taken`, saying nothing about the record that has it; nothing changes |
 | AF-06 | An assigned identifier is not a well-formed GUID | `400 Bad Request`, naming the header |
 | AF-07 | The write finds a statement, counterparty, tag, category, the "Transfers" category or a recurring occurrence by its natural key | The existing record is used; `Fortuna-Superseded` maps the device's identifier to it, and the device rewrites its references |
 | AF-08 | An assigned identifier is neither created under nor superseded | It is dropped; the device removes its record, and the server's own arrives through the feed |
@@ -3259,8 +3259,9 @@ server and their results arrive through the feed (UC-59, UC-60).
 5. The client starts a local copy in the core (§5.13 of the System Requirements) with the server's
    address, the owner's Heimdall subject and a new device key, which it keeps in the platform's secure
    store.
-6. The core imports the archive into its empty database (UC-92, natively), and records the replica marker,
-   the device key's hash and the cursor.
+6. The core imports the archive into its empty database (UC-92, natively) in replica mode, skipping the
+   import jobs and imported records, which stay on the server, and records the replica marker, the device
+   key's hash and the cursor.
 7. The client reads the feed from that cursor (UC-93) and applies it (UC-97).
 
 **Alternative Flows**
@@ -3289,8 +3290,9 @@ server and their results arrive through the feed (UC-59, UC-60).
 
 1. The client passes a page read through UC-93 to the core's *Apply feed entries* operation.
 2. The core applies each entry verbatim: an upsert by public identifier, keeping the server's timestamps,
-   lifecycle state and server-owned fields through the archive's record mapping, or a purge. It runs no
-   business rule and adds no outbox entry.
+   lifecycle state and server-owned fields through the archive's record mapping, or a purge; a profile
+   entry is applied to the core's own profile, as the archive import does. It runs no business rule and
+   adds no outbox entry.
 3. The core stores each record's version and the new cursor, in the same transaction.
 4. After the page with `hasMore` false, the core recomputes the statement offsets of every statement whose
    record or charges changed in the catch-up, so its totals equal the server's.
@@ -3302,7 +3304,7 @@ server and their results arrive through the feed (UC-59, UC-60).
 | AF-01 | The outbox holds a pending entry | `409 Conflict`, code `outbox-not-empty`; nothing is applied, and the client sends the outbox first (UC-95) |
 | AF-02 | An entry is already applied | Applying it again leaves the copy as it was |
 | AF-03 | The page carries exchange rates | They are applied as instance data |
-| AF-04 | The core does not hold a local copy | Refused; nothing is applied |
+| AF-04 | The core does not hold a local copy | `409 Conflict`, code `not-a-replica`; nothing is applied |
 
 ### UC-98: Record and Settle a Local Copy's Changes
 
@@ -3335,15 +3337,15 @@ server and their results arrive through the feed (UC-59, UC-60).
 | --- | --- | --- |
 | AF-01 | The core refuses the write | No entry is recorded |
 | AF-02 | A read, an export or a report | No entry is recorded |
-| AF-03 | An Excel or PDF import, a manual exchange rate, or a local-account route | Refused by the core, doing no work; file imports and manual rates are sent to the server |
-| AF-04 | The server refuses the entry (`400`, `403`, `404`, `409`, `412`, `413`, `422`) | The client reads the records it touched or created (UC-94) and moves the entry to the conflict list with the server's status and message; the core takes in those records verbatim; the client goes on with the next entry |
+| AF-03 | A route the client sends to the server: an Excel or PDF import, import jobs, their retry and review, reconciliation, a manual exchange rate, the personal-data import, erasure, or a local-account route | `409 Conflict`, code `replica-server-only`, doing no work; no entry is recorded |
+| AF-04 | The server refuses the entry (`400`, `403`, `404`, `409`, `412`, `413`, `422`) | The client reads the records it touched or created (UC-94) and refuses the entry in the core: the core moves it to the conflict list with the server's status and message, and with it, unsent, every later pending entry whose route or body names one of those records, transitively, with the reason "depends on a refused change"; only then does it take in the records verbatim. The client goes on with the next pending entry |
 | AF-05 | The server cannot be reached, times out or answers `5xx` | The entry stays pending; the client retries later |
 | AF-06 | The server answers `401` or `402` | The entry stays pending until the same subject signs in again, or the subscription admits the server |
-| AF-07 | The owner redoes a conflict and the server accepts it | The client takes in the server's state of the records it touched and the core removes the conflict |
+| AF-07 | The owner redoes a conflict and the server accepts it | The core removes the conflict; the records it touched arrive through the next feed pull (UC-97), never applied directly |
 | AF-08 | The owner redoes a conflict and the server refuses it again | The conflict stays, with the new reason |
 | AF-09 | The owner discards a conflict | The core removes it |
 
-Conflicts are listed oldest first, because a later one may depend on an earlier one. Redoing one sends it
+Conflicts are listed oldest first, so a dependent change is redone after the one it depends on. Redoing one sends it
 straight to the server with a new replay identifier, the same body and assigned identifiers, and the
 current version as its base; it does not go back through the core. The conflict list on screen is
 fortuna-ui's.
@@ -3373,7 +3375,7 @@ fortuna-ui's.
 | --- | --- | --- |
 | AF-01 | Conflicts remain when turning the copy off | The owner discards them or keeps the copy |
 | AF-02 | The owner signs out | The copy and its device key are erased as in step 3; the next sign-in on the device downloads it again (UC-96). When changes are pending, the client first says how many, and the owner sends them, saves the whole copy as a personal-data archive and signs out, or cancels |
-| AF-03 | The subscription has ended | The client asks the core to end the copy keeping its data: the pending changes stay applied, the outbox is dropped, and the owner sets a local-account password to go on in local mode |
+| AF-03 | The subscription has ended | The client tells the owner how many changes will not reach the server, then asks the core to end the copy keeping its data: the pending changes stay applied, the outbox and the conflict list are dropped, and the owner sets a local-account password to go on in local mode |
 
 ---
 
