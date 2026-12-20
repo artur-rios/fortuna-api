@@ -1876,6 +1876,16 @@ mod tests {
             )
             .unwrap();
         let imported_id = Uuid::new_v4();
+        let import_job_id = Uuid::new_v4();
+        // The import job the record came from: an archive names only records it holds.
+        connection
+            .execute(
+                "INSERT INTO native_operation_job(public_id, user_id, kind, status, progress,
+                     request_json, created_at, updated_at)
+                 VALUES (?1, ?2, '/api/imports/excel', 3, 100, '{}', ?3, ?3)",
+                params![import_job_id.to_string(), user_id, "2026-09-10T01:00:00Z"],
+            )
+            .unwrap();
         connection
             .execute(
                 "INSERT INTO native_offline_record(
@@ -1887,7 +1897,7 @@ mod tests {
                     serde_json::json!({
                         "id": imported_id,
                         "number": 1,
-                        "importJobId": Uuid::new_v4(),
+                        "importJobId": import_job_id,
                         "rawPayload": serde_json::json!({"access_token":"NATIVE-ACCESS-TOKEN",
                             "nested":{"password":"NATIVE-PASSWORD"}}).to_string(),
                         "externalId": "row-1",
@@ -3886,6 +3896,78 @@ mod tests {
         stop();
         let _ = std::fs::remove_file(path);
     }
+    #[test]
+    fn given_a_category_named_by_a_transaction_when_hard_deleted_then_409_and_it_is_kept() {
+        let _guard = test_guard();
+        stop();
+        let path = temp_database();
+        let token = create_local_user(&path);
+        let account_id = create_account(&token, "0");
+        let category_id = test_category(&token);
+        let transaction_id = expense(&token, &account_id, &category_id, "1", "2026-03-01");
+        let route = |id: &str| serde_json::json!({"token": token, "route": {"id": id}}).to_string();
+        let refused = |message: &str| {
+            let response = call(
+                fortuna_api_categories_by_id_hard_delete,
+                &route(&category_id),
+            );
+            assert_eq!(
+                FORTUNA_STATUS_CONFLICT, response.status,
+                "{}",
+                response.body
+            );
+            assert_eq!(message, body_of(&response)["errors"][0]);
+        };
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(fortuna_api_categories_by_id_delete, &route(&category_id)).status
+        );
+
+        // As the HTTP host's `Restrict` foreign keys: a record that others still name is kept,
+        // whether they are live...
+        refused(
+            "The category cannot be permanently deleted while live transactions reference it. \
+             Reassign them first.",
+        );
+        // ...or soft-deleted.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_delete,
+                &route(&transaction_id)
+            )
+            .status
+        );
+        refused(
+            "The category cannot be permanently deleted while budgets, live transfers, \
+             installment plans or statement settlements still reference it.",
+        );
+        assert_eq!(
+            true,
+            stored_record(&path, "categories", &category_id)["isDeleted"]
+        );
+
+        // Once nothing names it, it goes.
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_transactions_by_id_hard_delete,
+                &route(&transaction_id)
+            )
+            .status
+        );
+        assert_eq!(
+            FORTUNA_STATUS_OK,
+            call(
+                fortuna_api_categories_by_id_hard_delete,
+                &route(&category_id)
+            )
+            .status
+        );
+        stop();
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn given_invalid_transactions_when_recorded_or_updated_then_400_lists_the_http_validation_errors()
      {
@@ -11492,6 +11574,162 @@ mod tests {
             let still = call(fortuna_api_accounts_by_id_get, &routed(&token, &kept));
             assert_eq!(FORTUNA_STATUS_OK, still.status, "{}", still.body);
             assert_same_account(&before, &archive(&token));
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        /// Changes the stored body of record `id` by SQL, as data already on a device may be:
+        /// `set` is a `json_set` path and value list.
+        fn set_by_sql(path: &Path, id: &str, set: &str) {
+            let changed = Connection::open(path)
+                .unwrap()
+                .execute(
+                    &format!(
+                        "UPDATE native_offline_record SET body_json = json_set(body_json, {set})
+                         WHERE public_id = ?1"
+                    ),
+                    [id],
+                )
+                .unwrap();
+            assert_eq!(1, changed, "{id}");
+        }
+
+        /// Every reference of the archive names a record it holds, as the API's reader
+        /// (`ReferenceUnknown`) and the core's require.
+        fn assert_references_resolve(content: &[u8]) {
+            let files = entries(content);
+            let ids = |part: &str| -> Vec<String> {
+                json_of(&files, &format!("data/{part}.json"))["records"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|record| {
+                        record
+                            .get("publicId")
+                            .or_else(|| record.get("id"))
+                            .unwrap()
+                            .to_string()
+                            .trim_matches('"')
+                            .to_owned()
+                    })
+                    .collect()
+            };
+            for (part, field, target) in archive_format::REFERENCES {
+                let held = ids(target);
+                for record in json_of(&files, &format!("data/{part}.json"))["records"]
+                    .as_array()
+                    .unwrap()
+                {
+                    let named: Vec<&str> = match &record[field] {
+                        Value::Null => Vec::new(),
+                        Value::String(id) => vec![id.as_str()],
+                        Value::Array(list) => list.iter().map(|id| id.as_str().unwrap()).collect(),
+                        other => panic!("{part}.{field} is {other}"),
+                    };
+                    for id in named {
+                        assert!(held.iter().any(|held| held == id), "{part}.{field}: {id}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn given_dangling_nullable_references_made_by_sql_when_archived_then_dropped_and_imported_into_a_fresh_core()
+         {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let account = create_account(&token, "10");
+            let parent = test_category(&token);
+            let child = create_owned(
+                fortuna_api_categories_post,
+                &token,
+                serde_json::json!({"name": "Child", "parentId": parent}),
+            );
+            let transaction = expense(&token, &account, &child, "3", "2026-03-01");
+            let gone = "0000000f-0000-4000-8000-00000000dead";
+            // Records the core no longer holds, named as a device's older data may name them.
+            set_by_sql(&path, &child, &format!("'$.parentId', '{gone}'"));
+            set_by_sql(
+                &path,
+                &transaction,
+                &format!("'$.counterpartyId', '{gone}', '$.tagIds', json_array('{gone}')"),
+            );
+
+            let content = archive(&token);
+
+            let files = entries(&content);
+            let record = |part: &str, id: &str| {
+                json_of(&files, &format!("data/{part}.json"))["records"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|record| record["publicId"] == id)
+                    .unwrap()
+                    .clone()
+            };
+            assert_eq!(Value::Null, record("categories", &child)["parentId"]);
+            let archived = record("transactions", &transaction);
+            assert_eq!(Value::Null, archived["counterpartyId"], "{archived}");
+            assert_eq!(serde_json::json!([]), archived["tagsIds"], "{archived}");
+            assert_references_resolve(&content);
+            stop();
+            let _ = std::fs::remove_file(path);
+
+            let fresh = temp_database();
+            let token = create_local_user(&fresh);
+            let job = imported(&token, "empty", &content);
+            assert_eq!(3, job["status"], "{job}");
+            assert_eq!(1, job["counts"]["transactions"], "{job}");
+            stop();
+            let _ = std::fs::remove_file(fresh);
+        }
+
+        #[test]
+        fn given_dangling_required_reference_made_by_sql_when_archived_then_export_fails_naming_it()
+        {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let account = create_account(&token, "10");
+            let category = test_category(&token);
+            let transaction = expense(&token, &account, &category, "3", "2026-03-01");
+            let gone = "0000000f-0000-4000-8000-00000000dead";
+            set_by_sql(&path, &transaction, &format!("'$.categoryId', '{gone}'"));
+
+            let queued = call(
+                fortuna_api_me_data_export_post,
+                &serde_json::json!({"token": token}).to_string(),
+            );
+            let job = body_of(&queued)["data"]["jobId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let failed = (0..500)
+                .find_map(|_| {
+                    let response = call(
+                        fortuna_api_me_data_export_by_job_id_get,
+                        &serde_json::json!({"token": token, "route": {"jobId": job}}).to_string(),
+                    );
+                    let body = body_of(&response);
+                    match body["data"]["status"].as_i64() {
+                        Some(3) => panic!("the archive completed: {body}"),
+                        Some(4) => Some(body["data"].clone()),
+                        _ => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            None
+                        }
+                    }
+                })
+                .expect("the archive did not finish");
+
+            let reason = failed["failureReason"].as_str().unwrap();
+            assert!(reason.contains("transactions"), "{reason}");
+            assert!(reason.contains(&transaction), "{reason}");
+            assert!(reason.contains("categoryId"), "{reason}");
+            assert!(!reason.contains("dead"), "{reason}");
             stop();
             let _ = std::fs::remove_file(path);
         }

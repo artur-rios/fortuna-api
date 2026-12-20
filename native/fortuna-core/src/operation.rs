@@ -1060,6 +1060,10 @@ fn execute_record_operation(
             Ok(DeletionOutcome::Frozen) => {
                 failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN)
             }
+            Ok(DeletionOutcome::Referenced(referrers)) => failure(
+                FORTUNA_STATUS_CONFLICT,
+                still_referenced(resource, referrers),
+            ),
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
@@ -1078,6 +1082,10 @@ fn execute_record_operation(
             Ok(DeletionOutcome::Frozen) => {
                 failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN)
             }
+            Ok(DeletionOutcome::Referenced(referrers)) => failure(
+                FORTUNA_STATUS_CONFLICT,
+                still_referenced(resource, referrers),
+            ),
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
@@ -1934,6 +1942,44 @@ fn soft_deletion_required(resource: &str, step: SoftDeletionStep) -> &'static st
         }
         (_, Restore) => "The record must be soft-deleted before it can be restored.",
         (_, HardDelete) => "The record must be soft-deleted before permanent deletion.",
+    }
+}
+
+/// The `409` a hard delete gets while other records name the record, in the HTTP host's words
+/// for `resource` (its `*Messages.HardDeleteHasLiveTransactions`, `HardDeleteHasLiveGoal` and
+/// `HardDeleteHasDependents`).
+fn still_referenced(resource: &str, referrers: persistence::Referrers) -> &'static str {
+    match resource {
+        "categories" if referrers.live_transactions => {
+            "The category cannot be permanently deleted while live transactions reference it. \
+             Reassign them first."
+        }
+        "categories" => {
+            "The category cannot be permanently deleted while budgets, live transfers, \
+             installment plans or statement settlements still reference it."
+        }
+        "accounts" if referrers.live_transactions => {
+            "Financial account cannot be permanently deleted while live transactions reference it."
+        }
+        "accounts" => {
+            "Financial account cannot be permanently deleted while goals, recurring transactions, \
+             connections, live transfers or statement settlements still reference it."
+        }
+        "credit-cards" if referrers.live_transactions => {
+            "Credit card cannot be permanently deleted while live transactions reference it."
+        }
+        "credit-cards" => {
+            "Credit card cannot be permanently deleted while recurring transactions, connections, \
+             live transfers or installment plans still reference it."
+        }
+        "investments" if referrers.live_goal => {
+            "Investment cannot be permanently deleted while a live goal references it."
+        }
+        "investments" => {
+            "Investment cannot be permanently deleted while deleted goals or live transfers still \
+             reference it."
+        }
+        _ => "The record cannot be permanently deleted while other records still reference it.",
     }
 }
 

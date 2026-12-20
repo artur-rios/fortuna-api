@@ -16,7 +16,8 @@ use zip::ZipArchive;
 use zip::result::ZipError;
 
 use crate::archive_format::{
-    self, AMOUNT_DUE_OFFSET, PURCHASE_TOTAL_OFFSET, RESTORED_PARTS, archive_label, canonical_uuid,
+    self, AMOUNT_DUE_OFFSET, PURCHASE_TOTAL_OFFSET, REFERENCES, RESTORED_PARTS, archive_label,
+    canonical_uuid,
 };
 use crate::operation::{currency_supported, decimal_number, value_decimal};
 
@@ -170,54 +171,6 @@ const ARCHIVE_TYPE_UNSUPPORTED: &str = "manifest.json declares another archive t
 const MISSING_ATTACHMENT_UNKNOWN: &str =
     "manifest.json lists a missing attachment that no attachment record names.";
 const ENTRY_DUPLICATED_UNNAMED: &str = "The archive holds an entry more than once.";
-
-/// The references between restored parts: the part, its field and the part it names. Each is a
-/// uuid or a list of them; a reference to a never-restored part (`import-jobs.connectionId`) is
-/// not checked.
-const REFERENCES: [(&str, &str, &str); 26] = [
-    ("categories", "parentId", "categories"),
-    ("credit-card-statements", "creditCardId", "credit-cards"),
-    (
-        "credit-card-statements",
-        "settlementTransactionId",
-        "transactions",
-    ),
-    ("investment-movements", "investmentId", "investments"),
-    ("investment-valuations", "investmentId", "investments"),
-    ("transactions", "categoryId", "categories"),
-    ("transactions", "counterpartyId", "counterparties"),
-    ("transactions", "creditCardId", "credit-cards"),
-    ("transactions", "financialAccountId", "financial-accounts"),
-    ("transactions", "installmentPlanId", "installment-plans"),
-    (
-        "transactions",
-        "recurringTransactionId",
-        "recurring-transactions",
-    ),
-    ("transactions", "statementId", "credit-card-statements"),
-    ("transactions", "tagsIds", "tags"),
-    ("transfers", "outboundTransactionId", "transactions"),
-    ("transfers", "inboundTransactionId", "transactions"),
-    (
-        "transfers",
-        "inboundInvestmentMovementId",
-        "investment-movements",
-    ),
-    ("installment-plans", "creditCardId", "credit-cards"),
-    ("recurring-transactions", "categoryId", "categories"),
-    ("recurring-transactions", "counterpartyId", "counterparties"),
-    ("recurring-transactions", "creditCardId", "credit-cards"),
-    (
-        "recurring-transactions",
-        "financialAccountId",
-        "financial-accounts",
-    ),
-    ("budgets", "categoriesIds", "categories"),
-    ("goals", "accountsIds", "financial-accounts"),
-    ("goals", "investmentsIds", "investments"),
-    ("attachments", "transactionId", "transactions"),
-    ("imported-records", "importJobId", "import-jobs"),
-];
 
 /// Reads and checks the archive `content`: the plan of its restore, or the reason it is refused.
 pub(crate) fn read(content: &[u8], limits: &ReadLimits) -> Result<RestorePlan, String> {

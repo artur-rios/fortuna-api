@@ -2,7 +2,7 @@
 //! — every part the API writes, in its order, with the API's own JSON Schemas, each record mapped
 //! by [`archive_format`], and each attachment's file at `attachments/{publicId:N}/{safeFileName}`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Write};
 
 use base64::Engine;
@@ -209,6 +209,7 @@ pub(crate) fn build(
         }
         parts.push((name, schema, records));
     }
+    settle_references(&mut parts)?;
 
     let cursor = Cursor::new(Vec::new());
     let mut zip = ZipWriter::new(cursor);
@@ -274,6 +275,53 @@ pub(crate) fn build(
     zip.finish()
         .map(|cursor| cursor.into_inner())
         .map_err(failed)
+}
+
+/// Settles the archive's references against the records it holds (`docs/archive-format.md`,
+/// "References"): a nullable reference to a record the core no longer holds is written as
+/// `null`, and a list leaves it out, as a reference never set; a required one fails the export
+/// with the part, record and field. A core whose hard delete did not yet follow the API's
+/// `Restrict` rule could leave such references, and both readers refuse an archive holding one.
+fn settle_references(parts: &mut [(&str, &str, Vec<Value>)]) -> Result<(), ArchiveError> {
+    let held: HashMap<&str, HashSet<String>> = parts
+        .iter()
+        .map(|(name, _, records)| {
+            let ids = records
+                .iter()
+                .filter_map(|record| record["publicId"].as_str().map(str::to_owned))
+                .collect();
+            (*name, ids)
+        })
+        .collect();
+    for (name, _, records) in parts.iter_mut() {
+        for (part, field, target) in archive_format::REFERENCES {
+            if part != *name {
+                continue;
+            }
+            let ids = held.get(target);
+            let holds = |id: &str| ids.is_some_and(|ids| ids.contains(id));
+            let nullable = archive_format::reference_nullable(part, field);
+            for record in records.iter_mut() {
+                let label = record["publicId"].as_str().unwrap_or_default().to_owned();
+                let Some(value) = record.get_mut(field) else {
+                    continue;
+                };
+                match value {
+                    Value::String(id) if !holds(id) => {
+                        if !nullable {
+                            return Err(ArchiveError::new(format!(
+                                "{part}: record {label}: {field} names a record this core no longer holds"
+                            )));
+                        }
+                        *value = Value::Null;
+                    }
+                    Value::Array(list) => list.retain(|id| id.as_str().is_some_and(holds)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The core resource whose records make `part`.
@@ -1163,6 +1211,14 @@ mod tests {
         content
     }
 
+    /// The seeds of [`records`] with these ids: what a smaller store's records name.
+    fn records_with_ids(ids: &[String]) -> Vec<Seed> {
+        records()
+            .into_iter()
+            .filter(|seed| ids.iter().any(|id| seed.body["id"] == id.as_str()))
+            .collect()
+    }
+
     /// Stores `seeds` as the owner's records, through the test's own connection.
     fn insert_seeds(connection: &Connection, owner: &str, seeds: Vec<Seed>) {
         for record in seeds {
@@ -1336,7 +1392,8 @@ mod tests {
                 "statementId": id(7, 1), "isDeleted": deleted,
                 "createdAt": at(8, 20), "updatedAt": at(8, 20)})
         };
-        let (path, store, owner, export) = small_store(vec![
+        let mut seeds = records_with_ids(&[id(2, 1), id(6, 1)]);
+        seeds.extend([
             restored(
                 "statements",
                 statement,
@@ -1345,6 +1402,7 @@ mod tests {
             seed("transactions", charge(1, 100, false)),
             seed("transactions", charge(2, 50, true)),
         ]);
+        let (path, store, owner, export) = small_store(seeds);
 
         let archive = archive_of(&store, owner, export);
 
@@ -1689,12 +1747,14 @@ mod tests {
     #[test]
     fn given_attachment_stored_under_an_upper_case_id_when_archived_then_its_file_is_kept() {
         let upper = id(19, 9).to_uppercase();
-        let (path, store, owner, export) = small_store(vec![seed(
+        let mut seeds = records_with_ids(&[id(2, 1), id(5, 1), id(11, 3)]);
+        seeds.push(seed(
             "attachments",
-            json!({"id": upper, "transactionId": id(11, 1), "fileName": "scan.pdf",
+            json!({"id": upper, "transactionId": id(11, 3), "fileName": "scan.pdf",
                 "contentType": "application/pdf", "sizeInBytes": 3, "content": "JVBE",
                 "isDeleted": false, "createdAt": at(7, 28), "updatedAt": at(7, 28)}),
-        )]);
+        ));
+        let (path, store, owner, export) = small_store(seeds);
 
         let archive = archive_of(&store, owner, export);
 

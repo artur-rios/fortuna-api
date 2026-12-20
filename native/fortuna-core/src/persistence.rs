@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::archive_format;
 use crate::archive_import::RestorePlan;
 use crate::connection::{Connections, Lent};
 use crate::operation::DEFAULT_CURRENCY;
@@ -20,6 +21,105 @@ pub(crate) enum DeletionOutcome {
     NotSoftDeleted,
     /// A change to a transaction that belongs to, or paid, a settled credit-card statement.
     Frozen,
+    /// A hard delete of a record that live or soft-deleted records still name, which the HTTP
+    /// host's `Restrict` foreign keys refuse.
+    Referenced(Referrers),
+}
+
+/// What still names a record a hard delete would erase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Referrers {
+    /// A live transaction (or, for a category, a live recurring transaction) names it.
+    pub(crate) live_transactions: bool,
+    /// A live goal names it.
+    pub(crate) live_goal: bool,
+}
+
+/// What among the owner's records, other than `erased`, names any of the `erased` records
+/// (resource and id), by the archive's references (`docs/archive-format.md`, "References"):
+/// `None` when nothing does.
+pub(crate) fn referrers_on(
+    connection: &Connection,
+    user_id: Uuid,
+    erased: &[(&str, Uuid)],
+) -> Result<Option<Referrers>, StoreError> {
+    let user = user_id.to_string();
+    let erased_ids: HashSet<String> = erased.iter().map(|(_, id)| id.to_string()).collect();
+    let mut found: Option<Referrers> = None;
+    for (resource, id) in erased {
+        let Some(target) = archive_format::part_of(resource) else {
+            continue;
+        };
+        let id = id.to_string();
+        for (part, field, named) in archive_format::REFERENCES {
+            if named != target {
+                continue;
+            }
+            let Some(referrer) = archive_format::resource_of(part) else {
+                continue;
+            };
+            let path = archive_format::reference_path(part, field);
+            let mut statement = connection
+                .prepare(
+                    "SELECT public_id, body_json, archive_extra_json, is_deleted
+                     FROM native_offline_record WHERE user_id = ?1 AND resource = ?2",
+                )
+                .map_err(|_| StoreError)?;
+            let rows = statement
+                .query_map(params![user, referrer], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                })
+                .map_err(|_| StoreError)?;
+            for row in rows {
+                let (public_id, body, extra, deleted) = row.map_err(|_| StoreError)?;
+                if erased_ids
+                    .contains(&archive_format::canonical_uuid(&public_id).unwrap_or(public_id))
+                {
+                    continue;
+                }
+                let source: Value = match (path, extra) {
+                    (Some(_), _) => serde_json::from_str(&body).map_err(|_| StoreError)?,
+                    (None, Some(extra)) => serde_json::from_str(&extra).map_err(|_| StoreError)?,
+                    (None, None) => continue,
+                };
+                let value = path.map_or_else(
+                    || source.get(field),
+                    |path| {
+                        path.split('.')
+                            .try_fold(&source, |value, name| value.get(name))
+                    },
+                );
+                let names = |value: &Value| {
+                    value
+                        .as_str()
+                        .and_then(archive_format::canonical_uuid)
+                        .is_some_and(|named| named == id)
+                };
+                let named_here = match value {
+                    Some(Value::Array(list)) => list.iter().any(names),
+                    Some(value) => names(value),
+                    None => false,
+                };
+                if !named_here {
+                    continue;
+                }
+                let referrers = found.get_or_insert(Referrers {
+                    live_transactions: false,
+                    live_goal: false,
+                });
+                let transactions = part == "transactions"
+                    || (part == "recurring-transactions" && target == "categories");
+                referrers.live_transactions |= !deleted && transactions;
+                referrers.live_goal |= !deleted && part == "goals";
+            }
+        }
+    }
+    Ok(found)
 }
 
 #[derive(Clone, Debug)]
@@ -583,6 +683,9 @@ impl NativeStore {
                 Some(false) => return Ok(DeletionOutcome::NotSoftDeleted),
                 Some(true) => {}
             }
+        }
+        if hard && let Some(referrers) = referrers_on(&transaction, user_id, &[(resource, id)])? {
+            return Ok(DeletionOutcome::Referenced(referrers));
         }
         let changed = if hard {
             transaction.execute(
@@ -1490,6 +1593,14 @@ impl RecordTransaction<'_> {
             .flatten()
             .map(|json| serde_json::from_str(&json).map_err(|_| StoreError))
             .transpose()
+    }
+
+    /// What among the owner's other records names any of the `erased` records.
+    pub(crate) fn referrers(
+        &self,
+        erased: &[(&str, Uuid)],
+    ) -> Result<Option<Referrers>, StoreError> {
+        referrers_on(&self.transaction, self.user_id, erased)
     }
 
     /// Erases the owner's record `id` of `resource` for good, auditing it as a hard delete.

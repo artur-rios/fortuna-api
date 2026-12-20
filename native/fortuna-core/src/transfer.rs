@@ -377,6 +377,13 @@ pub(crate) fn leg_lifecycle(
                 if frozen(records, &transfer)? {
                     return Ok(Some(DeletionOutcome::Frozen));
                 }
+                let erased = parts
+                    .iter()
+                    .map(|(resource, record)| Ok((*resource, record_id(record).ok_or(StoreError)?)))
+                    .collect::<Result<Vec<_>, StoreError>>()?;
+                if let Some(referrers) = records.referrers(&erased)? {
+                    return Ok(Some(DeletionOutcome::Referenced(referrers)));
+                }
                 for (resource, record) in &parts {
                     let id = record_id(record).ok_or(StoreError)?;
                     records.remove(resource, id)?;

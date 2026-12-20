@@ -650,6 +650,80 @@ fn part_serving(resource: &str) -> Option<&'static Part> {
     PARTS.iter().find(|part| part.resource == resource)
 }
 
+/// The references between restored parts: the part, its field and the part it names. Each is a
+/// uuid or a list of them; a reference to a never-restored part (`import-jobs.connectionId`) is
+/// not checked.
+pub(crate) const REFERENCES: [(&str, &str, &str); 26] = [
+    ("categories", "parentId", "categories"),
+    ("credit-card-statements", "creditCardId", "credit-cards"),
+    (
+        "credit-card-statements",
+        "settlementTransactionId",
+        "transactions",
+    ),
+    ("investment-movements", "investmentId", "investments"),
+    ("investment-valuations", "investmentId", "investments"),
+    ("transactions", "categoryId", "categories"),
+    ("transactions", "counterpartyId", "counterparties"),
+    ("transactions", "creditCardId", "credit-cards"),
+    ("transactions", "financialAccountId", "financial-accounts"),
+    ("transactions", "installmentPlanId", "installment-plans"),
+    (
+        "transactions",
+        "recurringTransactionId",
+        "recurring-transactions",
+    ),
+    ("transactions", "statementId", "credit-card-statements"),
+    ("transactions", "tagsIds", "tags"),
+    ("transfers", "outboundTransactionId", "transactions"),
+    ("transfers", "inboundTransactionId", "transactions"),
+    (
+        "transfers",
+        "inboundInvestmentMovementId",
+        "investment-movements",
+    ),
+    ("installment-plans", "creditCardId", "credit-cards"),
+    ("recurring-transactions", "categoryId", "categories"),
+    ("recurring-transactions", "counterpartyId", "counterparties"),
+    ("recurring-transactions", "creditCardId", "credit-cards"),
+    (
+        "recurring-transactions",
+        "financialAccountId",
+        "financial-accounts",
+    ),
+    ("budgets", "categoriesIds", "categories"),
+    ("goals", "accountsIds", "financial-accounts"),
+    ("goals", "investmentsIds", "investments"),
+    ("attachments", "transactionId", "transactions"),
+    ("imported-records", "importJobId", "import-jobs"),
+];
+
+/// The core's resource of the archive's `part`.
+pub(crate) fn resource_of(part: &str) -> Option<&'static str> {
+    part_named(part).map(|part| part.resource)
+}
+
+/// Where the core keeps the reference `field` of `part`: the path in the record's body, or
+/// `None` when the archive's value is kept aside under the field's own name.
+pub(crate) fn reference_path(part: &str, field: &str) -> Option<&'static str> {
+    match part_named(part)?
+        .fields
+        .iter()
+        .find(|candidate| candidate.name == field)?
+        .rule
+    {
+        Rule::Core(path) => Some(path),
+        _ => None,
+    }
+}
+
+/// Whether the reference `field` of `part` may be `null`; a list is never null but may be empty.
+pub(crate) fn reference_nullable(part: &str, field: &str) -> bool {
+    part_named(part)
+        .and_then(|part| part.fields.iter().find(|candidate| candidate.name == field))
+        .is_some_and(|field| field.nullable)
+}
+
 /// The archive part of the core's `resource`, when the archive has one.
 pub(crate) fn part_of(resource: &str) -> Option<&'static str> {
     if resource == "profile" {

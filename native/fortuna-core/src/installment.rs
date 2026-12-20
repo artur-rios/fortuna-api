@@ -431,6 +431,13 @@ pub(crate) fn member_lifecycle(
                 if statement::frozen(records, &installments)? {
                     return Ok(Some(DeletionOutcome::Frozen));
                 }
+                let mut erased = vec![(PLANS, plan_id)];
+                for installment in &installments {
+                    erased.push((TRANSACTIONS, record_id(installment).ok_or(StoreError)?));
+                }
+                if let Some(referrers) = records.referrers(&erased)? {
+                    return Ok(Some(DeletionOutcome::Referenced(referrers)));
+                }
                 for installment in &installments {
                     records.remove(TRANSACTIONS, record_id(installment).ok_or(StoreError)?)?;
                 }
