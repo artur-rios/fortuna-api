@@ -192,18 +192,38 @@ pub(crate) struct PlannedProfile {
 }
 
 /// Everything a restore writes: the profile, the records in the order they are written
-/// (dependencies first), the import jobs, and the records restored per part.
+/// (dependencies first), the import jobs, and the records restored per part. A local copy's
+/// plan also carries the manifest's `syncCursor` and `syncSequence`, `None` for an account's.
 #[derive(Debug, Default)]
 pub(crate) struct RestorePlan {
     pub(crate) profile: Option<PlannedProfile>,
     pub(crate) records: Vec<PlannedRecord>,
     pub(crate) jobs: Vec<PlannedRecord>,
     pub(crate) counts: BTreeMap<String, i64>,
+    pub(crate) sync_cursor: Option<String>,
+    pub(crate) sync_sequence: Option<i64>,
 }
+
+/// What an archive is read for: an account's restore (UC-92), or the start of a local copy of
+/// a server account (`POST /api/replica/start`), which skips the account's imports and needs
+/// the manifest's sync position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadMode {
+    Account,
+    Replica,
+}
+
+/// The parts a local copy does not read: the server keeps the imports (spec §3.6). A
+/// transaction's `importedRecordId` stays a plain number.
+const NOT_REPLICATED: [&str; 2] = ["import-jobs", "imported-records"];
+
+/// A local copy's statement's archived `purchaseTotal` and `amountDue`, kept aside.
+pub(crate) const SYNCED_PURCHASE_TOTAL: &str = "syncedPurchaseTotal";
+pub(crate) const SYNCED_AMOUNT_DUE: &str = "syncedAmountDue";
 
 const MANIFEST: &str = "manifest.json";
 const ARCHIVE_TYPE: &str = "fortuna-personal-data";
-const MANIFEST_FIELDS: [&str; 7] = [
+const MANIFEST_FIELDS: [&str; 9] = [
     "schemaVersion",
     "archiveType",
     "generatedAt",
@@ -211,6 +231,8 @@ const MANIFEST_FIELDS: [&str; 7] = [
     "parts",
     "attachments",
     "missingAttachments",
+    "syncCursor",
+    "syncSequence",
 ];
 const PART_ITEM_FIELDS: [&str; 4] = ["name", "path", "schema", "count"];
 const PART_FIELDS: [&str; 2] = ["schemaVersion", "records"];
@@ -230,15 +252,34 @@ const ARCHIVE_TYPE_UNSUPPORTED: &str = "manifest.json declares another archive t
 const MISSING_ATTACHMENT_UNKNOWN: &str =
     "manifest.json lists a missing attachment that no attachment record names.";
 const ENTRY_DUPLICATED_UNNAMED: &str = "The archive holds an entry more than once.";
+const SYNC_POSITION_MISSING: &str =
+    "manifest.json has no syncCursor or syncSequence: the archive was not made for a local copy.";
 
-/// Reads and checks the archive `content`: the plan of its restore, or the reason it is refused.
-pub(crate) fn read(content: &[u8], limits: &ReadLimits) -> Result<RestorePlan, String> {
+/// Reads and checks the archive `content` for `mode`: the plan of its restore, or the reason it
+/// is refused.
+pub(crate) fn read(
+    content: &[u8],
+    limits: &ReadLimits,
+    mode: ReadMode,
+) -> Result<RestorePlan, String> {
     let mut archive = Archive::open(content, *limits)?;
-    let manifest = archive.manifest()?;
+    let manifest = archive.manifest(mode)?;
+    let (sync_cursor, sync_sequence) = match mode {
+        ReadMode::Account => (None, None),
+        ReadMode::Replica => match (&manifest.sync_cursor, manifest.sync_sequence) {
+            (Some(cursor), Some(sequence)) => (Some(cursor.clone()), Some(sequence)),
+            _ => return Err(SYNC_POSITION_MISSING.to_owned()),
+        },
+    };
 
-    // Every restored part, read and mapped: the archive's record beside the core's.
+    // Every restored part, read and mapped: the archive's record beside the core's. A part a
+    // local copy does not read enters as an empty one, so nothing below sees its records.
     let mut parts: BTreeMap<&'static str, Vec<(Value, PlannedRecord)>> = BTreeMap::new();
     for part in RESTORED_PARTS {
+        if mode == ReadMode::Replica && NOT_REPLICATED.contains(&part) {
+            parts.insert(part, Vec::new());
+            continue;
+        }
         let (path, count) = manifest.parts[part].clone();
         let records = archive.records(part, &path, count)?;
         let mut mapped = Vec::with_capacity(records.len());
@@ -260,12 +301,16 @@ pub(crate) fn read(content: &[u8], limits: &ReadLimits) -> Result<RestorePlan, S
     }
 
     let ids = identities(&parts)?;
-    check_references(&parts, &ids)?;
+    check_references(&parts, &ids, mode)?;
     check_currencies(&parts)?;
     attach_files(&mut archive, &manifest, &mut parts)?;
-    derive(&mut parts);
+    derive(&mut parts, mode);
 
-    let mut plan = RestorePlan::default();
+    let mut plan = RestorePlan {
+        sync_cursor,
+        sync_sequence,
+        ..RestorePlan::default()
+    };
     for part in RESTORED_PARTS {
         let records = parts.remove(part).unwrap_or_default();
         plan.counts.insert(part.to_owned(), records.len() as i64);
@@ -302,11 +347,14 @@ fn profile_of(body: Value) -> PlannedProfile {
 }
 
 /// What the manifest says: each restored part's path and record count, the attachment files it
-/// lists and the attachments whose file was missing.
+/// lists, the attachments whose file was missing, and the account's sync position when the
+/// archive was made for a local copy (a non-empty cursor, a non-negative sequence).
 struct Manifest {
     parts: HashMap<&'static str, (String, u64)>,
     attachments: HashSet<String>,
     missing: HashSet<String>,
+    sync_cursor: Option<String>,
+    sync_sequence: Option<i64>,
 }
 
 /// An open archive: every entry is read through [`Archive::entry`], which counts what it
@@ -443,9 +491,10 @@ impl<'a> Archive<'a> {
         }
     }
 
-    /// Checks the manifest: one of ours at schema version 1, listing every restored part, each
-    /// of which is in the archive, and attachment files that are all there.
-    fn manifest(&mut self) -> Result<Manifest, String> {
+    /// Checks the manifest: one of ours at schema version 1, listing every restored part (but
+    /// the ones a local copy does not read, when read for one), each of which is in the archive,
+    /// and attachment files that are all there.
+    fn manifest(&mut self, mode: ReadMode) -> Result<Manifest, String> {
         if !self.contains(MANIFEST) {
             return Err(MANIFEST_MISSING.to_owned());
         }
@@ -498,6 +547,9 @@ impl<'a> Archive<'a> {
             let Some(part) = RESTORED_PARTS.iter().find(|part| **part == name) else {
                 continue;
             };
+            if mode == ReadMode::Replica && NOT_REPLICATED.contains(part) {
+                continue;
+            }
             let count = item
                 .get("count")
                 .and_then(Value::as_u64)
@@ -528,10 +580,10 @@ impl<'a> Archive<'a> {
         }
         // Both sides write every part: a manifest that leaves one out is truncated, and in
         // replace mode the records it left out would be lost without a word.
-        if let Some(part) = RESTORED_PARTS
-            .iter()
-            .find(|part| !parts.contains_key(*part))
-        {
+        if let Some(part) = RESTORED_PARTS.iter().find(|part| {
+            !parts.contains_key(*part)
+                && !(mode == ReadMode::Replica && NOT_REPLICATED.contains(*part))
+        }) {
             return Err(format!("manifest.json does not list the part {part}."));
         }
 
@@ -570,6 +622,15 @@ impl<'a> Archive<'a> {
             parts,
             attachments,
             missing,
+            sync_cursor: manifest
+                .get("syncCursor")
+                .and_then(Value::as_str)
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned),
+            sync_sequence: manifest
+                .get("syncSequence")
+                .and_then(Value::as_i64)
+                .filter(|sequence| *sequence >= 0),
         })
     }
 
@@ -953,10 +1014,13 @@ fn identities(
     Ok(ids)
 }
 
-/// Every reference names a record of the archive (`docs/archive-format.md`, "References").
+/// Every reference names a record of the archive (`docs/archive-format.md`, "References"). A
+/// local copy has no imported records: a reconciled transaction's `importedRecordId` is the
+/// server's, kept as a plain number and not checked.
 fn check_references(
     parts: &BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>,
     ids: &HashMap<&'static str, HashSet<String>>,
+    mode: ReadMode,
 ) -> Result<(), String> {
     let unknown = |part: &str, record: &Value, index: usize, field: &str| {
         format!(
@@ -980,6 +1044,9 @@ fn check_references(
                 return Err(unknown(part, record, index, field));
             }
         }
+    }
+    if mode == ReadMode::Replica {
+        return Ok(());
     }
     let numbers = &ids["imported-records"];
     for (index, (record, _)) in parts["transactions"].iter().enumerate() {
@@ -1084,8 +1151,10 @@ fn attach_files(
 /// What the core derives from other records when it serves them, set on the restored records
 /// (`docs/archive-format.md`, *derived, not archived*): a transfer's legs, a reconciled
 /// transaction's import, a transfer's figures from its legs, an imported record's own id, and a
-/// statement's totals as offsets from its charges.
-fn derive(parts: &mut BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>) {
+/// statement's totals as offsets from its charges. A local copy also keeps each statement's
+/// archived totals aside, as `syncedPurchaseTotal` and `syncedAmountDue`: they are derived
+/// fields, dropped when the record is mapped, and the copy recomputes its offsets from them.
+fn derive(parts: &mut BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>, mode: ReadMode) {
     let body_by_id = |part: &str, parts: &BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>| {
         parts[part]
             .iter()
@@ -1242,18 +1311,21 @@ fn derive(parts: &mut BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>) {
             + purchases
             + figure("foreignTaxTotal")
             + figure("otherEntries");
-        for (name, offset) in [
+        let mut kept = vec![
             (PURCHASE_TOTAL_OFFSET, purchases - derived),
             (AMOUNT_DUE_OFFSET, figure("amountDue") - due),
-        ] {
-            if offset.is_zero() {
-                continue;
-            }
+        ];
+        kept.retain(|(_, offset)| !offset.is_zero());
+        if mode == ReadMode::Replica {
+            kept.push((SYNCED_PURCHASE_TOTAL, purchases));
+            kept.push((SYNCED_AMOUNT_DUE, figure("amountDue")));
+        }
+        for (name, value) in kept {
             let extra = planned
                 .extra
                 .get_or_insert_with(|| Value::Object(Map::new()));
             if let Some(extra) = extra.as_object_mut() {
-                extra.insert(name.to_owned(), Value::Number(decimal_number(offset)));
+                extra.insert(name.to_owned(), Value::Number(decimal_number(value)));
             }
         }
     }
@@ -1268,7 +1340,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::{ZipArchive, ZipWriter};
 
-    use super::{ReadLimits, read};
+    use super::{ReadLimits, ReadMode, read};
 
     const API_FIXTURE: &str = "tests/fixtures/archives/api-v1.zip";
 
@@ -1316,7 +1388,7 @@ mod tests {
     }
 
     fn refusal_within(content: &[u8], limits: ReadLimits) -> String {
-        match read(content, &limits) {
+        match read(content, &limits, ReadMode::Account) {
             Ok(_) => panic!("the archive was not refused"),
             Err(reason) => reason,
         }
@@ -1324,7 +1396,7 @@ mod tests {
 
     #[test]
     fn given_api_fixture_when_read_then_every_restored_part_is_planned() {
-        let plan = read(&zip_of(&fixture()), &ReadLimits::DEFAULT).unwrap();
+        let plan = read(&zip_of(&fixture()), &ReadLimits::DEFAULT, ReadMode::Account).unwrap();
 
         assert_eq!(Some(&18), plan.counts.get("transactions"));
         assert_eq!(Some(&4), plan.counts.get("imported-records"));
@@ -1898,7 +1970,7 @@ mod tests {
             serde_json::to_vec(&attachments).unwrap(),
         );
 
-        let plan = read(&zip_of(&entries), &ReadLimits::DEFAULT).unwrap();
+        let plan = read(&zip_of(&entries), &ReadLimits::DEFAULT, ReadMode::Account).unwrap();
 
         let attachment = plan
             .records
@@ -2029,6 +2101,133 @@ mod tests {
         let reason = refusal_within(&zip_of(&fixture()), limits);
 
         assert!(reason.contains("20000"), "{reason}");
+    }
+
+    /// The API's fixture with the manifest fields a local copy reads.
+    fn synced(cursor: Value, sequence: Value) -> Vec<u8> {
+        changed("manifest.json", |manifest| {
+            manifest["syncCursor"] = cursor;
+            manifest["syncSequence"] = sequence;
+        })
+    }
+
+    #[test]
+    fn given_sync_fields_when_read_for_an_account_then_they_are_ignored() {
+        let plan = read(
+            &synced(json!("c-1"), json!(77)),
+            &ReadLimits::DEFAULT,
+            ReadMode::Account,
+        )
+        .unwrap();
+
+        assert_eq!(None, plan.sync_cursor);
+        assert_eq!(None, plan.sync_sequence);
+        assert_eq!(Some(&4), plan.counts.get("imported-records"));
+    }
+
+    #[test]
+    fn given_sync_fields_when_read_for_a_replica_then_the_imports_are_skipped() {
+        let plan = read(
+            &synced(json!("c-1"), json!(77)),
+            &ReadLimits::DEFAULT,
+            ReadMode::Replica,
+        )
+        .unwrap();
+
+        assert_eq!(Some("c-1"), plan.sync_cursor.as_deref());
+        assert_eq!(Some(77), plan.sync_sequence);
+        assert!(plan.jobs.is_empty());
+        assert!(
+            plan.records
+                .iter()
+                .all(|record| record.resource != "imported-records")
+        );
+        // A reconciled transaction keeps its imported record's number, a plain field.
+        assert!(
+            plan.records
+                .iter()
+                .any(|record| record.resource == "transactions"
+                    && record.body["importedRecordId"].is_number())
+        );
+    }
+
+    #[test]
+    fn given_replica_manifest_without_imports_listed_when_read_then_planned() {
+        let content = changed("manifest.json", |manifest| {
+            manifest["syncCursor"] = json!("c-1");
+            manifest["syncSequence"] = json!(0);
+            manifest["parts"].as_array_mut().unwrap().retain(|part| {
+                !matches!(
+                    part["name"].as_str(),
+                    Some("import-jobs" | "imported-records")
+                )
+            });
+        });
+
+        let plan = read(&content, &ReadLimits::DEFAULT, ReadMode::Replica).unwrap();
+
+        assert_eq!(Some(0), plan.sync_sequence);
+    }
+
+    #[test]
+    fn given_replica_manifest_without_a_usable_cursor_or_sequence_when_read_then_refused() {
+        for (cursor, sequence) in [
+            (Value::Null, json!(77)),
+            (json!(""), json!(77)),
+            (json!("c-1"), Value::Null),
+            (json!("c-1"), json!(-1)),
+            (json!("c-1"), json!(1.5)),
+            (json!("c-1"), json!("77")),
+        ] {
+            let reason = match read(
+                &synced(cursor.clone(), sequence.clone()),
+                &ReadLimits::DEFAULT,
+                ReadMode::Replica,
+            ) {
+                Ok(_) => panic!("{cursor} {sequence} was not refused"),
+                Err(reason) => reason,
+            };
+
+            assert_eq!(
+                "manifest.json has no syncCursor or syncSequence: the archive was not made for a local copy.",
+                reason,
+                "{cursor} {sequence}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_statements_when_read_for_a_replica_then_their_archived_totals_are_kept_aside() {
+        let plan = read(
+            &synced(json!("c-1"), json!(77)),
+            &ReadLimits::DEFAULT,
+            ReadMode::Replica,
+        )
+        .unwrap();
+
+        let statement = plan
+            .records
+            .iter()
+            .find(|record| {
+                record.resource == "statements"
+                    && record.body["id"] == "00000007-0000-4000-8000-000000000001"
+            })
+            .unwrap();
+        let extra = statement.extra.as_ref().unwrap();
+        assert_eq!(json!(100), extra["syncedPurchaseTotal"]);
+        assert_eq!(json!(100), extra["syncedAmountDue"]);
+        let account = read(
+            &synced(json!("c-1"), json!(77)),
+            &ReadLimits::DEFAULT,
+            ReadMode::Account,
+        )
+        .unwrap();
+        assert!(account.records.iter().all(|record| {
+            record
+                .extra
+                .as_ref()
+                .is_none_or(|extra| extra.get("syncedPurchaseTotal").is_none())
+        }));
     }
 
     pub(super) fn unzip(content: &[u8]) -> BTreeMap<String, Vec<u8>> {

@@ -14,7 +14,17 @@ use crate::personal_archive::{self, PersonalDataSnapshot, StoredRecord};
 
 mod replica_store;
 
-pub(crate) use replica_store::ReplicaMarker;
+pub(crate) use replica_store::{ReplicaMarker, ReplicaStart};
+
+/// How an archive is restored: into an account that holds no records (`empty`), over the
+/// account's records (`replace`), or as the start of a local copy (`replica`: as `empty`, into
+/// the profile the start made, without the archive's import jobs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestoreMode {
+    Empty,
+    Replace,
+    Replica,
+}
 
 /// What a soft delete, a restore or a hard delete did to a record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +171,7 @@ impl NativeStore {
             connections: Arc::new(Connections::new(database_path)),
         };
         migrate(&mut *store.open()?).map_err(|_| StoreError)?;
+        store.discard_unfinished_replica()?;
         store.fail_interrupted_jobs()?;
         store.link_named_counterparties()?;
         store.assign_statements()?;
@@ -1177,18 +1188,20 @@ impl NativeStore {
     }
 
     /// Restores the archive's `plan` into the owner's account as import `id` completes, in one
-    /// transaction: a refused or failed restore leaves the core unchanged (FR-EX-20). `replace`
+    /// transaction: a refused or failed restore leaves the core unchanged (FR-EX-20). `Replace`
     /// first removes the owner's records, jobs and archives, keeping the profile, the local
-    /// account, the archive imports and the manual exchange rates (no part holds them); `empty` refuses an account that holds records. Every
-    /// record is inserted with the archive's identity, times, deleted state and kept-aside
-    /// fields, bypassing [`RecordTransaction::insert`]'s stamping, and the import is audited as
-    /// one operation.
+    /// account, the archive imports and the manual exchange rates (no part holds them); `Empty`
+    /// and `Replica` refuse an account that holds records. Every record is inserted with the
+    /// archive's identity, times, deleted state and kept-aside fields, bypassing
+    /// [`RecordTransaction::insert`]'s stamping, and with the plan's sync sequence as its
+    /// version (none outside a local copy); the import is audited as one operation. `Replica`
+    /// writes no jobs and marks the copy ready at the manifest's cursor.
     pub(crate) fn restore_archive(
         &self,
         user_id: Uuid,
         id: Uuid,
         mut plan: RestorePlan,
-        replace: bool,
+        mode: RestoreMode,
         timestamp: &str,
         expires_at: &str,
     ) -> Result<RestoreOutcome, StoreError> {
@@ -1197,7 +1210,7 @@ impl NativeStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError)?;
         let user = user_id.to_string();
-        if replace {
+        if mode == RestoreMode::Replace {
             // Checked again in the write transaction: a job may have started since the request.
             if runs_jobs_on(&transaction, &user).map_err(|_| StoreError)? {
                 return Ok(RestoreOutcome::Refused(JOBS_RUNNING.to_owned()));
@@ -1235,8 +1248,8 @@ impl NativeStore {
             let inserted = transaction.execute(
                 "INSERT INTO native_offline_record(
                      public_id, user_id, resource, body_json, is_deleted, created_at, updated_at,
-                     archive_extra_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     archive_extra_json, sync_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     body["id"].as_str().unwrap_or_default(),
                     user,
@@ -1246,13 +1259,20 @@ impl NativeStore {
                     body["createdAt"].as_str().unwrap_or(timestamp),
                     body["updatedAt"].as_str().unwrap_or(timestamp),
                     record.extra.as_ref().map(Value::to_string),
+                    plan.sync_sequence,
                 ],
             );
             if inserted.is_err() {
                 return Ok(RestoreOutcome::Refused(records_refused(&record.resource)));
             }
         }
-        for job in &plan.jobs {
+        // A local copy leaves the imports to the server (its plan holds none either).
+        let jobs = if mode == RestoreMode::Replica {
+            &[][..]
+        } else {
+            &plan.jobs[..]
+        };
+        for job in jobs {
             let body = &job.body;
             let inserted = transaction.execute(
                 "INSERT INTO native_operation_job(
@@ -1329,6 +1349,19 @@ impl NativeStore {
         // An erasure that ran meanwhile took the import with it: nothing is restored.
         if completed != 1 {
             return Err(StoreError);
+        }
+        if mode == RestoreMode::Replica {
+            let ready = transaction
+                .execute(
+                    "UPDATE native_replica SET cursor = ?1, ready = 1
+                     WHERE singleton = 1 AND user_id = ?2 AND import_job_id = ?3 AND ready = 0",
+                    params![plan.sync_cursor, user, id.to_string()],
+                )
+                .map_err(|_| StoreError)?;
+            // The start this import belongs to is gone: nothing is restored.
+            if ready != 1 {
+                return Err(StoreError);
+            }
         }
         transaction.commit().map_err(|_| StoreError)?;
         Ok(RestoreOutcome::Restored)
@@ -2471,7 +2504,7 @@ mod tests {
                 user,
                 Uuid::new_v4(),
                 RestorePlan::default(),
-                true,
+                RestoreMode::Replace,
                 "2026-12-19T10:05:00Z",
                 "2026-12-20T10:05:00Z",
             )

@@ -31,5 +31,7 @@ include = [
   "fortuna_api_local_accounts_authenticate",
   "fortuna_api_accounts_get_by_id",
   "fortuna_replica_state",
+  "fortuna_replica_start",
+  "fortuna_replica_open",
   "fortuna_string_free",
 ]

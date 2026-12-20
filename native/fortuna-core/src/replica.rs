@@ -5,27 +5,50 @@
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use chrono::Utc;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
-use super::persistence::ReplicaMarker;
+use super::archive_import;
+use super::operation::{
+    self, IMPORT_ARCHIVE_NOT_BASE64, IMPORT_ARCHIVE_REQUIRED, archive_too_large,
+};
+use super::persistence::{ReplicaMarker, ReplicaStart, RestoreMode};
 use super::{
-    Core, DataOutput, FORTUNA_STATUS_CONFLICT, FORTUNA_STATUS_INTERNAL_ERROR,
-    FORTUNA_STATUS_NOT_INITIALIZED, FORTUNA_STATUS_OK, FORTUNA_STATUS_UNAUTHORIZED, INTERNAL_ERROR,
-    INVALID_JSON, NOT_INITIALIZED, current_core, read_json, serialize,
+    Core, DataOutput, FORTUNA_STATUS_ACCEPTED, FORTUNA_STATUS_BAD_REQUEST, FORTUNA_STATUS_CONFLICT,
+    FORTUNA_STATUS_INTERNAL_ERROR, FORTUNA_STATUS_NOT_INITIALIZED, FORTUNA_STATUS_OK,
+    FORTUNA_STATUS_PAYLOAD_TOO_LARGE, FORTUNA_STATUS_UNAUTHORIZED, INTERNAL_ERROR, INVALID_JSON,
+    NOT_INITIALIZED, current_core, read_json, serialize, wire_timestamp,
 };
 
 /// The core holds no local copy (409).
 pub(crate) const NOT_A_REPLICA: &str = "not-a-replica";
+/// A start in a core with a local account, records, or a copy (409).
+pub(crate) const CORE_NOT_EMPTY: &str = "core-not-empty";
 
 const INVALID_TOKEN: &str = "The token is invalid or expired.";
+const INVALID_DEVICE_KEY: &str = "The device key is invalid.";
+const DEVICE_KEY_REQUIRED: &str = "The device key must be base64 of 32 bytes.";
+const SERVER_ADDRESS_REQUIRED: &str =
+    "The server address is required and must be at most 2000 characters.";
+const SUBJECT_REQUIRED: &str = "The subject is required and must be at most 200 characters.";
+const SERVER_ADDRESS_MAXIMUM_LENGTH: usize = 2_000;
+const SUBJECT_MAXIMUM_LENGTH: usize = 200;
+/// The bytes a device key decodes to.
+const DEVICE_KEY_BYTES: usize = 32;
 
 /// The refusal `code` answers with `status`, its message beside it: the envelope's `data` is
 /// `{"code": code}` and `errors[0]` the human message.
 pub(crate) fn refusal(status: c_int, code: &str) -> (c_int, String) {
     let message = match code {
         NOT_A_REPLICA => "This core does not hold a local copy.",
+        CORE_NOT_EMPTY => {
+            "A local copy starts only in a core with no local account and no records."
+        }
         _ => "The local copy refused the request.",
     };
     let output = DataOutput {
@@ -40,8 +63,9 @@ pub(crate) fn refusal(status: c_int, code: &str) -> (c_int, String) {
 
 /// A replica request: the common `{token, route, query, body}` of the exports.
 ///
-/// `route` and `query` are read by the operations the next tasks add.
-#[derive(Debug, serde::Deserialize)]
+/// `route` and `query` are read by the operations the next tasks add. It is not `Debug`: the
+/// token and a body's `deviceKey` are never printed.
+#[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub(crate) struct ReplicaRequest {
@@ -130,4 +154,182 @@ pub(crate) fn state(request_json: *const c_char) -> (c_int, String) {
             serialize(&DataOutput::<Value>::failure(INTERNAL_ERROR)),
         ),
     }
+}
+
+fn failure(status: c_int, error: &str) -> (c_int, String) {
+    (status, serialize(&DataOutput::<Value>::failure(error)))
+}
+
+/// The device key `encoded` names: base64 (standard alphabet) of exactly 32 bytes, or `None`.
+/// The decoded key is wiped when it is dropped.
+fn device_key(encoded: Option<&Value>) -> Option<Zeroizing<Vec<u8>>> {
+    let key = Zeroizing::new(STANDARD.decode(encoded?.as_str()?).ok()?);
+    (key.len() == DEVICE_KEY_BYTES).then_some(key)
+}
+
+fn device_key_hash(key: &[u8]) -> [u8; 32] {
+    Sha256::digest(key).into()
+}
+
+/// Whether two hashes are equal, every byte compared whatever the first difference.
+fn same_hash(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    let difference = left
+        .iter()
+        .zip(right)
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (left ^ right)
+        });
+    std::hint::black_box(difference) == 0
+}
+
+/// The non-blank `name` of `body`, trimmed, if it has at most `maximum` characters.
+fn bounded_text<'a>(body: &'a Value, name: &str, maximum: usize) -> Option<&'a str> {
+    body.get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.chars().count() <= maximum)
+}
+
+/// `POST /api/replica/start`: makes this empty core a local copy of `subject`'s account on
+/// `serverAddress`, restored from the server's archive by an import job. Answers 202
+/// `{jobId, token}` at once: the token is the copy's session, which polls the job through
+/// `GET /api/me/data-import/{jobId}`. A start that fails is undone by its job.
+pub(crate) fn start(request_json: *const c_char) -> (c_int, String) {
+    let Some(core) = current_core() else {
+        return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
+    };
+    let Ok(mut request) = read_json::<ReplicaRequest>(request_json) else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON);
+    };
+    // The archive's base64 text is a third larger than the archive: it is taken out of the
+    // request, and dropped once decoded, rather than held through an inline worker's restore.
+    let encoded = request
+        .body
+        .as_mut()
+        .and_then(|body| body.get_mut("archive"))
+        .and_then(|archive| archive.get_mut("content"))
+        .map(Value::take);
+    let body = request.body.as_ref().unwrap_or(&Value::Null);
+    let mut errors = Vec::new();
+    let server_address = bounded_text(body, "serverAddress", SERVER_ADDRESS_MAXIMUM_LENGTH);
+    if server_address.is_none() {
+        errors.push(SERVER_ADDRESS_REQUIRED);
+    }
+    let subject = bounded_text(body, "subject", SUBJECT_MAXIMUM_LENGTH);
+    if subject.is_none() {
+        errors.push(SUBJECT_REQUIRED);
+    }
+    let key = device_key(body.get("deviceKey"));
+    if key.is_none() {
+        errors.push(DEVICE_KEY_REQUIRED);
+    }
+    let limit = archive_import::archive_limit();
+    let content = {
+        let encoded = encoded
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if encoded.is_empty() {
+            errors.push(IMPORT_ARCHIVE_REQUIRED);
+            Vec::new()
+        } else if encoded.len() / 4 * 3 > limit.saturating_add(2) {
+            // The size is known before the archive is decoded, so an oversized one never is.
+            if errors.is_empty() {
+                return failure(FORTUNA_STATUS_PAYLOAD_TOO_LARGE, &archive_too_large(limit));
+            }
+            Vec::new()
+        } else {
+            match STANDARD.decode(encoded) {
+                Ok(content) if !content.is_empty() => content,
+                Ok(_) => {
+                    errors.push(IMPORT_ARCHIVE_REQUIRED);
+                    Vec::new()
+                }
+                Err(_) => {
+                    errors.push(IMPORT_ARCHIVE_NOT_BASE64);
+                    Vec::new()
+                }
+            }
+        }
+    };
+    drop(encoded);
+    let (Some(server_address), Some(subject), Some(key), true) =
+        (server_address, subject, key, errors.is_empty())
+    else {
+        return (
+            FORTUNA_STATUS_BAD_REQUEST,
+            serialize(&DataOutput::<Value>::failures(
+                errors.into_iter().map(str::to_owned).collect(),
+            )),
+        );
+    };
+    if content.len() > limit {
+        return failure(FORTUNA_STATUS_PAYLOAD_TOO_LARGE, &archive_too_large(limit));
+    }
+    let hash = device_key_hash(&key);
+    drop(key);
+    // Computed before anything is written, so a failure here never leaves a start behind.
+    let Some(expires_at) = core.session_expiry() else {
+        return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR);
+    };
+    let timestamp = wire_timestamp(Utc::now());
+    let (user_id, job_id) =
+        match core
+            .store
+            .begin_replica(server_address, subject, &hash, &timestamp)
+        {
+            Ok(ReplicaStart::Started { user_id, job_id }) => (user_id, job_id),
+            Ok(ReplicaStart::NotEmpty) => return refusal(FORTUNA_STATUS_CONFLICT, CORE_NOT_EMPTY),
+            Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+        };
+    drop(request);
+    let session = core.issue_session(user_id, expires_at);
+    let store = core.store.clone();
+    core.spawn_worker(move || {
+        operation::run_data_import(&store, user_id, job_id, RestoreMode::Replica, content);
+    });
+    (
+        FORTUNA_STATUS_ACCEPTED,
+        serialize(&DataOutput::success(
+            json!({"jobId": job_id, "token": session.token}),
+            "The local copy was started.",
+        )),
+    )
+}
+
+/// `POST /api/replica/open`: a session for the copy's owner, given the device key the copy was
+/// started with. Needs no token, and works while the start's import runs.
+pub(crate) fn open(request_json: *const c_char) -> (c_int, String) {
+    let Some(core) = current_core() else {
+        return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
+    };
+    let Ok(request) = read_json::<ReplicaRequest>(request_json) else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON);
+    };
+    let Some(key) = device_key(request.body.as_ref().and_then(|body| body.get("deviceKey"))) else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, DEVICE_KEY_REQUIRED);
+    };
+    drop(request);
+    let hash = device_key_hash(&key);
+    drop(key);
+    let marker = match core.store.replica_marker() {
+        Ok(Some(marker)) => marker,
+        Ok(None) => return refusal(FORTUNA_STATUS_CONFLICT, NOT_A_REPLICA),
+        Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    };
+    if !same_hash(&hash, &marker.device_key_hash) {
+        return failure(FORTUNA_STATUS_UNAUTHORIZED, INVALID_DEVICE_KEY);
+    }
+    let Some(expires_at) = core.session_expiry() else {
+        return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR);
+    };
+    let session = core.issue_session(marker.user_id, expires_at);
+    (
+        FORTUNA_STATUS_OK,
+        serialize(&DataOutput::success(
+            json!({"token": session.token, "expiresAt": session.expires_at}),
+            "The local copy was opened.",
+        )),
+    )
 }

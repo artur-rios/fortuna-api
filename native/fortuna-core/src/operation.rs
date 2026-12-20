@@ -54,8 +54,8 @@ const LOCAL_ACCOUNT_EXISTS: &str = "A local account already exists on this insta
 const IMPORT_EMPTY: &str = "empty";
 const IMPORT_REPLACE: &str = "replace";
 const IMPORT_MODE_INVALID: &str = "The mode must be empty or replace.";
-const IMPORT_ARCHIVE_REQUIRED: &str = "An archive file is required.";
-const IMPORT_ARCHIVE_NOT_BASE64: &str = "The archive is not valid base64.";
+pub(crate) const IMPORT_ARCHIVE_REQUIRED: &str = "An archive file is required.";
+pub(crate) const IMPORT_ARCHIVE_NOT_BASE64: &str = "The archive is not valid base64.";
 const IMPORT_NOT_FOUND: &str = "The personal data archive import was not found.";
 const IMPORT_RESTORE_FAILED: &str = "The archive could not be restored.";
 /// Mirrors `LocalAccountInputLimits` in the HTTP host. Lengths count characters, not bytes.
@@ -546,6 +546,11 @@ fn request_data_import(
         Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     }
     let replace = mode == IMPORT_REPLACE;
+    let restore = if replace {
+        persistence::RestoreMode::Replace
+    } else {
+        persistence::RestoreMode::Empty
+    };
     match core.store.holds_records(user_id) {
         Ok(true) if !replace => {
             return failure(FORTUNA_STATUS_CONFLICT, persistence::ACCOUNT_NOT_EMPTY);
@@ -575,7 +580,7 @@ fn request_data_import(
         return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR);
     };
     let store = core.store.clone();
-    core.spawn_worker(move || run_data_import(&store, user_id, job_id, replace, content));
+    core.spawn_worker(move || run_data_import(&store, user_id, job_id, restore, content));
     success(
         FORTUNA_STATUS_ACCEPTED,
         serde_json::json!({"jobId": job_id, "mode": mode, "status": 1}),
@@ -583,41 +588,55 @@ fn request_data_import(
     )
 }
 
-fn archive_too_large(limit: usize) -> String {
+pub(crate) fn archive_too_large(limit: usize) -> String {
     format!("The archive exceeds the configured size limit of {limit} bytes.")
 }
 
 /// `PersonalDataImportJobHandler`: reads and checks the archive, then restores it in one
 /// transaction, or fails the import with the reason. A finished import is readable for as
-/// long as a personal-data archive is.
-fn run_data_import(
+/// long as a personal-data archive is. A local copy's start (`mode` `Replica`) that fails is
+/// undone instead: the core is left as it was before the start, and its job is gone.
+pub(crate) fn run_data_import(
     store: &persistence::NativeStore,
     user_id: Uuid,
     job_id: Uuid,
-    replace: bool,
+    mode: persistence::RestoreMode,
     content: Vec<u8>,
 ) {
+    let replica = mode == persistence::RestoreMode::Replica;
     let now = || wire_timestamp(Utc::now());
     let expiry = || wire_timestamp(Utc::now() + Duration::hours(24));
+    let fail = |reason: &str| {
+        if replica {
+            // Undone if the store still can be written; otherwise the next initialization
+            // undoes it as unfinished.
+            let _ = store.discard_replica_start(user_id);
+        } else {
+            let _ = store.fail_data_import(user_id, job_id, reason, &now(), &expiry());
+        }
+    };
     if store.begin_data_import(user_id, job_id, &now()).is_err() {
         // Failed if the store still can be written; otherwise the next start fails it as
         // interrupted, with its expiry.
-        let _ = store.fail_data_import(user_id, job_id, IMPORT_RESTORE_FAILED, &now(), &expiry());
+        fail(IMPORT_RESTORE_FAILED);
         return;
     }
-    let plan = archive_import::read(&content, &archive_import::ReadLimits::DEFAULT);
+    let read_mode = if replica {
+        archive_import::ReadMode::Replica
+    } else {
+        archive_import::ReadMode::Account
+    };
+    let plan = archive_import::read(&content, &archive_import::ReadLimits::DEFAULT, read_mode);
     drop(content);
     let reason = match plan {
         Err(reason) => reason,
-        Ok(plan) => {
-            match store.restore_archive(user_id, job_id, plan, replace, &now(), &expiry()) {
-                Ok(persistence::RestoreOutcome::Restored) => return,
-                Ok(persistence::RestoreOutcome::Refused(reason)) => reason,
-                Err(_) => IMPORT_RESTORE_FAILED.to_owned(),
-            }
-        }
+        Ok(plan) => match store.restore_archive(user_id, job_id, plan, mode, &now(), &expiry()) {
+            Ok(persistence::RestoreOutcome::Restored) => return,
+            Ok(persistence::RestoreOutcome::Refused(reason)) => reason,
+            Err(_) => IMPORT_RESTORE_FAILED.to_owned(),
+        },
     };
-    let _ = store.fail_data_import(user_id, job_id, &reason, &now(), &expiry());
+    fail(&reason);
 }
 
 /// Answers `GET /api/me/data-import/{jobId}` as `GetPersonalDataImportQueryHandler` does: another

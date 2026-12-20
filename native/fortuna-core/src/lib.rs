@@ -788,6 +788,41 @@ pub extern "C" fn fortuna_replica_state(
     guarded_call(response_json, || replica::state(request_json))
 }
 
+/// `POST /api/replica/start`, core-only (not in `fortuna_capabilities`): makes this core a local
+/// copy of a server account, restored from the server's personal-data archive.
+///
+/// Request: `{"body":{"serverAddress":"...","subject":"...","deviceKey":"<base64 of 32 bytes>",
+/// "archive":{"fileName":"...","contentType":"...","content":"<base64>"}}}`, no token. Answers 202
+/// `{jobId, token}`: the token is the copy's session, which polls the import through
+/// `fortuna_api_me_data_import_by_job_id_get`. Answers 400 listing every invalid field, 413 for an
+/// archive over the size limit and 409 `core-not-empty` in a core with a local account, records
+/// or a copy. A start that fails is undone, leaving the core as it was. Only the device key's
+/// SHA-256 is kept; the request is copied only into zeroizing memory and is never logged. The
+/// response is library-owned and must be released with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_start(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::start(request_json))
+}
+
+/// `POST /api/replica/open`, core-only (not in `fortuna_capabilities`): a session for the local
+/// copy, given the device key it was started with.
+///
+/// Request: `{"body":{"deviceKey":"<base64 of 32 bytes>"}}`, no token. Answers 200
+/// `{token, expiresAt}`, 400 for a key that is not base64 of 32 bytes, 409 `not-a-replica` in a
+/// core without a copy and 401 for another key. The request is copied only into zeroizing memory
+/// and is never logged. The response is library-owned and must be released with
+/// `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_open(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::open(request_json))
+}
+
 /// Mirror `GET /api/accounts/{id}` for the authenticated native local account.
 ///
 /// Transport metadata and route values are carried in one JSON object:
@@ -1432,7 +1467,7 @@ mod tests {
         use super::*;
 
         /// The C exports written by hand in this file; every other export is generated per route.
-        const HAND_WRITTEN_EXPORTS: [&str; 8] = [
+        const HAND_WRITTEN_EXPORTS: [&str; 10] = [
             "fortuna_capabilities",
             "fortuna_initialize",
             "fortuna_shutdown",
@@ -1441,6 +1476,8 @@ mod tests {
             "fortuna_api_local_accounts_authenticate",
             "fortuna_api_accounts_get_by_id",
             "fortuna_replica_state",
+            "fortuna_replica_start",
+            "fortuna_replica_open",
         ];
 
         /// Asserts that `symbol` reached an export: the answer is the core's own JSON envelope,
@@ -11173,11 +11210,11 @@ mod tests {
             "export-history",
         ];
 
-        fn fixture() -> Vec<u8> {
+        pub(super) fn fixture() -> Vec<u8> {
             std::fs::read(API_FIXTURE).unwrap()
         }
 
-        fn entries(content: &[u8]) -> BTreeMap<String, Vec<u8>> {
+        pub(super) fn entries(content: &[u8]) -> BTreeMap<String, Vec<u8>> {
             let mut zip = ZipArchive::new(Cursor::new(content)).unwrap();
             (0..zip.len())
                 .map(|index| {
@@ -11189,7 +11226,7 @@ mod tests {
                 .collect()
         }
 
-        fn zip_of(entries: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+        pub(super) fn zip_of(entries: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
             let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
             for (name, bytes) in entries {
                 zip.start_file(name.as_str(), SimpleFileOptions::default())
@@ -11199,7 +11236,7 @@ mod tests {
             zip.finish().unwrap().into_inner()
         }
 
-        fn json_of(entries: &BTreeMap<String, Vec<u8>>, name: &str) -> Value {
+        pub(super) fn json_of(entries: &BTreeMap<String, Vec<u8>>, name: &str) -> Value {
             serde_json::from_slice(
                 entries
                     .get(name)
@@ -12641,6 +12678,721 @@ mod tests {
                     "missingAttachments": 0, "toRefresh": []
                 }),
                 body_of(&summary)["data"]
+            );
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        // Starting a copy from the server's archive, and opening it with the device key (Task 2).
+
+        use super::data_import::{entries, fixture, json_of, zip_of};
+
+        const SERVER: &str = "https://fortuna.example";
+        const SUBJECT: &str = "sub-1";
+        /// The parts a replica start never writes: the profile updates the start's own, and a
+        /// copy skips the imports.
+        const NOT_RECORDS: [&str; 3] = ["profile", "import-jobs", "imported-records"];
+
+        /// A started copy: the start's token, its device key and its import job.
+        struct LocalCopy {
+            token: String,
+            key: String,
+            job: String,
+        }
+
+        /// Base64 of 32 random bytes: a device key.
+        fn key() -> String {
+            let mut bytes = [0_u8; 32];
+            bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+            bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+            STANDARD.encode(bytes)
+        }
+
+        /// The API's fixture with its manifest changed by `change`.
+        fn archive_with_manifest(change: impl FnOnce(&mut Value)) -> Vec<u8> {
+            let mut files = entries(&fixture());
+            let mut manifest = json_of(&files, "manifest.json");
+            change(&mut manifest);
+            files.insert(
+                "manifest.json".to_owned(),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            );
+            zip_of(&files)
+        }
+
+        /// The API's fixture, as an instance with local copies writes it.
+        fn archive_with_cursor(cursor: &str, sequence: i64) -> Vec<u8> {
+            archive_with_manifest(|manifest| {
+                manifest["syncCursor"] = Value::from(cursor);
+                manifest["syncSequence"] = Value::from(sequence);
+            })
+        }
+
+        fn start_body(key: &str, content: &str) -> String {
+            serde_json::json!({"body": {
+                "serverAddress": SERVER,
+                "subject": SUBJECT,
+                "deviceKey": key,
+                "archive": {
+                    "fileName": "fortuna-personal-data.zip",
+                    "contentType": "application/zip",
+                    "content": content
+                }
+            }})
+            .to_string()
+        }
+
+        fn start(key: &str, content: &[u8]) -> Response {
+            call(
+                fortuna_replica_start,
+                &start_body(key, &STANDARD.encode(content)),
+            )
+        }
+
+        fn open(key: &str) -> Response {
+            call(
+                fortuna_replica_open,
+                &serde_json::json!({"body": {"deviceKey": key}}).to_string(),
+            )
+        }
+
+        fn poll(token: &str, job: &str) -> Response {
+            call(
+                fortuna_api_me_data_import_by_job_id_get,
+                &serde_json::json!({"token": token, "route": {"jobId": job}}).to_string(),
+            )
+        }
+
+        /// Polls the start's job until `done` accepts the answer.
+        fn poll_until(token: &str, job: &str, done: impl Fn(&Response) -> bool) -> Response {
+            (0..500)
+                .find_map(|_| {
+                    let response = poll(token, job);
+                    if done(&response) {
+                        Some(response)
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        None
+                    }
+                })
+                .expect("the start's job did not finish")
+        }
+
+        /// Starts a copy of `content` in the initialized core and waits for its import.
+        fn start_copy_of(content: &[u8]) -> LocalCopy {
+            let key = key();
+            let started = start(&key, content);
+            assert_eq!(FORTUNA_STATUS_ACCEPTED, started.status, "{}", started.body);
+            let data = body_of(&started)["data"].clone();
+            let token = data["token"].as_str().unwrap().to_owned();
+            let job = data["jobId"].as_str().unwrap().to_owned();
+            let completed = poll_until(&token, &job, |response| {
+                response.status == FORTUNA_STATUS_OK
+                    && matches!(body_of(response)["data"]["status"].as_i64(), Some(3 | 4))
+            });
+            assert_eq!(
+                3,
+                body_of(&completed)["data"]["status"],
+                "{}",
+                completed.body
+            );
+            LocalCopy { token, key, job }
+        }
+
+        /// Initializes a core at `path` and starts a copy of the fixture in it (cursor `c-1`,
+        /// sequence 77).
+        fn start_copy(path: &Path) -> LocalCopy {
+            assert_eq!(FORTUNA_STATUS_OK, initialize(path, true).status);
+            start_copy_of(&archive_with_cursor("c-1", 77))
+        }
+
+        fn rows(path: &Path, sql: &str) -> i64 {
+            Connection::open(path)
+                .unwrap()
+                .query_row(sql, [], |row| row.get(0))
+                .unwrap()
+        }
+
+        /// The raw tables hold nothing a start writes.
+        fn assert_core_is_empty(path: &Path) {
+            for table in [
+                "native_user_profile",
+                "native_replica",
+                "native_operation_job",
+                "native_offline_record",
+                "native_audit_subject",
+                "native_audit_entry",
+            ] {
+                assert_eq!(
+                    0,
+                    rows(path, &format!("SELECT COUNT(*) FROM {table}")),
+                    "{table}"
+                );
+            }
+        }
+
+        fn assert_refused(response: &Response, status: c_int, code: &str, message: &str) {
+            assert_eq!(status, response.status, "{}", response.body);
+            let body = body_of(response);
+            assert_eq!(serde_json::json!({"code": code}), body["data"]);
+            assert_eq!(false, body["success"]);
+            assert_eq!(serde_json::json!([message]), body["errors"]);
+        }
+
+        const CORE_NOT_EMPTY_MESSAGE: &str =
+            "A local copy starts only in a core with no local account and no records.";
+
+        #[test]
+        fn given_empty_core_when_started_and_polled_then_copy_is_ready_with_the_manifest_cursor() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+
+            let copy = start_copy(&path);
+
+            let summary = state(&copy.token);
+            assert_eq!(FORTUNA_STATUS_OK, summary.status, "{}", summary.body);
+            let data = body_of(&summary)["data"].clone();
+            assert_eq!(SERVER, data["serverAddress"]);
+            assert_eq!(SUBJECT, data["subject"]);
+            assert_eq!("c-1", data["cursor"]);
+            assert_eq!(0, data["pending"]);
+            assert_eq!(0, data["conflicts"]);
+            let manifest = json_of(&entries(&fixture()), "manifest.json");
+            let expected: i64 = manifest["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|part| {
+                    let name = part["name"].as_str().unwrap();
+                    archive_format::RESTORED_PARTS.contains(&name) && !NOT_RECORDS.contains(&name)
+                })
+                .map(|part| part["count"].as_i64().unwrap())
+                .sum();
+            assert!(expected > 0);
+            assert_eq!(
+                expected,
+                rows(&path, "SELECT COUNT(*) FROM native_offline_record")
+            );
+            assert_eq!(
+                0,
+                rows(
+                    &path,
+                    "SELECT COUNT(*) FROM native_offline_record
+                     WHERE resource IN ('import-jobs', 'imported-records')"
+                )
+            );
+            assert_eq!(
+                0,
+                rows(
+                    &path,
+                    "SELECT COUNT(*) FROM native_offline_record WHERE sync_version IS NOT 77"
+                )
+            );
+            let jobs: Vec<String> = {
+                let connection = Connection::open(&path).unwrap();
+                let mut statement = connection
+                    .prepare("SELECT public_id FROM native_operation_job")
+                    .unwrap();
+                statement
+                    .query_map([], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap()
+            };
+            assert_eq!(vec![copy.job.clone()], jobs);
+            assert_eq!(
+                1,
+                rows(
+                    &path,
+                    "SELECT COUNT(*) FROM native_replica WHERE ready = 1 AND cursor = 'c-1'"
+                )
+            );
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_archive_statements_when_started_then_their_totals_are_kept_as_synced_figures() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+
+            start_copy(&path);
+
+            let statements = json_of(&entries(&fixture()), "data/credit-card-statements.json");
+            let connection = Connection::open(&path).unwrap();
+            for statement in statements["records"].as_array().unwrap() {
+                let extra: String = connection
+                    .query_row(
+                        "SELECT archive_extra_json FROM native_offline_record
+                         WHERE resource = 'statements' AND public_id = ?1",
+                        [statement["publicId"].as_str().unwrap()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let extra: Value = serde_json::from_str(&extra).unwrap();
+                for (synced, archived) in [
+                    ("syncedPurchaseTotal", "purchaseTotal"),
+                    ("syncedAmountDue", "amountDue"),
+                ] {
+                    let decimal = |value: &Value| {
+                        rust_decimal::Decimal::from_str_exact(
+                            value
+                                .as_str()
+                                .map_or_else(|| value.to_string(), str::to_owned)
+                                .as_str(),
+                        )
+                        .unwrap()
+                    };
+                    assert_eq!(
+                        decimal(&statement[archived]),
+                        decimal(&extra[synced]),
+                        "{extra}"
+                    );
+                }
+            }
+            drop(connection);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_core_with_a_local_account_when_started_then_409_core_not_empty_and_nothing_written()
+         {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            create_local_user(&path);
+
+            let refused = start(&key(), &archive_with_cursor("c-1", 77));
+
+            assert_refused(
+                &refused,
+                FORTUNA_STATUS_CONFLICT,
+                "core-not-empty",
+                CORE_NOT_EMPTY_MESSAGE,
+            );
+            assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_user_profile"));
+            assert_eq!(0, rows(&path, "SELECT COUNT(*) FROM native_replica"));
+            assert_eq!(0, rows(&path, "SELECT COUNT(*) FROM native_operation_job"));
+            assert_eq!(0, rows(&path, "SELECT COUNT(*) FROM native_offline_record"));
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_core_with_records_when_started_then_409_core_not_empty() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+            let user = Uuid::new_v4().to_string();
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO native_user_profile(public_id, display_name, created_at, updated_at)
+                     VALUES (?1, 'Owner', 't', 't')",
+                    [&user],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO native_offline_record(public_id, user_id, resource, body_json,
+                         is_deleted, created_at, updated_at)
+                     VALUES (?1, ?2, 'categories', '{}', 0, 't', 't')",
+                    params![Uuid::new_v4().to_string(), user],
+                )
+                .unwrap();
+            drop(connection);
+
+            let refused = start(&key(), &archive_with_cursor("c-1", 77));
+
+            assert_refused(
+                &refused,
+                FORTUNA_STATUS_CONFLICT,
+                "core-not-empty",
+                CORE_NOT_EMPTY_MESSAGE,
+            );
+            assert_eq!(0, rows(&path, "SELECT COUNT(*) FROM native_replica"));
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_archive_without_sync_cursor_or_sequence_when_started_then_core_is_as_before_and_can_start_again()
+         {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+            let without_cursor = archive_with_manifest(|manifest| {
+                manifest["syncSequence"] = Value::from(77);
+            });
+            let without_sequence = archive_with_manifest(|manifest| {
+                manifest["syncCursor"] = Value::from("c-1");
+            });
+
+            for content in [without_cursor, without_sequence] {
+                let key = key();
+                let started = start(&key, &content);
+                assert_eq!(FORTUNA_STATUS_ACCEPTED, started.status, "{}", started.body);
+                let data = body_of(&started)["data"].clone();
+                let token = data["token"].as_str().unwrap();
+                let job = data["jobId"].as_str().unwrap();
+
+                let gone = poll_until(token, job, |response| {
+                    response.status == FORTUNA_STATUS_NOT_FOUND
+                });
+
+                assert_eq!(FORTUNA_STATUS_NOT_FOUND, gone.status, "{}", gone.body);
+                assert_core_is_empty(&path);
+                assert_refused(
+                    &open(&key),
+                    FORTUNA_STATUS_CONFLICT,
+                    "not-a-replica",
+                    "This core does not hold a local copy.",
+                );
+            }
+            let copy = start_copy_of(&archive_with_cursor("c-2", 5));
+            assert_eq!("c-2", body_of(&state(&copy.token))["data"]["cursor"]);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_start_interrupted_when_the_core_is_initialized_again_then_core_is_as_before() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+            let user = Uuid::new_v4().to_string();
+            let job = Uuid::new_v4().to_string();
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(&format!(
+                    "INSERT INTO native_user_profile(public_id, display_name, created_at, updated_at)
+                     VALUES ('{user}', 'Fortuna', 't', 't');
+                     INSERT INTO native_replica(singleton, user_id, server_address, subject,
+                         cursor, device_key_hash, import_job_id, ready, started_at)
+                     VALUES (1, '{user}', '{SERVER}', '{SUBJECT}', NULL, zeroblob(32), '{job}',
+                         0, 't');
+                     INSERT INTO native_operation_job(public_id, user_id, kind, status, progress,
+                         request_json, created_at, updated_at)
+                     VALUES ('{job}', '{user}', '/api/me/data-import', 2, 50,
+                         '{{\"mode\":\"replica\"}}', 't', 't');
+                     INSERT INTO native_audit_subject(user_id, subject_reference)
+                     VALUES ('{user}', '{}');",
+                    Uuid::new_v4()
+                ))
+                .unwrap();
+            drop(connection);
+            stop();
+
+            assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+
+            assert_core_is_empty(&path);
+            assert_refused(
+                &open(&key()),
+                FORTUNA_STATUS_CONFLICT,
+                "not-a-replica",
+                "This core does not hold a local copy.",
+            );
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_start_in_progress_when_started_again_then_409_core_not_empty() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+            let user = Uuid::new_v4().to_string();
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(&format!(
+                    "INSERT INTO native_user_profile(public_id, display_name, created_at, updated_at)
+                     VALUES ('{user}', 'Fortuna', 't', 't');
+                     INSERT INTO native_replica(singleton, user_id, server_address, subject,
+                         cursor, device_key_hash, import_job_id, ready, started_at)
+                     VALUES (1, '{user}', '{SERVER}', '{SUBJECT}', NULL, zeroblob(32), '{}',
+                         0, 't');",
+                    Uuid::new_v4()
+                ))
+                .unwrap();
+            drop(connection);
+
+            let refused = start(&key(), &archive_with_cursor("c-1", 77));
+
+            assert_refused(
+                &refused,
+                FORTUNA_STATUS_CONFLICT,
+                "core-not-empty",
+                CORE_NOT_EMPTY_MESSAGE,
+            );
+            assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_user_profile"));
+            assert_eq!(0, rows(&path, "SELECT COUNT(*) FROM native_operation_job"));
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_start_when_its_token_polls_then_it_is_accepted() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+
+            let started = start(&key(), &archive_with_cursor("c-1", 77));
+
+            assert_eq!(FORTUNA_STATUS_ACCEPTED, started.status, "{}", started.body);
+            let data = body_of(&started)["data"].clone();
+            let polled = poll(
+                data["token"].as_str().unwrap(),
+                data["jobId"].as_str().unwrap(),
+            );
+            assert_eq!(FORTUNA_STATUS_OK, polled.status, "{}", polled.body);
+            assert_eq!("replica", body_of(&polled)["data"]["mode"]);
+            assert_eq!(data["jobId"], body_of(&polled)["data"]["jobId"]);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_bad_start_body_when_started_then_400_listing_each_field() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+            let short_key = STANDARD.encode([7_u8; 31]);
+
+            let refused = call(
+                fortuna_replica_start,
+                &serde_json::json!({"body": {
+                    "serverAddress": SERVER,
+                    "subject": "  ",
+                    "deviceKey": short_key,
+                    "archive": {"content": "not base64!"}
+                }})
+                .to_string(),
+            );
+
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                "{}",
+                refused.body
+            );
+            assert_eq!(
+                serde_json::json!([
+                    "The subject is required and must be at most 200 characters.",
+                    "The device key must be base64 of 32 bytes.",
+                    "The archive is not valid base64."
+                ]),
+                body_of(&refused)["errors"]
+            );
+            let missing = call(
+                fortuna_replica_start,
+                &serde_json::json!({"body": {}}).to_string(),
+            );
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, missing.status,
+                "{}",
+                missing.body
+            );
+            assert_eq!(
+                serde_json::json!([
+                    "The server address is required and must be at most 2000 characters.",
+                    "The subject is required and must be at most 200 characters.",
+                    "The device key must be base64 of 32 bytes.",
+                    "An archive file is required."
+                ]),
+                body_of(&missing)["errors"]
+            );
+            assert_core_is_empty(&path);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_archive_over_the_limit_when_started_then_413() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+            let content = archive_with_cursor("c-1", 77);
+            archive_import::set_import_archive_limit_for_test(content.len() - 1);
+
+            let refused = start(&key(), &content);
+
+            archive_import::set_import_archive_limit_for_test(archive_import::IMPORT_ARCHIVE_LIMIT);
+            assert_eq!(
+                FORTUNA_STATUS_PAYLOAD_TOO_LARGE, refused.status,
+                "{}",
+                refused.body
+            );
+            assert_eq!(
+                serde_json::json!([format!(
+                    "The archive exceeds the configured size limit of {} bytes.",
+                    content.len() - 1
+                )]),
+                body_of(&refused)["errors"]
+            );
+            assert_core_is_empty(&path);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_copy_when_opened_with_its_key_then_token_reads_records() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+
+            let opened = open(&copy.key);
+
+            assert_eq!(FORTUNA_STATUS_OK, opened.status, "{}", opened.body);
+            let data = body_of(&opened)["data"].clone();
+            assert!(data["expiresAt"].is_string(), "{data}");
+            let token = data["token"].as_str().unwrap();
+            assert_ne!(copy.token, token);
+            let account = call(
+                fortuna_api_accounts_get_by_id,
+                &routed(token, "00000005-0000-4000-8000-000000000001"),
+            );
+            assert_eq!(FORTUNA_STATUS_OK, account.status, "{}", account.body);
+            assert_eq!("Checking", body_of(&account)["data"]["name"]);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_copy_when_opened_with_another_key_then_401() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            start_copy(&path);
+
+            let refused = open(&key());
+
+            assert_eq!(
+                FORTUNA_STATUS_UNAUTHORIZED, refused.status,
+                "{}",
+                refused.body
+            );
+            assert_eq!(
+                serde_json::json!(["The device key is invalid."]),
+                body_of(&refused)["errors"]
+            );
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_bad_device_key_when_opened_then_400() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+
+            for bad in [
+                Value::from("not base64!"),
+                Value::from(STANDARD.encode([1_u8; 33])),
+                Value::Null,
+            ] {
+                let refused = call(
+                    fortuna_replica_open,
+                    &serde_json::json!({"body": {"deviceKey": bad}}).to_string(),
+                );
+                assert_eq!(
+                    FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                    "{}",
+                    refused.body
+                );
+                assert_eq!(
+                    serde_json::json!(["The device key must be base64 of 32 bytes."]),
+                    body_of(&refused)["errors"]
+                );
+            }
+            assert_eq!(FORTUNA_STATUS_OK, open(&copy.key).status);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_core_without_copy_when_opened_then_409_not_a_replica() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+
+            let refused = open(&key());
+
+            assert_refused(
+                &refused,
+                FORTUNA_STATUS_CONFLICT,
+                "not-a-replica",
+                "This core does not hold a local copy.",
+            );
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_uninitialized_core_when_started_or_opened_then_503() {
+            let _guard = test_guard();
+            stop();
+
+            assert_eq!(FORTUNA_STATUS_NOT_INITIALIZED, start(&key(), b"zip").status);
+            assert_eq!(FORTUNA_STATUS_NOT_INITIALIZED, open(&key()).status);
+        }
+
+        #[test]
+        fn given_restarted_core_when_opened_with_its_key_then_a_new_token_works() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+            stop();
+            assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+            assert_eq!(FORTUNA_STATUS_UNAUTHORIZED, state(&copy.token).status);
+
+            let opened = open(&copy.key);
+
+            assert_eq!(FORTUNA_STATUS_OK, opened.status, "{}", opened.body);
+            let token = body_of(&opened)["data"]["token"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let summary = state(&token);
+            assert_eq!(FORTUNA_STATUS_OK, summary.status, "{}", summary.body);
+            assert_eq!("c-1", body_of(&summary)["data"]["cursor"]);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[cfg(single_connection)]
+        #[test]
+        fn given_single_connection_mode_when_started_then_copy_is_ready_when_first_polled() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+
+            let started = start(&key(), &archive_with_cursor("c-1", 77));
+
+            assert_eq!(FORTUNA_STATUS_ACCEPTED, started.status, "{}", started.body);
+            let data = body_of(&started)["data"].clone();
+            let polled = poll(
+                data["token"].as_str().unwrap(),
+                data["jobId"].as_str().unwrap(),
+            );
+            // The job ran inline, on the one connection, before the request returned.
+            assert_eq!(3, body_of(&polled)["data"]["status"], "{}", polled.body);
+            assert_eq!(
+                "c-1",
+                body_of(&state(data["token"].as_str().unwrap()))["data"]["cursor"]
             );
             stop();
             let _ = std::fs::remove_file(path);
