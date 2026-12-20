@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::connection::{Connections, Lent};
-use crate::personal_archive::{self, PersonalDataSnapshot};
+use crate::personal_archive::{self, PersonalDataSnapshot, StoredRecord};
 
 /// What a soft delete, a restore or a hard delete did to a record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -902,7 +902,7 @@ impl NativeStore {
                 params![user],
                 |row| {
                     Ok(serde_json::json!({
-                        "publicId": row.get::<_, String>(0)?,
+                        "id": row.get::<_, String>(0)?,
                         "displayName": row.get::<_, String>(1)?,
                         "displayCurrencyCode": row.get::<_, Option<String>>(2)?,
                         "createdAt": row.get::<_, String>(3)?,
@@ -911,26 +911,50 @@ impl NativeStore {
                 },
             )
             .map_err(|_| StoreError)?;
+        // The account's name and times only: its secret and recovery codes never leave.
+        let local_account = connection
+            .query_row(
+                "SELECT public_id, name, created_at, updated_at
+                 FROM native_local_account WHERE user_id = ?1",
+                params![user],
+                |row| {
+                    Ok(serde_json::json!({
+                        "id": row.get::<_, String>(0)?,
+                        "name": row.get::<_, String>(1)?,
+                        "createdAt": row.get::<_, String>(2)?,
+                        "updatedAt": row.get::<_, String>(3)?,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(|_| StoreError)?;
 
-        let mut records = BTreeMap::<String, Vec<Value>>::new();
+        let mut records = BTreeMap::<String, Vec<StoredRecord>>::new();
         let mut statement = connection
             .prepare(
-                "SELECT resource, body_json FROM native_offline_record
+                "SELECT resource, body_json, archive_extra_json FROM native_offline_record
                  WHERE user_id = ?1 ORDER BY resource, created_at, public_id",
             )
             .map_err(|_| StoreError)?;
         let rows = statement
             .query_map(params![user], |row| {
                 let body: String = row.get(1)?;
+                let extra: Option<String> = row.get(2)?;
+                let parse = |json: &str| {
+                    serde_json::from_str::<Value>(json).map_err(|_| rusqlite::Error::InvalidQuery)
+                };
                 Ok((
                     row.get::<_, String>(0)?,
-                    serde_json::from_str(&body).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    StoredRecord {
+                        body: parse(&body)?,
+                        extra: extra.as_deref().map(parse).transpose()?,
+                    },
                 ))
             })
             .map_err(|_| StoreError)?;
         for row in rows {
-            let (resource, value) = row.map_err(|_| StoreError)?;
-            records.entry(resource).or_default().push(value);
+            let (resource, record) = row.map_err(|_| StoreError)?;
+            records.entry(resource).or_default().push(record);
         }
         drop(statement);
 
@@ -954,7 +978,9 @@ impl NativeStore {
             })
             .collect();
         Ok(PersonalDataSnapshot {
+            owner: user,
             profile,
+            local_account,
             records,
             audit_entries,
             import_jobs,
@@ -1687,6 +1713,29 @@ fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
          );
          INSERT OR IGNORE INTO native_schema_migration(version) VALUES (8);",
     )?;
+    // Version 10 (9 is a data migration): a record restored from a personal-data archive keeps
+    // the archive's fields the core has no field of its own for, or computes, beside its body,
+    // so archiving it again writes them back (`docs/archive-format.md`, *kept aside*). Only
+    // the archive code reads and writes the column.
+    let has_v10: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = 10)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v10 {
+        let transaction = connection.transaction()?;
+        if !table_has_column(&transaction, "native_offline_record", "archive_extra_json")? {
+            transaction.execute(
+                "ALTER TABLE native_offline_record ADD COLUMN archive_extra_json TEXT",
+                [],
+            )?;
+        }
+        transaction.execute(
+            "INSERT INTO native_schema_migration(version) VALUES (10)",
+            [],
+        )?;
+        transaction.commit()?;
+    }
     Ok(())
 }
 
@@ -1895,6 +1944,60 @@ mod tests {
             (4, Some("The file was empty.".to_owned())),
             job_state(&path, &finished[1])
         );
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_a_version_9_store_when_initialized_then_records_gain_the_archive_extra_column() {
+        let path = temp_database();
+        drop(NativeStore::initialize(path.clone()).unwrap());
+        let ids = seed_jobs(&path, &[]);
+        assert!(ids.is_empty());
+        let connection = Connection::open(&path).unwrap();
+        let user: String = connection
+            .query_row("SELECT public_id FROM native_user_profile", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE native_offline_record DROP COLUMN archive_extra_json;
+                 DELETE FROM native_schema_migration WHERE version = 10;",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO native_offline_record(public_id, user_id, resource, body_json,
+                     is_deleted, created_at, updated_at)
+                 VALUES ('c1', ?1, 'tags', '{\"id\":\"c1\"}', 0, 't', 't')",
+                params![user],
+            )
+            .unwrap();
+        drop(connection);
+
+        drop(NativeStore::initialize(path.clone()).unwrap());
+
+        let connection = Connection::open(&path).unwrap();
+        assert!(
+            table_has_column(&connection, "native_offline_record", "archive_extra_json").unwrap()
+        );
+        let (body, extra): (String, Option<String>) = connection
+            .query_row(
+                "SELECT body_json, archive_extra_json FROM native_offline_record",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(("{\"id\":\"c1\"}".to_owned(), None), (body, extra));
+        let applied: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = 10)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(applied);
+        drop(connection);
         remove_database(&path);
     }
 

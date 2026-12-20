@@ -704,7 +704,7 @@ fn output(
 }
 
 /// What a statement's live charges add to it: expenses less earnings.
-fn purchase_total(charges: &[Value]) -> Decimal {
+pub(crate) fn purchase_total(charges: &[Value]) -> Decimal {
     charges.iter().fold(Decimal::ZERO, |total, charge| {
         let amount = value_decimal(&charge["amount"]).unwrap_or_default();
         if charge["direction"].as_i64() == Some(2) {

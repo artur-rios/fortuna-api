@@ -455,7 +455,7 @@ pub(crate) fn suggest_category(
 
 /// The HTTP host's `Trim().ToUpperInvariant()`: a character whose upper case is more than one
 /// character (such as `ß`) is kept, as invariant simple case mapping does.
-fn normalize_name(name: &str) -> String {
+pub(crate) fn normalize_name(name: &str) -> String {
     name.trim()
         .chars()
         .map(|character| {

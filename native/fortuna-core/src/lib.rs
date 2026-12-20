@@ -19,6 +19,7 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 mod aggregation;
+mod archive_format;
 mod classification;
 mod connection;
 mod export;
@@ -1870,8 +1871,18 @@ mod tests {
                     user_id,
                     serde_json::json!({
                         "id": imported_id,
-                        "rawPayload": {"access_token":"NATIVE-ACCESS-TOKEN",
-                            "nested":{"password":"NATIVE-PASSWORD"}}
+                        "number": 1,
+                        "importJobId": Uuid::new_v4(),
+                        "rawPayload": serde_json::json!({"access_token":"NATIVE-ACCESS-TOKEN",
+                            "nested":{"password":"NATIVE-PASSWORD"}}).to_string(),
+                        "externalId": "row-1",
+                        "outcome": 1,
+                        "rejectionReason": null,
+                        "amount": 0.0001,
+                        "occurredOn": "2026-09-10",
+                        "isDeleted": false,
+                        "createdAt": "2026-09-10T01:00:00Z",
+                        "updatedAt": "2026-09-10T01:00:00Z"
                     })
                     .to_string(),
                     "2026-09-10T01:00:00Z"
@@ -1909,34 +1920,80 @@ mod tests {
             .decode(completed["data"]["contentBase64"].as_str().unwrap())
             .unwrap();
         let mut zip = ZipArchive::new(Cursor::new(content)).unwrap();
-        assert!(zip.by_name("manifest.json").is_ok());
-        assert!(zip.by_name("schemas/profile.schema.json").is_ok());
-        let mut accounts = String::new();
-        zip.by_name("data/financial-accounts.json")
+        let mut read_json = |name: &str| {
+            let mut text = String::new();
+            zip.by_name(name)
+                .unwrap()
+                .read_to_string(&mut text)
+                .unwrap();
+            (serde_json::from_str::<Value>(&text).unwrap(), text)
+        };
+        let (manifest, _) = read_json("manifest.json");
+        assert_eq!(serde_json::json!([]), manifest["missingAttachments"]);
+        let (_, profile_schema) = read_json("schemas/profile.schema.json");
+        assert!(profile_schema.contains("Fortuna UserProfile portability records"));
+        let (profile, _) = read_json("data/profile.json");
+        assert_eq!("Local User", profile["records"][0]["displayName"]);
+        assert_eq!(Value::Null, profile["records"][0]["email"]);
+        let (accounts, accounts_text) = read_json("data/financial-accounts.json");
+        assert!(accounts_text.contains(r#""openingBalance": "123456789012345.6789""#));
+        let account = &accounts["records"][0];
+        assert_eq!(account_id, account["publicId"]);
+        assert_eq!("Checking", account["accountType"]);
+        assert_eq!("EXACT ACCOUNT", account["normalizedName"]);
+        assert_eq!(profile["records"][0]["publicId"], account["userId"]);
+        assert!(account.get("id").is_none());
+        let (transactions, _) = read_json("data/transactions.json");
+        let transaction = &transactions["records"][0];
+        assert_eq!(transaction_id, transaction["publicId"]);
+        assert_eq!("0.0001", transaction["amount"]);
+        assert_eq!("BRL", transaction["currencyCode"]);
+        assert_eq!("Earning", transaction["direction"]);
+        assert_eq!(serde_json::json!([]), transaction["tagsIds"]);
+        let (imported, imported_text) = read_json("data/imported-records.json");
+        assert!(!imported_text.contains("NATIVE-ACCESS-TOKEN"));
+        assert!(!imported_text.contains("NATIVE-PASSWORD"));
+        assert!(imported_text.contains("[redacted]"));
+        assert_eq!(1, imported["records"][0]["id"]);
+        let (local_account, local_account_text) = read_json("data/local-account.json");
+        assert_eq!("Local User", local_account["records"][0]["name"]);
+        assert!(!local_account_text.contains("argon2"));
+        assert!(!local_account_text.to_lowercase().contains("secret"));
+        let (attachments, _) = read_json("data/attachments.json");
+        let attachment_path = attachments["records"][0]["archivePath"]
+            .as_str()
             .unwrap()
-            .read_to_string(&mut accounts)
-            .unwrap();
-        assert!(accounts.contains(r#""openingBalance": "123456789012345.6789""#));
-        let mut imported = String::new();
-        zip.by_name("data/imported-records.json")
-            .unwrap()
-            .read_to_string(&mut imported)
-            .unwrap();
-        assert!(!imported.contains("NATIVE-ACCESS-TOKEN"));
-        assert!(!imported.contains("NATIVE-PASSWORD"));
-        assert!(imported.contains("[redacted]"));
-        let attachment_path = (0..zip.len())
-            .find_map(|index| {
-                let name = zip.by_index(index).ok()?.name().ok()?.into_owned();
-                name.starts_with("attachments/").then_some(name)
-            })
-            .expect("attachment file missing");
+            .to_owned();
+        assert_eq!(
+            format!(
+                "attachments/{}/receipt.pdf",
+                attachments["records"][0]["publicId"]
+                    .as_str()
+                    .unwrap()
+                    .replace('-', "")
+            ),
+            attachment_path
+        );
+        assert_eq!(
+            serde_json::json!([attachment_path]),
+            manifest["attachments"]
+        );
         let mut attachment_bytes = Vec::new();
         zip.by_name(&attachment_path)
             .unwrap()
             .read_to_end(&mut attachment_bytes)
             .unwrap();
         assert_eq!(b"%PDF-native attachment", attachment_bytes.as_slice());
+        let mut everything = String::new();
+        for index in 0..zip.len() {
+            let mut entry = zip.by_index(index).unwrap();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            everything.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        assert!(!everything.contains("correct-horse-battery-staple"));
+        assert!(!everything.contains("$argon2"));
+        assert!(!everything.contains(&token));
 
         stop();
         assert_eq!(0, OUTSTANDING_STRINGS.load(Ordering::SeqCst));
