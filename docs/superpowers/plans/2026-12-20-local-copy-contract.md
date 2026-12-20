@@ -1,0 +1,115 @@
+# Local copies — the contract between the plans
+
+**Spec:** `docs/superpowers/specs/2026-12-20-fortuna-local-copy-sync-design.md`; requirements fortuna-api FR-SY-01..34
+(SRD §3.16) and fortuna-ui FR-SY-01..17 (SRD §3.18).
+
+Three plans meet here: `2026-12-20-local-copy-server.md` (fortuna-api), `2026-12-20-local-copy-core.md`
+(`native/fortuna-core`) and `2026-12-20-local-copy-app.md` (fortuna-ui). Each implements its side of what follows
+exactly; nothing here is restated in their tasks. A change to this file changes all three plans.
+
+## 1. Words
+
+- **Resource**: the personal-data archive's part name (`financial-accounts`, `credit-cards`,
+  `credit-card-statements`, `investments`, `investment-movements`, `investment-valuations`, `transactions`,
+  `transfers`, `installment-plans`, `recurring-transactions`, `categories`, `tags`, `counterparties`, `budgets`,
+  `goals`, `attachments`), plus `profile`. `import-jobs` and `imported-records` are never synced.
+- **Record**: one record in the archive's record format for its part (the format `to_archive_record` /
+  `from_archive_record_at` and the server's archive builder already write and read), carrying every field the
+  server owns. `profile`'s record is `{ "displayName": string|null, "displayCurrency": string }`.
+- **Version**: a positive 64-bit integer, the record's current `sync_change` sequence. Written in JSON as a number.
+- **Cursor**: an opaque string the server makes and the device only stores and sends back.
+
+## 2. Server headers (every write route that the core also answers)
+
+| Header | Direction | Value |
+|---|---|---|
+| `Fortuna-Assigned-Ids` | request | JSON object, role → GUID (`"d"` format, lowercase). Roles below. |
+| `Fortuna-Replay-Id` | request | GUID. Present on every replayed request and every Redo. |
+| `If-Match` | request | The base version as a quoted entity tag: `"42"`. On every update, delete, restore and purge a device replays. The server refuses when the record's current version is **greater than** the base (versions only grow within an account), so a record the device knows only from its starting archive uses the archive's `syncSequence` as its base, and a record never journaled has version 0. |
+| `Fortuna-Versions` | response, every 2xx write | JSON `{"versions":{"<id>":<version>,…},"purged":["<id>",…]}`: every synced record the request changed, plus the current version of every server record named in `Fortuna-Superseded` (changed or not). |
+| `Fortuna-Superseded` | response, when not empty | JSON object, device id → server id. Each mapping is stored in the write's own transaction (with the replay id, kept as long as receipts), so an answer given by the crash rule carries it too. |
+| `Fortuna-Replayed` | response | `true` when the answer came from a receipt or from the crash rule (FR-SY on receipts). |
+
+Roles, exactly: `id`, `outbound`, `inbound`, `transfer`, `charge:{n}` (1-based),
+`statement:{cardId}:{closingDate}` (closing date `yyyy-MM-dd`), `occurrence:{ruleId}:{date}` (`yyyy-MM-dd`),
+`counterparty:{normalizedName}`, `tag:{normalizedName}`, `category:{normalizedPath}` (names normalized as each side
+already normalizes them, joined with `/`), `category:transfers`. Ids inside roles are lowercase `"d"` GUIDs.
+A fixture `sync-roles.json` at `tests/Presentation/ArturRios.Fortuna.WebApi.Tests/Sync/Fixtures/` (server) and its
+copy at `native/fortuna-core/tests/fixtures/sync-roles.json` lists, per write route, a request and three role lists:
+`roles` (both sides create the record under that role), `deviceOnly` (the core creates it and the server drops it,
+e.g. the next cycle's statement the core opens when one is closed) and `serverOnly` (the server creates it with its own
+id, e.g. a tag created by name). The server's test asserts it produces exactly `roles` + `serverOnly` and honours
+`roles`; the core's test asserts it produces exactly `roles` + `deviceOnly`. A test on each side fails when the two
+files differ.
+
+Refusals: the code is in the envelope's `data.code` and the human message in `errors[0]`, as `BillingRefusal` already
+does and the app's `Failure.code` reads. This holds for every code in this contract, the core's included:
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `invalid-assigned-ids` | header not a JSON object of role → GUID |
+| 409 | `id-taken` | an assigned id used by another account, or by another resource in this account |
+| 412 | `changed-since` | the record's current version is greater than `If-Match` |
+| 410 | `cursor-expired` | the cursor precedes a removed tombstone |
+| 400 | `invalid-cursor` | malformed cursor, another account's cursor, `limit` < 1 or > 1,000, more than 500 ids |
+| 404 | — | `/api/sync/*` while `FORTUNA_SYNC_ENABLED` is off |
+
+## 3. Server routes (server-only; the core build excludes `/api/sync`)
+
+- `GET /api/server` gains `localCopies: boolean`.
+- `GET /api/sync/changes?after={cursor}&limit={n}` (no `after`: from the start; `limit` default 500) →
+  `{ "changes": [Change], "rates": [Rate], "cursor": string, "hasMore": boolean }`.
+  - `Change = { "sequence": number, "resource": string, "id": string, "kind": "upsert"|"purge", "version": number,
+    "record": object|null }` (`record` null for a purge; `version` is the sequence).
+  - `Rate = { "baseCurrency": string, "quoteCurrency": string, "rateDate": "yyyy-MM-dd", "source":
+    "published"|"manual", "rate": string }` (`rate` as an exact decimal string). Rates are upserts keyed by the
+    first four fields.
+- `GET /api/sync/records?ids={id},{id}…` (at most 500) → `{ "records": [Change] }`, one per id asked; an id the
+  account doesn't have comes back as `kind: "purge"` with `version` 0 and `resource` null.
+- The personal-data archive built by `POST /api/me/data-export` on an instance with local copies has
+  `"syncCursor": string` and `"syncSequence": number` in its manifest: the account's cursor and its account sequence,
+  both read before the archive was built.
+
+## 4. Core replica operations (core-only, hand-written exports beside `fortuna_capabilities`)
+
+The app calls them through its existing core envelope (`{token, route, query, body}` → status + `{data, messages,
+errors, timestamp, success}`). fortuna-ui adds them to its route table by hand. Outside a local copy every one but
+`start` answers **409 `not-a-replica`**.
+
+| Symbol | Route | Auth | Body → data |
+|---|---|---|---|
+| `fortuna_replica_start` | `POST /api/replica/start` | none; refused 409 `core-not-empty` unless the core has no local account and no records | `{serverAddress, subject, deviceKey, archive: {fileName, contentType, content(base64)}}` → 202 `{jobId, token}`: the replica's identity exists from this call, and `token` is its session, used to poll the existing `GET /api/me/data-import/{jobId}`. A start that fails or is interrupted leaves the core as it was before the call (no records, no identity, no marker, no key), so it can be started again. On completion the core is a replica of that subject, its cursor is the manifest's `syncCursor`, every restored record's version is the manifest's `syncSequence`, and `import-jobs`/`imported-records` are skipped. |
+| `fortuna_replica_open` | `POST /api/replica/open` | none | `{deviceKey}` → 200 `{token, expiresAt}`; 409 `not-a-replica` when the core holds no local copy (no marker), 401 on a wrong key. `deviceKey` is base64 of 32 bytes; the core keeps only its SHA-256. |
+| `fortuna_replica_state` | `GET /api/replica` | token | → `{serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh: [string]}`. `toRefresh` holds the ids a `refuse` answered that no `records` call has applied yet; the app fetches and applies them at the start of every cycle, so an interrupted refusal is finished later. |
+| `fortuna_replica_outbox` | `GET /api/replica/outbox?limit={n}` | token | → `{entries: [Entry]}`, oldest first. `Entry = {sequence, replayId, method, route, query, body, upload: {fileName, contentType, content}|null, assignedIds, baseVersions: {<id>: version}, ifMatch: number|null, madeAt}`. `route` is the concrete path (ids filled in). `ifMatch` is the base version of the record the route targets, computed by the core; the app sends it as `If-Match` when it isn't null and never derives one itself. An `upload` is rebuilt by the app as `multipart/form-data` with the file in the field `File` (the API's field name for `POST /api/transactions/{id}/attachments`). |
+| `fortuna_replica_settle` | `POST /api/replica/outbox/{sequence}/settle` | token | `{versions, purged, superseded}` (the server's response headers) → 200. Stores versions, rewrites superseded ids, removes the entry's assigned ids that are neither versioned nor superseded, and substitutes new versions into later entries' `baseVersions`. |
+| `fortuna_replica_refuse` | `POST /api/replica/outbox/{sequence}/refuse` | token | `{status, code, message}` → 200 `{ids: [string]}`: moves the entry and every later entry naming one of its records (transitively) to the conflicts, and answers every id those entries touched or created; the app fetches them with `/api/sync/records` and applies them with `records`. |
+| `fortuna_replica_records` | `POST /api/replica/records` | token | `{records: [Change]}` → 200. Verbatim apply; removes the applied ids from `toRefresh`; 409 `outbox-not-empty` if a pending entry names one of them. |
+| `fortuna_replica_changes` | `POST /api/replica/changes` | token | `{changes: [Change], rates: [Rate], cursor, hasMore}` → 200. Verbatim apply and cursor stored in one transaction; 409 `outbox-not-empty` while any entry is pending; on `hasMore: false` recomputes the statement offsets touched since the last catch-up. |
+| `fortuna_replica_conflicts` | `GET /api/replica/conflicts` | token | → `{conflicts: [Conflict]}`, oldest first. `Conflict = Entry + {id, refusedAt, status, code, message, dependsOn: sequence|null}` |
+| `fortuna_replica_discard` | `DELETE /api/replica/conflicts/{id}` | token | → 204. The app also calls it after a successful Redo. |
+| `fortuna_replica_conflict_refused` | `PUT /api/replica/conflicts/{id}` | token | `{status, code, message}` → 204: a Redo refused again keeps the conflict with the new reason. |
+| `fortuna_replica_attachments_missing` | `GET /api/replica/attachments/missing?limit={n}` | token | → `{ids: [string]}` attachments whose file isn't stored, newest first |
+| `fortuna_replica_attachment_content` | `PUT /api/replica/attachments/{id}/content` | token | `{content(base64)}` → 204 |
+| `fortuna_replica_end` | `POST /api/replica/end` | token | `{keep: boolean}` → 200. `keep: false` erases every record, the outbox, the conflicts, the replica marker and the key. `keep: true` drops the outbox, the conflicts, the marker and the key, and leaves the records to the local account the app creates next with the existing `POST /api/local-accounts`, which then owns them. |
+
+In a local copy the core answers **409 `replica-server-only`** to: `/api/imports/*`, `/api/import-jobs/*`,
+`/api/transactions/{id}/reconcile`, `POST /api/exchange-rates`, `POST /api/me/data-import` (its `GET` stays, for polling the start job), `/api/me/erasure`,
+`/api/local-accounts/*`. Every other write it executes in a local copy adds an outbox entry in the same transaction.
+
+A local copy's `GET /api/attachments/{id}` (and any route that serves an
+attachment's file) answers **404 `attachment-not-downloaded`** for an attachment whose file isn't stored yet; the app
+then fetches the file from the server, online only. The core's session lasts its configured lifetime: on a core 401
+in a local copy the app reopens it with `fortuna_replica_open` and retries once, and never treats it as a server
+sign-out.
+
+Every transaction that writes to synced records, a background job's included, takes the account's counter row lock
+first, before any other row lock; a PostgreSQL deadlock abort (`40P01`) is retried once.
+
+**Taking a fresh copy** (after `410 cursor-expired`, or to repair one) happens only when the outbox is empty: the app
+sends first and, while entries stay pending, keeps cycling instead. It downloads the server's archive completely
+before it calls `end` with `keep: false`, then calls `start` with it.
+
+**Ownership of shared files:** the server plan owns the `/api/sync` exclusion in `native/fortuna-core/build.rs`, the
+header's "Deliberately unavailable" comment and the unavailable-route count, because it lands first and the core build
+runs in its CI. The core plan doesn't edit them.
