@@ -1680,9 +1680,7 @@
         "body": null
       },
       "roles": [],
-      "deviceOnly": [
-        "statement:{card}:2026-02-20"
-      ],
+      "deviceOnly": [],
       "serverOnly": []
     },
     {
