@@ -100,6 +100,10 @@ graph LR
         UC92[UC-92<br/>Archive import]
     end
 
+    subgraph Sync
+        UC93[UC-93 … UC-99<br/>Local copies: feed,<br/>replay, replica]
+    end
+
     OWNER --> UC01
     OWNER --> UC07
     OWNER --> UC11
@@ -116,6 +120,7 @@ graph LR
     OWNER --> UC73
     OWNER --> UC83
     OWNER --> UC92
+    OWNER --> UC93
     RUNNER --> UC83
     RUNNER --> UC07
     RUNNER --> UC54
@@ -158,6 +163,9 @@ graph LR
 | UC-80 | HTTP only. Consent governs the hosted Pluggy processor. Native has no external processor, reports the route family unavailable, and leaves manual entry ungated. |
 | UC-83 … UC-91 | HTTP only. Plans and billing belong to a hosted instance; the native core generates none of their routes. |
 | UC-92 | HTTP + native. Natively the archive travels as base64 in the JSON body's `content`, and the import restores into the local database. |
+| UC-93 … UC-95 | HTTP only. The sync routes are server-only; the native core generates none of them. |
+| UC-96 | HTTP + native. The server builds the archive with its cursor; the core imports it through UC-92's native route and its replica operations. |
+| UC-97 … UC-99 | Native only, through the core-only replica operations (System Requirements §5.13), which have no HTTP route. |
 
 `fortuna_capabilities` returns the generated list of available operations, the exported operations
 the native core does not implement (`notImplemented`, each with its reason), and the deliberately
@@ -3117,6 +3125,256 @@ again. The core refuses an archive over 512 MiB on desktop hosts and over 128 Mi
 Android, answering `413 Content Too Large`; on every target, and on the server, an archive whose parts count
 more than 500 000 records is refused before any part is parsed.
 
+### UC-93: Read the Change Feed
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-93 |
+| **Name** | Read the Change Feed |
+| **Actors** | Account Owner (through the Fortuna Client keeping a local copy) |
+| **Description** | Take every change made to the owner's synced records since a cursor, wherever it was made, and the exchange rates changed since |
+| **Preconditions** | The instance offers local copies; with payments enabled, the owner's subscription admits the server; the client holds a cursor (UC-96) |
+| **Postconditions** | Nothing changes on the server; the client holds the page and the new cursor |
+| **Requirements** | FR-SY-01 through FR-SY-07, FR-SY-09, FR-SY-19, FR-SY-20, FR-SY-22 |
+
+**Main Flow**
+
+1. The client sends `GET /api/sync/changes?after={cursor}&limit={n}`.
+2. Fortuna reads the account's journal rows after the cursor's account part, in sequence order, at most
+   `limit` of them (500 by default).
+3. For each it answers the record's `resource`, public identifier, `version` and `kind`, and for an
+   upsert the record's current body in the personal-data archive's record format.
+4. Fortuna adds the exchange rates changed after the cursor's rate part.
+5. Fortuna answers `200 OK` with the entries, the new `cursor` and `hasMore`.
+6. The client applies the page to its local copy (UC-97), and reads again from the new cursor until
+   `hasMore` is false.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | A record changed several times since the cursor | It comes once, in its latest state and version, at the place of its last change |
+| AF-02 | A record was purged | Its entry is a tombstone, `kind` purge, with no body |
+| AF-03 | The cursor is older than the tombstones kept (FR-SY-09) | `410 Gone`; the client sends its pending changes, then takes a fresh copy (UC-96) |
+| AF-04 | The cursor is malformed or not one of the owner's | `400 Bad Request` |
+| AF-05 | `limit` is not a positive number, or is above 1 000 | `400 Bad Request` |
+| AF-06 | With payments enabled, the subscription does not admit the server | `402 Payment Required`, code `subscription-required`; the client pauses syncing and shows the billing notice |
+| AF-07 | The instance does not offer local copies | `404 Not Found` |
+
+A change committed while the page is read is either in it or after its cursor, never skipped: one
+account's changes commit in sequence order (FR-SY-02).
+
+### UC-94: Read Records by Id
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-94 |
+| **Name** | Read Records by Id |
+| **Actors** | Account Owner (through the Fortuna Client keeping a local copy) |
+| **Description** | Read the server's current state of chosen records, so a device undoes a change the server refused |
+| **Preconditions** | The instance offers local copies; with payments enabled, the owner's subscription admits the server |
+| **Postconditions** | Nothing changes |
+| **Requirements** | FR-SY-08, FR-SY-19, FR-SY-20 |
+
+**Main Flow**
+
+1. The client sends `GET /api/sync/records?ids=…` with the public identifiers of every record a refused
+   change touched or created.
+2. Fortuna answers `200 OK` with, for each identifier, the record's current body and version.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | The account holds no record under an identifier, another user's record included | That identifier is answered *purged*, and the device removes its record |
+| AF-02 | An identifier is not a well-formed GUID | `400 Bad Request` |
+| AF-03 | With payments enabled, the subscription does not admit the server | `402 Payment Required`, code `subscription-required` |
+| AF-04 | The instance does not offer local copies | `404 Not Found` |
+
+### UC-95: Replay a Device's Change
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-95 |
+| **Name** | Replay a Device's Change |
+| **Actors** | Account Owner (through the Fortuna Client keeping a local copy) |
+| **Description** | Apply on the server, once, a write first made in a local copy, keeping the identifiers the device assigned |
+| **Preconditions** | The client is signed in as the Heimdall subject the copy was made for (BR-60); with payments enabled, the owner's subscription admits the server |
+| **Postconditions** | The write is applied once, or refused with nothing changed; either answer is kept as the replay's receipt |
+| **Requirements** | FR-SY-10 through FR-SY-18, FR-SY-20 |
+
+**Main Flow**
+
+1. The client sends the outbox entry's request — its method, route, query and body — with
+   `Fortuna-Replay-Id`, `Fortuna-Assigned-Ids` and, for an update, delete, restore or purge, `If-Match`
+   with the version the device based it on.
+2. Fortuna finds no receipt for the replay identifier in the account.
+3. Fortuna finds the target's current version equal to `If-Match`.
+4. Fortuna applies the write by its own rules, creating each record under the identifier its role names,
+   and journals every record it changes with the replay identifier (FR-SY-01).
+5. Fortuna answers as it answers that route, with `Fortuna-Versions` (each changed record's new version,
+   the purged identifiers) and, when it matched a natural key, `Fortuna-Superseded`.
+6. Right after the write commits, Fortuna keeps the answer as the replay's receipt.
+7. The client settles the entry in its local copy (UC-98).
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | A receipt exists for the replay identifier | Fortuna answers the receipt's status, headers and body; nothing is applied again |
+| AF-02 | No receipt, but the target's journal row carries the replay identifier (the process stopped between the write and its receipt) | Answered as applied, with the current versions |
+| AF-03 | The target's current version differs from `If-Match` | `412 Precondition Failed`, code `changed-since`; nothing changes |
+| AF-04 | A create's `id` already names a record of the same account and resource | Treated as already applied: the existing record is answered, unchanged |
+| AF-05 | An assigned identifier is used by another account | `409 Conflict`, code `id-taken`, saying nothing about the record that has it; nothing changes |
+| AF-06 | An assigned identifier is not a well-formed GUID | `400 Bad Request`, naming the header |
+| AF-07 | The write finds a statement, counterparty, tag, category, the "Transfers" category or a recurring occurrence by its natural key | The existing record is used; `Fortuna-Superseded` maps the device's identifier to it, and the device rewrites its references |
+| AF-08 | An assigned identifier is neither created under nor superseded | It is dropped; the device removes its record, and the server's own arrives through the feed |
+| AF-09 | The server refuses the write by its rules (`400`, `403`, `404`, `409`, `413`, `422`) | The refusal is answered as to any client and kept as the receipt; the client moves the entry to the conflict list (UC-98 AF-04) |
+| AF-10 | A foreign-currency amount is converted at the server's own rate | Applied; the server's figure reaches the device through the feed and is not a conflict |
+| AF-11 | A write carries no `If-Match` | It behaves as any write: the last writer wins |
+| AF-12 | With payments enabled, the subscription does not admit the server | `402 Payment Required`, code `subscription-required`; nothing is applied, the client pauses and keeps the entry |
+
+`Fortuna-Assigned-Ids` is honoured on every write from any client; a client in server-only mode sends none,
+and its writes behave as before. File imports are not replayed: in a local copy they are sent to the
+server and their results arrive through the feed (UC-59, UC-60).
+
+### UC-96: Start a Local Copy
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-96 |
+| **Name** | Start a Local Copy |
+| **Actors** | Account Owner, Fortuna Client, Job Runner |
+| **Description** | Download the owner's data into the device's native core with the cursor it was taken at, so the copy syncs from there |
+| **Preconditions** | The instance offers local copies; with payments enabled, the owner's subscription admits the server; the device's core is empty |
+| **Postconditions** | The core holds a local copy of the owner's data, with its replica marker, device key and cursor |
+| **Requirements** | FR-SY-19, FR-SY-21, FR-SY-23, FR-SY-24, FR-SY-33 |
+
+**Main Flow**
+
+1. The client reads `GET /api/server` and finds that the instance offers local copies.
+2. The client requests the owner's personal-data archive (UC-79).
+3. The runner reads the account's cursor, then builds the archive.
+4. The client reads the job's handle until it reports `Completed`, and takes the archive and its cursor.
+5. The client starts a local copy in the core (§5.13 of the System Requirements) with the server's
+   address, the owner's Heimdall subject and a new device key, which it keeps in the platform's secure
+   store.
+6. The core imports the archive into its empty database (UC-92, natively), and records the replica marker,
+   the device key's hash and the cursor.
+7. The client reads the feed from that cursor (UC-93) and applies it (UC-97).
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | A record changed between the cursor's read and the archive's build | It comes again through the feed; applying it twice is harmless (FR-SY-32) |
+| AF-02 | The core holds data | Refused, as UC-92 AF-01; the device's data is moved first, as Project 2's moves do (BR-56) |
+| AF-03 | The instance does not offer local copies | The client does not offer the choice; the sync routes answer `404 Not Found` |
+| AF-04 | The archive import fails | The core is left empty and holds no local copy; the owner starts again |
+| AF-05 | With payments enabled, the subscription does not admit the server | `402 Payment Required`, code `subscription-required` |
+
+### UC-97: Take in the Server's Changes
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-97 |
+| **Name** | Take in the Server's Changes |
+| **Actors** | Fortuna Client |
+| **Description** | Apply a page of the change feed to a local copy exactly as the server holds it |
+| **Preconditions** | The core holds a local copy, opened with its device key; its outbox is empty |
+| **Postconditions** | The copy holds the server's state of every record in the page, its versions and the new cursor |
+| **Requirements** | FR-SY-27, FR-SY-31, FR-SY-32 |
+
+**Main Flow**
+
+1. The client passes a page read through UC-93 to the core's *Apply feed entries* operation.
+2. The core applies each entry verbatim: an upsert by public identifier, keeping the server's timestamps,
+   lifecycle state and server-owned fields through the archive's record mapping, or a purge. It runs no
+   business rule and adds no outbox entry.
+3. The core stores each record's version and the new cursor, in the same transaction.
+4. After the page with `hasMore` false, the core recomputes the statement offsets of every statement whose
+   record or charges changed in the catch-up, so its totals equal the server's.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | The outbox holds a pending entry | `409 Conflict`, code `outbox-not-empty`; nothing is applied, and the client sends the outbox first (UC-95) |
+| AF-02 | An entry is already applied | Applying it again leaves the copy as it was |
+| AF-03 | The page carries exchange rates | They are applied as instance data |
+| AF-04 | The core does not hold a local copy | Refused; nothing is applied |
+
+### UC-98: Record and Settle a Local Copy's Changes
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-98 |
+| **Name** | Record and Settle a Local Copy's Changes |
+| **Actors** | Account Owner, Fortuna Client |
+| **Description** | Keep every write made in a local copy for replay, and settle or refuse each one by the server's answer |
+| **Preconditions** | The core holds a local copy, opened with its device key |
+| **Postconditions** | Every write applied in the copy is pending, settled, or in the conflict list |
+| **Requirements** | FR-SY-25, FR-SY-26, FR-SY-28, FR-SY-29, FR-SY-30 |
+
+**Main Flow**
+
+1. The owner makes a change; the client sends the write to the core.
+2. The core applies it, filling the role → identifier map of every record it creates, and in the same
+   transaction records an outbox entry with the request, the map, a new replay identifier and the base
+   version of each record the write targets.
+3. The core answers the write with the map.
+4. When the server can be reached, the client reads the pending entries in order and replays each
+   (UC-95).
+5. On a `2xx`, the client settles the entry in the core: the versions the server returned are stored,
+   each superseded identifier is rewritten in every record that refers to it and the device's record
+   removed, and each dropped record removed.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | The core refuses the write | No entry is recorded |
+| AF-02 | A read, an export or a report | No entry is recorded |
+| AF-03 | An Excel or PDF import, a manual exchange rate, or a local-account route | Refused by the core, doing no work; file imports and manual rates are sent to the server |
+| AF-04 | The server refuses the entry (`400`, `403`, `404`, `409`, `412`, `413`, `422`) | The client reads the records it touched or created (UC-94) and moves the entry to the conflict list with the server's status and message; the core takes in those records verbatim; the client goes on with the next entry |
+| AF-05 | The server cannot be reached, times out or answers `5xx` | The entry stays pending; the client retries later |
+| AF-06 | The server answers `401` or `402` | The entry stays pending until the same subject signs in again, or the subscription admits the server |
+| AF-07 | The owner redoes a conflict and the server accepts it | The client takes in the server's state of the records it touched and the core removes the conflict |
+| AF-08 | The owner redoes a conflict and the server refuses it again | The conflict stays, with the new reason |
+| AF-09 | The owner discards a conflict | The core removes it |
+
+Conflicts are listed oldest first, because a later one may depend on an earlier one. Redoing one sends it
+straight to the server with a new replay identifier, the same body and assigned identifiers, and the
+current version as its base; it does not go back through the core. The conflict list on screen is
+fortuna-ui's.
+
+### UC-99: End or Erase a Local Copy
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-99 |
+| **Name** | End or Erase a Local Copy |
+| **Actors** | Account Owner, Fortuna Client |
+| **Description** | Stop keeping a local copy: erase it when the device goes back to server only or the owner signs out, or keep it as free local data when the subscription ends |
+| **Preconditions** | The core holds a local copy |
+| **Postconditions** | The core holds no local copy: either nothing, or the same data as free local data |
+| **Requirements** | FR-SY-34 |
+
+**Main Flow**
+
+1. The owner turns the copy off.
+2. The client sends the pending entries first (UC-98), which needs a connection.
+3. The client asks the core to erase the copy; the core removes its data, replica marker and device key's
+   hash, and the client removes the device key from the secure store. The device works server only.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | Conflicts remain when turning the copy off | The owner discards them or keeps the copy |
+| AF-02 | The owner signs out | The copy and its device key are erased as in step 3; the next sign-in on the device downloads it again (UC-96). When changes are pending, the client first says how many, and the owner sends them, saves the whole copy as a personal-data archive and signs out, or cancels |
+| AF-03 | The subscription has ended | The client asks the core to end the copy keeping its data: the pending changes stay applied, the outbox is dropped, and the owner sets a local-account password to go on in local mode |
+
 ---
 
 ## 3. Use Case — Requirements Traceability
@@ -3214,6 +3472,13 @@ more than 500 000 records is refused before any part is parsed.
 | UC-90: Grant a Plan, Remove a Grant | FR-BL-15, FR-BL-16, FR-BL-19, FR-BL-23 |
 | UC-91: End a Subscription and Delete the Server Data | FR-BL-15 through FR-BL-18 |
 | UC-92: Import a Personal-data Archive | FR-EX-16 through FR-EX-22, FR-BL-14 |
+| UC-93: Read the Change Feed | FR-SY-01 through FR-SY-07, FR-SY-09, FR-SY-19, FR-SY-20, FR-SY-22 |
+| UC-94: Read Records by Id | FR-SY-08, FR-SY-19, FR-SY-20 |
+| UC-95: Replay a Device's Change | FR-SY-10 through FR-SY-18, FR-SY-20 |
+| UC-96: Start a Local Copy | FR-SY-19, FR-SY-21, FR-SY-23, FR-SY-24, FR-SY-33 |
+| UC-97: Take in the Server's Changes | FR-SY-27, FR-SY-31, FR-SY-32 |
+| UC-98: Record and Settle a Local Copy's Changes | FR-SY-25, FR-SY-26, FR-SY-28, FR-SY-29, FR-SY-30 |
+| UC-99: End or Erase a Local Copy | FR-SY-34 |
 
 Every `FR-<AREA>-xx` defined in [System Requirements §3](System%20Requirements%20Document.md)
 appears at least once above. The platform requirements `IR-xx` and the health check requirements
