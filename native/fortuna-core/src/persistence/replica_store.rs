@@ -20,6 +20,8 @@ use crate::capture::{CallCapture, WriteNotes};
 use crate::operation::{DEFAULT_CURRENCY, currency_supported, decimal_number, value_decimal};
 use crate::replica::{Change, FeedPage, Rate, Settlement};
 
+mod conflicts;
+
 /// The display name a copy's profile has until its archive's profile is restored.
 const STARTING_DISPLAY_NAME: &str = "Fortuna";
 
@@ -174,35 +176,38 @@ pub(crate) fn record_entry(
     Ok(())
 }
 
+/// The columns an outbox entry has, in both [`ENTRY_TABLES`], in the order [`entry_of`] reads.
+const ENTRY_COLUMNS: &str = "sequence, replay_id, method, route, query_json, body_json, \
+     upload_json, assigned_ids_json, base_versions_json, target_id, touched_json, made_at";
+
+/// The entry a row selected with [`ENTRY_COLUMNS`] first holds.
+fn entry_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxEntry> {
+    Ok(OutboxEntry {
+        sequence: row.get(0)?,
+        replay_id: row.get(1)?,
+        method: row.get(2)?,
+        route: row.get(3)?,
+        query_json: row.get(4)?,
+        body_json: row.get(5)?,
+        upload_json: row.get(6)?,
+        assigned_ids_json: row.get(7)?,
+        base_versions_json: row.get(8)?,
+        target_id: row.get(9)?,
+        touched_json: row.get(10)?,
+        made_at: row.get(11)?,
+    })
+}
+
 /// The pending entries, oldest first, at most `limit` of them.
 pub(crate) fn outbox_on(
     connection: &Connection,
     limit: Option<usize>,
 ) -> rusqlite::Result<Vec<OutboxEntry>> {
     let limit = limit.map_or(-1, |limit| i64::try_from(limit).unwrap_or(i64::MAX));
-    let mut statement = connection.prepare(
-        "SELECT sequence, replay_id, method, route, query_json, body_json, upload_json,
-                assigned_ids_json, base_versions_json, target_id, touched_json, made_at
-         FROM native_replica_outbox ORDER BY sequence LIMIT ?1",
-    )?;
-    statement
-        .query_map([limit], |row| {
-            Ok(OutboxEntry {
-                sequence: row.get(0)?,
-                replay_id: row.get(1)?,
-                method: row.get(2)?,
-                route: row.get(3)?,
-                query_json: row.get(4)?,
-                body_json: row.get(5)?,
-                upload_json: row.get(6)?,
-                assigned_ids_json: row.get(7)?,
-                base_versions_json: row.get(8)?,
-                target_id: row.get(9)?,
-                touched_json: row.get(10)?,
-                made_at: row.get(11)?,
-            })
-        })?
-        .collect()
+    let mut statement = connection.prepare(&format!(
+        "SELECT {ENTRY_COLUMNS} FROM native_replica_outbox ORDER BY sequence LIMIT ?1"
+    ))?;
+    statement.query_map([limit], entry_of)?.collect()
 }
 
 /// What [`NativeStore::begin_replica`] did.

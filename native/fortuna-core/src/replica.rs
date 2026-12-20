@@ -23,10 +23,10 @@ use super::persistence::{
 };
 use super::{
     Core, DataOutput, FORTUNA_STATUS_ACCEPTED, FORTUNA_STATUS_BAD_REQUEST, FORTUNA_STATUS_CONFLICT,
-    FORTUNA_STATUS_INTERNAL_ERROR, FORTUNA_STATUS_NOT_FOUND, FORTUNA_STATUS_NOT_INITIALIZED,
-    FORTUNA_STATUS_OK, FORTUNA_STATUS_PAYLOAD_TOO_LARGE, FORTUNA_STATUS_UNAUTHORIZED,
-    INTERNAL_ERROR, INVALID_JSON, NOT_INITIALIZED, current_core, read_json, serialize,
-    wire_timestamp,
+    FORTUNA_STATUS_INTERNAL_ERROR, FORTUNA_STATUS_NO_CONTENT, FORTUNA_STATUS_NOT_FOUND,
+    FORTUNA_STATUS_NOT_INITIALIZED, FORTUNA_STATUS_OK, FORTUNA_STATUS_PAYLOAD_TOO_LARGE,
+    FORTUNA_STATUS_UNAUTHORIZED, INTERNAL_ERROR, INVALID_JSON, NOT_INITIALIZED, current_core,
+    read_json, serialize, wire_timestamp,
 };
 
 /// The core holds no local copy (409).
@@ -616,6 +616,147 @@ pub(crate) fn settle(request_json: *const c_char) -> (c_int, String) {
         ),
         Ok(SettleOutcome::NotFound) => failure(FORTUNA_STATUS_NOT_FOUND, ENTRY_NOT_FOUND),
         Ok(SettleOutcome::Refused(reason)) => failure(FORTUNA_STATUS_BAD_REQUEST, &reason),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+/// A dependant's refusal code: the server refused an earlier change it names.
+pub(crate) const DEPENDS_ON_REFUSED: &str = "depends-on-refused-change";
+/// A dependant's refusal message.
+pub(crate) const DEPENDS_ON_REFUSED_MESSAGE: &str = "depends on a refused change";
+
+const REFUSAL_INVALID: &str = "The body must be the server's refusal: {status, code, message}, \
+     with a status from 400 to 599 and a message.";
+const CONFLICT_NOT_FOUND: &str = "The conflict was not found.";
+
+/// Why the server refused a change (contract section 4, refuse): its status, its refusal code
+/// (`data.code`) or none, and its message (`errors[0]`).
+#[derive(serde::Deserialize)]
+pub(crate) struct ServerRefusal {
+    pub(crate) status: i64,
+    #[serde(default)]
+    pub(crate) code: Option<String>,
+    pub(crate) message: String,
+}
+
+impl ServerRefusal {
+    /// The refusal `body` holds, or `None` when it is not one: a status that is not a whole
+    /// number from 400 to 599, a code that is not text, or a message that is blank or absent.
+    fn of(body: Value) -> Option<Self> {
+        serde_json::from_value::<Self>(body).ok().filter(|refusal| {
+            (400..=599).contains(&refusal.status) && !refusal.message.trim().is_empty()
+        })
+    }
+}
+
+/// The request of a replica operation and its core, once the copy's owner is checked (see
+/// [`copy_session`]).
+fn copy_request(
+    request_json: *const c_char,
+) -> Result<(Arc<Core>, ReplicaRequest), (c_int, String)> {
+    let Some(core) = current_core() else {
+        return Err(failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED));
+    };
+    let Ok(mut request) = read_json::<ReplicaRequest>(request_json) else {
+        return Err(failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON));
+    };
+    copy_session(&core, &mut request)?;
+    Ok((core, request))
+}
+
+/// The route's conflict `{id}`, as the conflicts store it (a lowercase GUID), or `None`.
+fn route_conflict(value: Option<&Value>) -> Option<String> {
+    Uuid::parse_str(value?.as_str()?.trim())
+        .ok()
+        .map(|id| id.to_string())
+}
+
+fn no_content(message: &str) -> (c_int, String) {
+    (
+        FORTUNA_STATUS_NO_CONTENT,
+        serialize(&DataOutput::success(Value::Null, message)),
+    )
+}
+
+/// `POST /api/replica/outbox/{sequence}/refuse`: the pending entry the server refused, and the
+/// later entries that depend on it, moved to the conflicts; answers the ids of the records
+/// they touched or created, for the app to read from the server and apply with `records`.
+pub(crate) fn refuse(request_json: *const c_char) -> (c_int, String) {
+    let (core, mut request) = match copy_request(request_json) {
+        Ok(session) => session,
+        Err(refused) => return refused,
+    };
+    let Some(refusal) = ServerRefusal::of(request.body.take().unwrap_or(Value::Null)) else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, REFUSAL_INVALID);
+    };
+    let Some(sequence) = route_sequence(request.route.get("sequence")) else {
+        return failure(FORTUNA_STATUS_NOT_FOUND, ENTRY_NOT_FOUND);
+    };
+    let timestamp = wire_timestamp(Utc::now());
+    match core.store.refuse_entry(sequence, &refusal, &timestamp) {
+        Ok(Some(ids)) => (
+            FORTUNA_STATUS_OK,
+            serialize(&DataOutput::success(
+                json!({"ids": ids}),
+                "The refused change was moved to the conflicts.",
+            )),
+        ),
+        Ok(None) => failure(FORTUNA_STATUS_NOT_FOUND, ENTRY_NOT_FOUND),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+/// `GET /api/replica/conflicts`: the changes the server refused, oldest first.
+pub(crate) fn conflicts(request_json: *const c_char) -> (c_int, String) {
+    let (core, _) = match copy_request(request_json) {
+        Ok(session) => session,
+        Err(refused) => return refused,
+    };
+    match core.store.conflicts() {
+        Ok(conflicts) => (
+            FORTUNA_STATUS_OK,
+            serialize(&DataOutput::success(
+                json!({"conflicts": conflicts}),
+                "Conflicts retrieved successfully.",
+            )),
+        ),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+/// `DELETE /api/replica/conflicts/{id}`: a conflict discarded, or redone successfully.
+pub(crate) fn discard(request_json: *const c_char) -> (c_int, String) {
+    let (core, request) = match copy_request(request_json) {
+        Ok(session) => session,
+        Err(refused) => return refused,
+    };
+    let Some(id) = route_conflict(request.route.get("id")) else {
+        return failure(FORTUNA_STATUS_NOT_FOUND, CONFLICT_NOT_FOUND);
+    };
+    match core.store.discard_conflict(&id) {
+        Ok(true) => no_content("The conflict was discarded."),
+        Ok(false) => failure(FORTUNA_STATUS_NOT_FOUND, CONFLICT_NOT_FOUND),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+/// `PUT /api/replica/conflicts/{id}`: a conflict's Redo, refused again by the server, keeps its
+/// place with the new reason.
+pub(crate) fn conflict_refused(request_json: *const c_char) -> (c_int, String) {
+    let (core, mut request) = match copy_request(request_json) {
+        Ok(session) => session,
+        Err(refused) => return refused,
+    };
+    let Some(refusal) = ServerRefusal::of(request.body.take().unwrap_or(Value::Null)) else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, REFUSAL_INVALID);
+    };
+    let Some(id) = route_conflict(request.route.get("id")) else {
+        return failure(FORTUNA_STATUS_NOT_FOUND, CONFLICT_NOT_FOUND);
+    };
+    let timestamp = wire_timestamp(Utc::now());
+    match core.store.refuse_conflict_again(&id, &refusal, &timestamp) {
+        Ok(true) => no_content("The conflict's new refusal was recorded."),
+        Ok(false) => failure(FORTUNA_STATUS_NOT_FOUND, CONFLICT_NOT_FOUND),
         Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     }
 }

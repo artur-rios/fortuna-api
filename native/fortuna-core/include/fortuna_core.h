@@ -29,6 +29,11 @@
 #define FORTUNA_STATUS_ACCEPTED 202
 
 /**
+ * The operation succeeded and answers nothing: the envelope is a success with `data: null`.
+ */
+#define FORTUNA_STATUS_NO_CONTENT 204
+
+/**
  * The JSON request or initialization configuration is invalid.
  */
 #define FORTUNA_STATUS_BAD_REQUEST 400
@@ -226,6 +231,62 @@ int fortuna_replica_records(const char *request_json, char **response_json);
  * response is library-owned and must be released with `fortuna_string_free`.
  */
 int fortuna_replica_settle(const char *request_json, char **response_json);
+
+/**
+ * `POST /api/replica/outbox/{sequence}/refuse`, core-only (not in `fortuna_capabilities`): moves
+ * the outbox entry the server refused, and every later entry that names or touched one of its
+ * records (transitively), to the conflicts, in one transaction.
+ *
+ * Request: `{"token":"...","route":{"sequence":3},"body":{"status":412,"code":"changed-since",
+ * "message":"..."}}`: the server's status (400 to 599), its refusal code (or null) and its
+ * message (required). The refused entry keeps the server's reason; each dependant gets the
+ * same status, the code `depends-on-refused-change`, the message `depends on a refused change`
+ * and, in `dependsOn`, the sequence of the earliest moved entry it names. Answers 200 `{ids}`:
+ * every id the moved entries touched or created, sorted, which the app reads through
+ * `GET /api/sync/records` and applies with `fortuna_replica_records`; they stay in the state's
+ * `toRefresh` until then, across restarts. Refusing a sequence that is already a conflict
+ * answers the same ids again and changes nothing. Answers 400 for an invalid body, 404 when no
+ * entry or conflict has that sequence, 409 `not-a-replica` in a core without a copy and 401 for
+ * a token that is not the copy's owner's. The records are left as they are. The response is
+ * library-owned and must be released with `fortuna_string_free`.
+ */
+int fortuna_replica_refuse(const char *request_json, char **response_json);
+
+/**
+ * `GET /api/replica/conflicts`, core-only (not in `fortuna_capabilities`): the changes the server
+ * refused, oldest first by sequence, `{conflicts: [Conflict]}`.
+ *
+ * Request: `{"token":"..."}`. A conflict is an outbox entry (`fortuna_replica_outbox`'s `Entry`,
+ * `ifMatch` included) plus `{id, refusedAt, status, code, message, dependsOn}`. Answers 409
+ * `not-a-replica` in a core without a copy and 401 for a token that is not the copy's owner's.
+ * The response is library-owned and must be released with `fortuna_string_free`.
+ */
+int fortuna_replica_conflicts(const char *request_json, char **response_json);
+
+/**
+ * `DELETE /api/replica/conflicts/{id}`, core-only (not in `fortuna_capabilities`): removes a
+ * conflict, discarded by the user or redone successfully.
+ *
+ * Request: `{"token":"...","route":{"id":"<conflict id>"}}`. Answers 204 with `data: null`, 404
+ * for an unknown id, 409 `not-a-replica` in a core without a copy and 401 for a token that is
+ * not the copy's owner's. It touches neither the records nor the outbox. The response is
+ * library-owned and must be released with `fortuna_string_free`.
+ */
+int fortuna_replica_discard(const char *request_json, char **response_json);
+
+/**
+ * `PUT /api/replica/conflicts/{id}`, core-only (not in `fortuna_capabilities`): records that the
+ * server refused a conflict's Redo again.
+ *
+ * Request: `{"token":"...","route":{"id":"<conflict id>"},"body":{"status":409,"code":"...",
+ * "message":"..."}}`, validated as `fortuna_replica_refuse`'s. The conflict takes the new
+ * status, code, message and refusal time, and no longer depends on another (the server refused
+ * it on its own); it keeps its place in the list. Answers 204 with `data: null`, 400 for an
+ * invalid body, 404 for an unknown id, 409 `not-a-replica` in a core without a copy and 401 for
+ * a token that is not the copy's owner's. It touches neither the records nor the outbox. The
+ * response is library-owned and must be released with `fortuna_string_free`.
+ */
+int fortuna_replica_conflict_refused(const char *request_json, char **response_json);
 
 /**
  * Mirror `GET /api/accounts/{id}` for the authenticated native local account.

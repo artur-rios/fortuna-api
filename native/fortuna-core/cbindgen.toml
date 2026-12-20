@@ -16,6 +16,7 @@ include = [
   "FORTUNA_STATUS_OK",
   "FORTUNA_STATUS_CREATED",
   "FORTUNA_STATUS_ACCEPTED",
+  "FORTUNA_STATUS_NO_CONTENT",
   "FORTUNA_STATUS_BAD_REQUEST",
   "FORTUNA_STATUS_UNAUTHORIZED",
   "FORTUNA_STATUS_NOT_FOUND",
@@ -37,5 +38,9 @@ include = [
   "fortuna_replica_changes",
   "fortuna_replica_records",
   "fortuna_replica_settle",
+  "fortuna_replica_refuse",
+  "fortuna_replica_conflicts",
+  "fortuna_replica_discard",
+  "fortuna_replica_conflict_refused",
   "fortuna_string_free",
 ]

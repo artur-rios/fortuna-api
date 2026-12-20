@@ -58,6 +58,8 @@ pub const FORTUNA_STATUS_OK: c_int = 200;
 pub const FORTUNA_STATUS_CREATED: c_int = 201;
 /// Long-running work was accepted and can be monitored through its job route.
 pub const FORTUNA_STATUS_ACCEPTED: c_int = 202;
+/// The operation succeeded and answers nothing: the envelope is a success with `data: null`.
+pub const FORTUNA_STATUS_NO_CONTENT: c_int = 204;
 /// The JSON request or initialization configuration is invalid.
 pub const FORTUNA_STATUS_BAD_REQUEST: c_int = 400;
 /// Authentication is absent, invalid, or expired.
@@ -914,6 +916,78 @@ pub extern "C" fn fortuna_replica_settle(
     guarded_call(response_json, || replica::settle(request_json))
 }
 
+/// `POST /api/replica/outbox/{sequence}/refuse`, core-only (not in `fortuna_capabilities`): moves
+/// the outbox entry the server refused, and every later entry that names or touched one of its
+/// records (transitively), to the conflicts, in one transaction.
+///
+/// Request: `{"token":"...","route":{"sequence":3},"body":{"status":412,"code":"changed-since",
+/// "message":"..."}}`: the server's status (400 to 599), its refusal code (or null) and its
+/// message (required). The refused entry keeps the server's reason; each dependant gets the
+/// same status, the code `depends-on-refused-change`, the message `depends on a refused change`
+/// and, in `dependsOn`, the sequence of the earliest moved entry it names. Answers 200 `{ids}`:
+/// every id the moved entries touched or created, sorted, which the app reads through
+/// `GET /api/sync/records` and applies with `fortuna_replica_records`; they stay in the state's
+/// `toRefresh` until then, across restarts. Refusing a sequence that is already a conflict
+/// answers the same ids again and changes nothing. Answers 400 for an invalid body, 404 when no
+/// entry or conflict has that sequence, 409 `not-a-replica` in a core without a copy and 401 for
+/// a token that is not the copy's owner's. The records are left as they are. The response is
+/// library-owned and must be released with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_refuse(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::refuse(request_json))
+}
+
+/// `GET /api/replica/conflicts`, core-only (not in `fortuna_capabilities`): the changes the server
+/// refused, oldest first by sequence, `{conflicts: [Conflict]}`.
+///
+/// Request: `{"token":"..."}`. A conflict is an outbox entry (`fortuna_replica_outbox`'s `Entry`,
+/// `ifMatch` included) plus `{id, refusedAt, status, code, message, dependsOn}`. Answers 409
+/// `not-a-replica` in a core without a copy and 401 for a token that is not the copy's owner's.
+/// The response is library-owned and must be released with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_conflicts(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::conflicts(request_json))
+}
+
+/// `DELETE /api/replica/conflicts/{id}`, core-only (not in `fortuna_capabilities`): removes a
+/// conflict, discarded by the user or redone successfully.
+///
+/// Request: `{"token":"...","route":{"id":"<conflict id>"}}`. Answers 204 with `data: null`, 404
+/// for an unknown id, 409 `not-a-replica` in a core without a copy and 401 for a token that is
+/// not the copy's owner's. It touches neither the records nor the outbox. The response is
+/// library-owned and must be released with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_discard(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::discard(request_json))
+}
+
+/// `PUT /api/replica/conflicts/{id}`, core-only (not in `fortuna_capabilities`): records that the
+/// server refused a conflict's Redo again.
+///
+/// Request: `{"token":"...","route":{"id":"<conflict id>"},"body":{"status":409,"code":"...",
+/// "message":"..."}}`, validated as `fortuna_replica_refuse`'s. The conflict takes the new
+/// status, code, message and refusal time, and no longer depends on another (the server refused
+/// it on its own); it keeps its place in the list. Answers 204 with `data: null`, 400 for an
+/// invalid body, 404 for an unknown id, 409 `not-a-replica` in a core without a copy and 401 for
+/// a token that is not the copy's owner's. It touches neither the records nor the outbox. The
+/// response is library-owned and must be released with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_conflict_refused(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::conflict_refused(request_json))
+}
+
 /// Mirror `GET /api/accounts/{id}` for the authenticated native local account.
 ///
 /// Transport metadata and route values are carried in one JSON object:
@@ -1558,7 +1632,7 @@ mod tests {
         use super::*;
 
         /// The C exports written by hand in this file; every other export is generated per route.
-        const HAND_WRITTEN_EXPORTS: [&str; 14] = [
+        const HAND_WRITTEN_EXPORTS: [&str; 18] = [
             "fortuna_capabilities",
             "fortuna_initialize",
             "fortuna_shutdown",
@@ -1573,6 +1647,10 @@ mod tests {
             "fortuna_replica_changes",
             "fortuna_replica_records",
             "fortuna_replica_settle",
+            "fortuna_replica_refuse",
+            "fortuna_replica_conflicts",
+            "fortuna_replica_discard",
+            "fortuna_replica_conflict_refused",
         ];
 
         /// Asserts that `symbol` reached an export: the answer is the core's own JSON envelope,
@@ -16628,6 +16706,983 @@ mod tests {
                     );
                     stop();
                     let _ = std::fs::remove_file(path);
+                }
+            }
+
+            // Refusing an entry and its dependants, and the conflict list (Task 8).
+
+            mod refusal {
+                use std::collections::{BTreeMap, BTreeSet};
+
+                use super::*;
+
+                const ENTRY_NOT_FOUND: &str = "The outbox entry was not found.";
+                const CONFLICT_NOT_FOUND: &str = "The conflict was not found.";
+                const DEPENDS_ON_REFUSED: &str = "depends-on-refused-change";
+                const DEPENDS_ON_REFUSED_MESSAGE: &str = "depends on a refused change";
+                /// The fixture's counterparties `Corner Market` and `Employer Inc`.
+                const CORNER_MARKET: &str = "00000004-0000-4000-8000-000000000001";
+                const EMPLOYER: &str = "00000004-0000-4000-8000-000000000002";
+                /// The fixture's transaction `September rent`: no tags, not reconciled.
+                const RENT_PAYMENT: &str = "00000011-0000-4000-8000-000000000006";
+                /// The fixture's monthly rule `Rent` and an occurrence it recorded.
+                const RENT_RULE: &str = "00000014-0000-4000-8000-000000000001";
+                const RENT_OCCURRENCE: &str = "00000011-0000-4000-8000-000000000016";
+                /// The keys every listed entry carries (contract section 4, `Entry`).
+                const ENTRY_KEYS: [&str; 11] = [
+                    "sequence",
+                    "replayId",
+                    "method",
+                    "route",
+                    "query",
+                    "body",
+                    "upload",
+                    "assignedIds",
+                    "baseVersions",
+                    "ifMatch",
+                    "madeAt",
+                ];
+
+                fn changed_since() -> Value {
+                    json!({"status": 412, "code": "changed-since",
+                        "message": "The record changed on the server."})
+                }
+
+                fn refuse(token: &str, sequence: &Value, refusal: Value) -> Response {
+                    call(
+                        fortuna_replica_refuse,
+                        &json!({"token": token, "route": {"sequence": sequence},
+                            "body": refusal})
+                        .to_string(),
+                    )
+                }
+
+                /// The ids a successful refusal answered, in its order.
+                fn refused_ids(response: &Response) -> Vec<String> {
+                    assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+                    let body = body_of(response);
+                    assert_eq!(true, body["success"], "{}", response.body);
+                    body["data"]["ids"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{}", response.body))
+                        .iter()
+                        .map(|id| id.as_str().unwrap().to_owned())
+                        .collect()
+                }
+
+                fn list_conflicts(token: &str) -> Response {
+                    call(
+                        fortuna_replica_conflicts,
+                        &json!({"token": token}).to_string(),
+                    )
+                }
+
+                fn conflicts_of(token: &str) -> Vec<Value> {
+                    let listed = list_conflicts(token);
+                    assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+                    body_of(&listed)["data"]["conflicts"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{}", listed.body))
+                        .clone()
+                }
+
+                fn discard(token: &str, id: &str) -> Response {
+                    call(
+                        fortuna_replica_discard,
+                        &json!({"token": token, "route": {"id": id}}).to_string(),
+                    )
+                }
+
+                fn refused_again(token: &str, id: &str, refusal: Value) -> Response {
+                    call(
+                        fortuna_replica_conflict_refused,
+                        &json!({"token": token, "route": {"id": id}, "body": refusal}).to_string(),
+                    )
+                }
+
+                fn assert_no_content(response: &Response) {
+                    assert_eq!(
+                        FORTUNA_STATUS_NO_CONTENT, response.status,
+                        "{}",
+                        response.body
+                    );
+                    let body = body_of(response);
+                    assert_eq!(Value::Null, body["data"], "{}", response.body);
+                    assert_eq!(true, body["success"]);
+                }
+
+                fn assert_not_found(response: &Response, message: &str) {
+                    assert_eq!(
+                        FORTUNA_STATUS_NOT_FOUND, response.status,
+                        "{}",
+                        response.body
+                    );
+                    assert_eq!(json!([message]), body_of(response)["errors"]);
+                }
+
+                fn summary_of(token: &str) -> Value {
+                    let summary = state(token);
+                    assert_eq!(FORTUNA_STATUS_OK, summary.status, "{}", summary.body);
+                    body_of(&summary)["data"].clone()
+                }
+
+                /// What `entry` touched and assigned, read from its raw outbox row: the ids its
+                /// refusal answers.
+                fn ids_of(path: &Path, entry: &Value) -> BTreeSet<String> {
+                    let (touched, assigned): (String, String) = Connection::open(path)
+                        .unwrap()
+                        .query_row(
+                            "SELECT touched_json, assigned_ids_json FROM native_replica_outbox
+                             WHERE sequence = ?1",
+                            [entry["sequence"].as_i64().unwrap()],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .unwrap();
+                    serde_json::from_str::<Vec<String>>(&touched)
+                        .unwrap()
+                        .into_iter()
+                        .chain(
+                            serde_json::from_str::<BTreeMap<String, String>>(&assigned)
+                                .unwrap()
+                                .into_values(),
+                        )
+                        .collect()
+                }
+
+                fn sorted(ids: BTreeSet<String>) -> Vec<String> {
+                    ids.into_iter().collect()
+                }
+
+                /// Every raw row of `table`, each column as written.
+                fn dump(path: &Path, table: &str) -> Vec<Vec<String>> {
+                    let connection = Connection::open(path).unwrap();
+                    let mut statement = connection
+                        .prepare(&format!("SELECT * FROM {table} ORDER BY 1"))
+                        .unwrap();
+                    let columns = statement.column_count();
+                    statement
+                        .query_map([], |row| {
+                            (0..columns)
+                                .map(|index| Ok(format!("{:?}", row.get_ref(index)?)))
+                                .collect::<rusqlite::Result<Vec<_>>>()
+                        })
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap()
+                }
+
+                /// The records, the outbox, the conflicts, the ids to refresh and the audit
+                /// trail, every raw row.
+                fn everything(path: &Path) -> Vec<Vec<Vec<String>>> {
+                    [
+                        "native_offline_record",
+                        "native_replica_outbox",
+                        "native_replica_conflict",
+                        "native_replica_refresh",
+                        "native_audit_entry",
+                    ]
+                    .iter()
+                    .map(|table| dump(path, table))
+                    .collect()
+                }
+
+                /// The records and the outbox, every raw row.
+                fn records_and_outbox(path: &Path) -> Vec<Vec<Vec<String>>> {
+                    ["native_offline_record", "native_replica_outbox"]
+                        .iter()
+                        .map(|table| dump(path, table))
+                        .collect()
+                }
+
+                fn create_account(token: &str) -> String {
+                    created_id(&write_as(
+                        fortuna_api_accounts_post,
+                        token,
+                        json!({}),
+                        new_account(),
+                    ))
+                }
+
+                fn create_transaction_in(token: &str, account: &str) -> String {
+                    created_id(&write_as(
+                        fortuna_api_transactions_post,
+                        token,
+                        json!({}),
+                        json!({"occurredOn": "2026-01-10", "amount": "50.00", "direction": 1,
+                            "financialAccountId": account, "categoryId": FIXTURE_CATEGORY,
+                            "description": "Groceries"}),
+                    ))
+                }
+
+                /// Edits the transaction `id`'s amount and description; the body names no
+                /// account.
+                fn edit(token: &str, id: &str) {
+                    let updated = write_as(
+                        fortuna_api_transactions_by_id_put,
+                        token,
+                        json!({"id": id}),
+                        json!({"direction": 1, "amount": "43", "occurredOn": "2026-07-28",
+                            "categoryId": FIXTURE_CATEGORY, "description": "Edited"}),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
+                }
+
+                /// Merges `Corner Market` into `Employer Inc`: it reassigns the fixture's
+                /// transaction and the rule `Rent`, which neither its route nor its body names.
+                fn merge_corner_market(token: &str) {
+                    let merged = write_as(
+                        fortuna_api_counterparties_by_id_merge_post,
+                        token,
+                        json!({"id": CORNER_MARKET}),
+                        json!({"targetId": EMPLOYER}),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, merged.status, "{}", merged.body);
+                }
+
+                fn end(path: PathBuf) {
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_refused_account_create_then_it_and_a_later_transaction_in_it_move_and_ids_cover_both()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let account = create_account(&copy.token);
+                    let transaction = create_transaction_in(&copy.token, &account);
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(2, entries.len(), "{entries:?}");
+                    let expected: BTreeSet<String> = ids_of(&path, &entries[0])
+                        .union(&ids_of(&path, &entries[1]))
+                        .cloned()
+                        .collect();
+                    let records_before = dump(&path, "native_offline_record");
+
+                    let ids = refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        json!({"status": 422, "code": "account-invalid",
+                            "message": "The account is invalid."}),
+                    ));
+
+                    assert!(ids.contains(&account), "{ids:?}");
+                    assert!(ids.contains(&transaction), "{ids:?}");
+                    assert_eq!(sorted(expected), ids);
+                    assert!(entries_of(&copy.token).is_empty());
+                    let conflicts = conflicts_of(&copy.token);
+                    assert_eq!(2, conflicts.len(), "{conflicts:?}");
+                    assert_eq!(
+                        (
+                            &entries[0]["sequence"],
+                            &json!(422),
+                            &json!("account-invalid"),
+                            &json!("The account is invalid."),
+                            &Value::Null
+                        ),
+                        (
+                            &conflicts[0]["sequence"],
+                            &conflicts[0]["status"],
+                            &conflicts[0]["code"],
+                            &conflicts[0]["message"],
+                            &conflicts[0]["dependsOn"]
+                        )
+                    );
+                    assert_eq!(
+                        (
+                            &entries[1]["sequence"],
+                            &json!(422),
+                            &json!(DEPENDS_ON_REFUSED),
+                            &json!(DEPENDS_ON_REFUSED_MESSAGE),
+                            &entries[0]["sequence"]
+                        ),
+                        (
+                            &conflicts[1]["sequence"],
+                            &conflicts[1]["status"],
+                            &conflicts[1]["code"],
+                            &conflicts[1]["message"],
+                            &conflicts[1]["dependsOn"]
+                        )
+                    );
+                    assert_eq!(json!(ids), summary_of(&copy.token)["toRefresh"]);
+                    // Refusing moves entries: the records stay as they are until `records`.
+                    assert_eq!(records_before, dump(&path, "native_offline_record"));
+                    end(path);
+                }
+
+                #[test]
+                fn given_refused_update_then_a_later_tag_add_on_the_same_transaction_moves_by_route()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    edit(&copy.token, RENT_PAYMENT);
+                    let tagged = write_as(
+                        fortuna_api_transactions_by_id_tags_by_tag_id_post,
+                        &copy.token,
+                        json!({"id": RENT_PAYMENT, "tagId": TAG}),
+                        Value::Null,
+                    );
+                    assert_eq!(true, body_of(&tagged)["success"], "{}", tagged.body);
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(2, entries.len(), "{entries:?}");
+                    assert!(
+                        entries[1]["route"].as_str().unwrap().contains(RENT_PAYMENT),
+                        "{entries:?}"
+                    );
+
+                    let ids = refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+
+                    assert!(ids.contains(&RENT_PAYMENT.to_owned()), "{ids:?}");
+                    assert!(entries_of(&copy.token).is_empty());
+                    let conflicts = conflicts_of(&copy.token);
+                    assert_eq!(2, conflicts.len(), "{conflicts:?}");
+                    assert_eq!(entries[1]["route"], conflicts[1]["route"]);
+                    assert_eq!(entries[0]["sequence"], conflicts[1]["dependsOn"]);
+                    assert_eq!(json!(DEPENDS_ON_REFUSED), conflicts[1]["code"]);
+                    assert_eq!(json!(412), conflicts[1]["status"]);
+                    end(path);
+                }
+
+                #[test]
+                fn given_chain_a_b_c_where_c_names_only_b_then_all_three_move_and_c_depends_on_b() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let account = create_account(&copy.token);
+                    let transaction = create_transaction_in(&copy.token, &account);
+                    edit(&copy.token, &transaction);
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(3, entries.len(), "{entries:?}");
+                    // c names b's transaction, never a's account.
+                    assert!(
+                        !entries[2].to_string().contains(&account),
+                        "{:?}",
+                        entries[2]
+                    );
+                    assert!(!ids_of(&path, &entries[2]).contains(&account));
+                    let expected: BTreeSet<String> = entries
+                        .iter()
+                        .flat_map(|entry| ids_of(&path, entry))
+                        .collect();
+
+                    let ids = refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+
+                    assert_eq!(sorted(expected), ids);
+                    assert!(entries_of(&copy.token).is_empty());
+                    let conflicts = conflicts_of(&copy.token);
+                    let depends_on: Vec<&Value> = conflicts
+                        .iter()
+                        .map(|conflict| &conflict["dependsOn"])
+                        .collect();
+                    assert_eq!(
+                        vec![
+                            &Value::Null,
+                            &entries[0]["sequence"],
+                            &entries[1]["sequence"]
+                        ],
+                        depends_on
+                    );
+                    end(path);
+                }
+
+                #[test]
+                fn given_unrelated_later_entry_then_it_stays_pending() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let account = create_account(&copy.token);
+                    edit_transaction(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(2, entries.len(), "{entries:?}");
+                    let expected = ids_of(&path, &entries[0]);
+
+                    let ids = refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+
+                    assert_eq!(vec![account], ids);
+                    assert_eq!(sorted(expected), ids);
+                    assert_eq!(vec![entries[1].clone()], entries_of(&copy.token));
+                    assert_eq!(1, conflicts_of(&copy.token).len());
+                    end(path);
+                }
+
+                #[test]
+                fn given_later_entry_that_only_touched_a_refused_record_then_it_moves() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    edit_transaction(&copy.token);
+                    merge_corner_market(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(2, entries.len(), "{entries:?}");
+                    // The merge names only the counterparties; it touched the transaction.
+                    assert!(
+                        !entries[1].to_string().contains(TRANSACTION),
+                        "{:?}",
+                        entries[1]
+                    );
+                    assert!(ids_of(&path, &entries[1]).contains(TRANSACTION));
+                    let expected: BTreeSet<String> = entries
+                        .iter()
+                        .flat_map(|entry| ids_of(&path, entry))
+                        .collect();
+
+                    let ids = refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+
+                    assert_eq!(sorted(expected), ids);
+                    assert!(ids.contains(&RENT_RULE.to_owned()), "{ids:?}");
+                    assert!(entries_of(&copy.token).is_empty());
+                    let conflicts = conflicts_of(&copy.token);
+                    assert_eq!(2, conflicts.len(), "{conflicts:?}");
+                    assert_eq!(entries[0]["sequence"], conflicts[1]["dependsOn"]);
+                    end(path);
+                }
+
+                #[test]
+                fn given_refuse_repeated_for_a_moved_sequence_then_same_ids_and_nothing_changes() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let account = create_account(&copy.token);
+                    create_transaction_in(&copy.token, &account);
+                    let renamed = rename_account(&copy.token, FIXTURE_ACCOUNT);
+                    assert_eq!(FORTUNA_STATUS_OK, renamed.status, "{}", renamed.body);
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(3, entries.len(), "{entries:?}");
+                    let ids = refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    let before = everything(&path);
+
+                    let again = refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        json!({"status": 500, "code": null, "message": "Another answer."}),
+                    );
+
+                    assert_eq!(ids, refused_ids(&again));
+                    assert_eq!(before, everything(&path));
+                    // The unrelated entry is still pending, and still refusable on its own.
+                    assert_eq!(vec![entries[2].clone()], entries_of(&copy.token));
+                    end(path);
+                }
+
+                #[test]
+                fn given_unknown_sequence_when_refused_then_404_and_nothing_changes() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    create_account(&copy.token);
+                    let before = everything(&path);
+
+                    for sequence in [json!(999), json!("999"), json!("first"), Value::Null] {
+                        let missing = refuse(&copy.token, &sequence, changed_since());
+
+                        assert_not_found(&missing, ENTRY_NOT_FOUND);
+                        assert_eq!(before, everything(&path));
+                    }
+                    end(path);
+                }
+
+                #[test]
+                fn given_refusal_interrupted_before_records_when_the_core_restarts_then_to_refresh_still_lists_its_ids()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let account = create_account(&copy.token);
+                    let transaction = create_transaction_in(&copy.token, &account);
+                    let entries = entries_of(&copy.token);
+                    let ids = refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+
+                    stop();
+                    assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+                    let opened = open(&copy.key);
+                    assert_eq!(FORTUNA_STATUS_OK, opened.status, "{}", opened.body);
+                    let token = token_from(&opened);
+
+                    assert_eq!(json!(ids), summary_of(&token)["toRefresh"]);
+                    // The server never kept them: `GET /api/sync/records` answers each as a
+                    // purge without a resource.
+                    let purges = ids
+                        .iter()
+                        .map(|id| {
+                            json!({"sequence": 0, "resource": null, "id": id, "kind": "purge",
+                                "version": 0, "record": null})
+                        })
+                        .collect();
+                    assert_applied(&apply_records(&token, purges));
+                    assert_eq!(json!([]), summary_of(&token)["toRefresh"]);
+                    assert_eq!(None, row(&path, &account));
+                    assert_eq!(None, row(&path, &transaction));
+                    end(path);
+                }
+
+                #[test]
+                fn given_refused_then_records_applied_then_local_state_is_the_servers_and_outbox_has_the_rest()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    edit_transaction(&copy.token);
+                    create_account(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    let ids = refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    assert_eq!(vec![TRANSACTION.to_owned()], ids);
+                    let mut server = record_of("transactions", TRANSACTION);
+                    server["description"] = json!("The server's");
+
+                    let applied =
+                        apply_records(&copy.token, vec![upsert("transactions", server, 130)]);
+
+                    assert_applied(&applied);
+                    let stored = row(&path, TRANSACTION).unwrap();
+                    assert_eq!("The server's", stored.body["description"]);
+                    assert_eq!(Some(130), stored.version);
+                    assert_eq!(vec![entries[1].clone()], entries_of(&copy.token));
+                    assert_eq!(json!([]), summary_of(&copy.token)["toRefresh"]);
+                    end(path);
+                }
+
+                /// The fixture as a local copy's archive with one rule that materializes: `Rent`,
+                /// monthly from 2026-07-27 (recorded), ending on 2026-09-30, so it records
+                /// 2026-08-27 and 2026-09-27; the card's yearly rule is deleted.
+                fn rent_archive() -> Vec<u8> {
+                    let mut files = entries(&archive_with_cursor("c-1", 77));
+                    let name = "data/recurring-transactions.json";
+                    let mut document = json_of(&files, name);
+                    for rule in document["records"].as_array_mut().unwrap() {
+                        if rule["publicId"] == RENT_RULE {
+                            rule["endsOn"] = json!("2026-09-30");
+                        } else {
+                            rule["isDeleted"] = json!(true);
+                        }
+                    }
+                    files.insert(
+                        name.to_owned(),
+                        serde_json::to_vec_pretty(&document).unwrap(),
+                    );
+                    zip_of(&files)
+                }
+
+                #[test]
+                fn given_refused_materialize_entry_then_ids_cover_every_occurrence_and_records_restore_the_servers()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+                    let copy = start_copy_of(&rent_archive());
+                    let materialized = write_as(
+                        fortuna_api_recurring_transactions_materialize_post,
+                        &copy.token,
+                        json!({}),
+                        json!({}),
+                    );
+                    assert_eq!(
+                        FORTUNA_STATUS_OK, materialized.status,
+                        "{}",
+                        materialized.body
+                    );
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(1, entries.len(), "{entries:?}");
+                    let occurrence = |date: &str| {
+                        entries[0]["assignedIds"][format!("occurrence:{RENT_RULE}:{date}")]
+                            .as_str()
+                            .unwrap_or_else(|| panic!("{entries:?}"))
+                            .to_owned()
+                    };
+                    let (committed, uncommitted) =
+                        (occurrence("2026-08-27"), occurrence("2026-09-27"));
+                    let expected = ids_of(&path, &entries[0]);
+
+                    let ids = refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        json!({"status": 409, "code": null,
+                            "message": "The materialization was interrupted."}),
+                    ));
+
+                    assert_eq!(sorted(expected), ids);
+                    for id in [&committed, &uncommitted, &RENT_RULE.to_owned()] {
+                        assert!(ids.contains(id), "{id} not in {ids:?}");
+                    }
+                    // The server committed the first occurrence before it stopped: the app's
+                    // `GET /api/sync/records` answers it and the rule's marker, and the second
+                    // occurrence as a purge without a resource.
+                    let mut rule = record_of("recurring-transactions", RENT_RULE);
+                    rule["endsOn"] = json!("2026-09-30");
+                    rule["lastMaterializedOn"] = json!("2026-08-27");
+                    let mut first = record_of("transactions", RENT_OCCURRENCE);
+                    first["publicId"] = json!(committed);
+                    first["occurredOn"] = json!("2026-08-27");
+                    let records = ids
+                        .iter()
+                        .map(|id| {
+                            if id == RENT_RULE {
+                                upsert("recurring-transactions", rule.clone(), 130)
+                            } else if *id == committed {
+                                upsert("transactions", first.clone(), 131)
+                            } else {
+                                json!({"sequence": 0, "resource": null, "id": id,
+                                    "kind": "purge", "version": 0, "record": null})
+                            }
+                        })
+                        .collect();
+
+                    assert_applied(&apply_records(&copy.token, records));
+
+                    let stored = row(&path, &committed).unwrap();
+                    assert_eq!(Some(131), stored.version);
+                    assert_eq!("2026-08-27", stored.body["occurredOn"]);
+                    assert_eq!(None, row(&path, &uncommitted));
+                    let stored_rule = row(&path, RENT_RULE).unwrap();
+                    assert_eq!(Some(130), stored_rule.version);
+                    assert_eq!("2026-08-27", stored_rule.body["lastMaterializedOn"]);
+                    let occurrences: BTreeSet<String> = rows_where(
+                        &path,
+                        "json_extract(body_json, '$.recurringTransactionId') = ?1",
+                        Some(RENT_RULE),
+                    )
+                    .into_iter()
+                    .map(|row| row.body["id"].as_str().unwrap().to_owned())
+                    .collect();
+                    assert_eq!(
+                        BTreeSet::from([RENT_OCCURRENCE.to_owned(), committed]),
+                        occurrences
+                    );
+                    assert_eq!(json!([]), summary_of(&copy.token)["toRefresh"]);
+                    assert!(entries_of(&copy.token).is_empty());
+                    end(path);
+                }
+
+                #[test]
+                fn given_conflicts_then_listed_oldest_first_with_entry_fields_and_reasons() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    edit_transaction(&copy.token);
+                    merge_corner_market(&copy.token);
+                    create_account(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(3, entries.len(), "{entries:?}");
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[2]["sequence"],
+                        json!({"status": 422, "message": "The account is invalid."}),
+                    ));
+
+                    let conflicts = conflicts_of(&copy.token);
+
+                    assert_eq!(3, conflicts.len(), "{conflicts:?}");
+                    for (entry, conflict) in entries.iter().zip(&conflicts) {
+                        for key in ENTRY_KEYS {
+                            assert_eq!(entry[key], conflict[key], "{key} of {conflict}");
+                        }
+                        let id = conflict["id"].as_str().unwrap();
+                        assert_eq!(Uuid::parse_str(id).unwrap().to_string(), id);
+                        assert!(conflict["refusedAt"].is_string(), "{conflict}");
+                        assert_eq!(ENTRY_KEYS.len() + 6, conflict.as_object().unwrap().len());
+                    }
+                    assert_eq!(json!(START_SEQUENCE), conflicts[0]["ifMatch"]);
+                    let reasons: Vec<Value> = conflicts
+                        .iter()
+                        .map(|conflict| {
+                            json!([
+                                conflict["status"],
+                                conflict["code"],
+                                conflict["message"],
+                                conflict["dependsOn"]
+                            ])
+                        })
+                        .collect();
+                    assert_eq!(
+                        vec![
+                            json!([
+                                412,
+                                "changed-since",
+                                "The record changed on the server.",
+                                null
+                            ]),
+                            json!([
+                                412,
+                                DEPENDS_ON_REFUSED,
+                                DEPENDS_ON_REFUSED_MESSAGE,
+                                entries[0]["sequence"]
+                            ]),
+                            json!([422, null, "The account is invalid.", null]),
+                        ],
+                        reasons
+                    );
+                    let ids: BTreeSet<&str> = conflicts
+                        .iter()
+                        .map(|conflict| conflict["id"].as_str().unwrap())
+                        .collect();
+                    assert_eq!(3, ids.len());
+                    let summary = summary_of(&copy.token);
+                    assert_eq!(
+                        (json!(0), json!(3)),
+                        (summary["pending"].clone(), summary["conflicts"].clone())
+                    );
+                    end(path);
+                }
+
+                #[test]
+                fn given_discarded_conflict_then_204_and_gone() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    edit_transaction(&copy.token);
+                    create_account(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    let conflict = conflicts_of(&copy.token).remove(0);
+                    let before = records_and_outbox(&path);
+
+                    let discarded = discard(&copy.token, conflict["id"].as_str().unwrap());
+
+                    assert_no_content(&discarded);
+                    assert!(conflicts_of(&copy.token).is_empty());
+                    assert_eq!(before, records_and_outbox(&path));
+                    // Gone: discarding it again finds nothing.
+                    assert_not_found(
+                        &discard(&copy.token, conflict["id"].as_str().unwrap()),
+                        CONFLICT_NOT_FOUND,
+                    );
+                    end(path);
+                }
+
+                #[test]
+                fn given_unknown_conflict_then_404() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    edit_transaction(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    let before = everything(&path);
+
+                    for id in [Uuid::new_v4().to_string(), "nope".to_owned(), String::new()] {
+                        assert_not_found(&discard(&copy.token, &id), CONFLICT_NOT_FOUND);
+                        assert_eq!(before, everything(&path));
+                    }
+                    end(path);
+                }
+
+                #[test]
+                fn given_dependent_conflict_redone_and_refused_again_then_new_reason_no_depends_on_same_place()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    edit_transaction(&copy.token);
+                    merge_corner_market(&copy.token);
+                    create_account(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[2]["sequence"],
+                        changed_since(),
+                    ));
+                    let before = conflicts_of(&copy.token);
+                    assert_eq!(entries[0]["sequence"], before[1]["dependsOn"]);
+                    let records_before = records_and_outbox(&path);
+
+                    let again = refused_again(
+                        &copy.token,
+                        &before[1]["id"].as_str().unwrap().to_uppercase(),
+                        json!({"status": 409, "code": "counterparty-merged",
+                            "message": "The counterparty was merged already."}),
+                    );
+
+                    assert_no_content(&again);
+                    let after = conflicts_of(&copy.token);
+                    assert_eq!(3, after.len(), "{after:?}");
+                    assert_eq!((&before[0], &before[2]), (&after[0], &after[2]));
+                    let mut expected = before[1].clone();
+                    expected["status"] = json!(409);
+                    expected["code"] = json!("counterparty-merged");
+                    expected["message"] = json!("The counterparty was merged already.");
+                    expected["dependsOn"] = Value::Null;
+                    expected["refusedAt"] = after[1]["refusedAt"].clone();
+                    assert_eq!(expected, after[1]);
+                    assert!(
+                        after[1]["refusedAt"].as_str().unwrap()
+                            >= before[1]["refusedAt"].as_str().unwrap()
+                    );
+                    assert_eq!(records_before, records_and_outbox(&path));
+                    end(path);
+                }
+
+                #[test]
+                fn given_unknown_conflict_refused_again_then_404() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    edit_transaction(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    let before = everything(&path);
+
+                    for id in [Uuid::new_v4().to_string(), "nope".to_owned()] {
+                        assert_not_found(
+                            &refused_again(&copy.token, &id, changed_since()),
+                            CONFLICT_NOT_FOUND,
+                        );
+                        assert_eq!(before, everything(&path));
+                    }
+                    end(path);
+                }
+
+                #[test]
+                fn given_refusal_without_message_then_400() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    edit_transaction(&copy.token);
+                    create_account(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    let conflict = conflicts_of(&copy.token).remove(0);
+                    let before = everything(&path);
+
+                    for refusal in [
+                        json!({"status": 412, "code": "changed-since"}),
+                        json!({"status": 412, "message": "  "}),
+                        json!({"status": 412, "message": 5}),
+                        json!({"status": 399, "message": "Too low."}),
+                        json!({"status": 600, "message": "Too high."}),
+                        json!({"status": "412", "message": "Text."}),
+                        json!({"status": 412.5, "message": "Fraction."}),
+                        json!({"message": "No status."}),
+                        json!({"status": 412, "code": 7, "message": "Numeric code."}),
+                        Value::Null,
+                    ] {
+                        for refused in [
+                            refuse(&copy.token, &entries[1]["sequence"], refusal.clone()),
+                            refused_again(
+                                &copy.token,
+                                conflict["id"].as_str().unwrap(),
+                                refusal.clone(),
+                            ),
+                        ] {
+                            assert_eq!(
+                                FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                                "{refusal}: {}",
+                                refused.body
+                            );
+                            assert_eq!(false, body_of(&refused)["success"]);
+                            assert_eq!(before, everything(&path), "{refusal}");
+                        }
+                    }
+                    end(path);
+                }
+
+                #[test]
+                fn given_core_without_copy_or_foreign_token_when_refusing_or_listing_then_409_or_401()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let token = create_local_user(&path);
+                    let id = Uuid::new_v4().to_string();
+                    let calls = |token: &str| {
+                        vec![
+                            refuse(token, &json!(1), changed_since()),
+                            list_conflicts(token),
+                            discard(token, &id),
+                            refused_again(token, &id, changed_since()),
+                        ]
+                    };
+
+                    for refused in calls(&token) {
+                        assert_refused(
+                            &refused,
+                            FORTUNA_STATUS_CONFLICT,
+                            "not-a-replica",
+                            NOT_A_REPLICA_MESSAGE,
+                        );
+                    }
+                    stop();
+                    let _ = std::fs::remove_file(&path);
+                    let path = temp_database();
+                    start_copy(&path);
+                    for refused in calls("nobody") {
+                        assert_eq!(
+                            FORTUNA_STATUS_UNAUTHORIZED, refused.status,
+                            "{}",
+                            refused.body
+                        );
+                    }
+                    end(path);
                 }
             }
         }
