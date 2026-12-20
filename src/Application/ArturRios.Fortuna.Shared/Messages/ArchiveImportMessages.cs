@@ -62,6 +62,8 @@ public static class ArchiveImportMessages
     public const string PartCountMismatch = "{0}: the manifest counts {1} records, but {2} holds {3}.";
     public const string PartCountExceeded = "{0}: the manifest counts {1} records, but {2} holds more.";
     public const string RecordsExceeded = "The archive's parts count more than {0} records.";
+    public const string ManifestSizeExceeded = "manifest.json is larger than {0} bytes.";
+    public const string RecordSizeExceeded = "{0}: {1} holds a record or field larger than {2} bytes.";
     public const string EntryDuplicated = "The archive holds {0} more than once.";
     public const string EntriesExceeded = "The archive holds more than {0} entries.";
 

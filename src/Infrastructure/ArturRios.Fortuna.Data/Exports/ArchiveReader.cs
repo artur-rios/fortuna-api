@@ -16,13 +16,28 @@ public sealed record ArchiveReadLimits(
     int MaximumEntries = 100_000,
     long MaximumDataBytes = ArchiveReadLimits.DefaultMaximumDataBytes,
     long MaximumTotalBytes = 4L * 1024 * 1024 * 1024,
-    int MaximumRecords = ArchiveReadLimits.DefaultMaximumRecords)
+    int MaximumRecords = ArchiveReadLimits.DefaultMaximumRecords,
+    long MaximumManifestBytes = ArchiveReadLimits.DefaultMaximumManifestBytes,
+    int MaximumRecordBytes = ArchiveReadLimits.DefaultMaximumRecordBytes)
 {
     /// <summary>The default of <c>FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES</c>: 128 MiB.</summary>
     public const long DefaultMaximumDataBytes = 128L * 1024 * 1024;
 
     /// <summary>The default of <c>FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS</c>.</summary>
     public const int DefaultMaximumRecords = 500_000;
+
+    /// <summary>
+    ///     The largest manifest, checked before it is parsed. One listing 100 000 attachments (the most entries an
+    ///     archive holds) with 40-character file names is about 9 MiB written indented, 93 bytes a path: this leaves
+    ///     room for names near three times as long.
+    /// </summary>
+    public const long DefaultMaximumManifestBytes = 16L * 1024 * 1024;
+
+    /// <summary>
+    ///     The largest record (or other field) of a part document. The largest the API writes, a transaction naming
+    ///     many tags or a long note, is a few kilobytes; a record that is not is refused before it is parsed.
+    /// </summary>
+    public const int DefaultMaximumRecordBytes = 1024 * 1024;
 
     public static ArchiveReadLimits Default { get; } = new();
 }
@@ -171,7 +186,7 @@ public sealed class ArchiveReader : IDisposable
         {
             using var stream = OpenEntry(path, isData: true);
 
-            return new PartParser(stream, part, path, listed.Count).Parse();
+            return new PartParser(stream, part, path, listed.Count, limits.MaximumRecordBytes).Parse();
         }
         catch (JsonException exception)
         {
@@ -374,6 +389,13 @@ public sealed class ArchiveReader : IDisposable
     private JsonObject ReadManifest()
     {
         var entry = FindEntry(ManifestPath) ?? throw Refusal(ArchiveImportMessages.ManifestMissing);
+
+        // The entry's stream holds it to its declared length, so the bytes parsed are within the limit too.
+        if (entry.Length > limits.MaximumManifestBytes)
+        {
+            throw Refusal(ArchiveImportMessages.ManifestSizeExceeded, limits.MaximumManifestBytes);
+        }
+
         if (entry.Length > limits.MaximumDataBytes)
         {
             throw Refusal(ArchiveImportMessages.DataSizeExceeded, ManifestPath, limits.MaximumDataBytes);
@@ -440,9 +462,12 @@ public sealed class ArchiveReader : IDisposable
     ///     record; the whole document is never held. Reading goes on to the entry's end, so its length and checksum
     ///     are checked, unless the part is refused first.
     /// </summary>
-    private sealed class PartParser(Stream stream, string part, string path, int count)
+    private sealed class PartParser(Stream stream, string part, string path, int count, int maximumRecordBytes)
     {
         private const int InitialBuffer = 64 * 1024;
+
+        // A record at the limit fits with the separators and white space around it; past this the buffer stops growing.
+        private readonly int maximumBuffer = maximumRecordBytes + InitialBuffer;
 
         private readonly JsonArray records = [];
         private byte[] buffer = new byte[InitialBuffer];
@@ -548,6 +573,12 @@ public sealed class ArchiveReader : IDisposable
                         return taken;
                     }
 
+                    // Skipped, not parsed: a record of millions of list items is refused before it is materialized.
+                    if (reader.BytesConsumed - checkpoint.BytesConsumed > maximumRecordBytes)
+                    {
+                        throw Refusal(ArchiveImportMessages.RecordSizeExceeded, part, path, maximumRecordBytes);
+                    }
+
                     reader = checkpoint;
                     reader.Read();
                     if (position == Position.Records)
@@ -635,7 +666,12 @@ public sealed class ArchiveReader : IDisposable
             var left = end - start;
             if (left == buffer.Length)
             {
-                Array.Resize(ref buffer, buffer.Length * 2);
+                if (buffer.Length >= maximumBuffer)
+                {
+                    throw Refusal(ArchiveImportMessages.RecordSizeExceeded, part, path, maximumRecordBytes);
+                }
+
+                Array.Resize(ref buffer, Math.Min(buffer.Length * 2, maximumBuffer));
             }
             else if (start > 0)
             {

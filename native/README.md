@@ -467,7 +467,7 @@ database that holds records answers `409`, and an archive over the limit answers
 (`FORTUNA_STATUS_PAYLOAD_TOO_LARGE`): 512 MiB on desktop hosts and 128 MiB in the web core, whose wasm
 memory never shrinks, and on Android, whose low-memory killer stops an app long before. An archive whose
 parts count more than 500 000 records, or a part holding more records than its manifest count, is refused
-before what is past the count is parsed; invalid base64 in `content` answers `400`, and a `replace` while
+before what is past the count is parsed, and so is a manifest over 16 MiB or a record over 1 MiB; invalid base64 in `content` answers `400`, and a `replace` while
 another import or a data export of the account is pending or running answers `409`. A delete for good
 (`/hard`) follows the API's plan: the soft-deleted records only the record holds up go with it, and a live
 referrer, a budget, a goal or a recurring transaction answers `409`, so the core's archives never hold a

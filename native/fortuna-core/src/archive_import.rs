@@ -14,6 +14,7 @@ use rust_decimal::Decimal;
 use serde::de::{
     DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
 };
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 use zip::ZipArchive;
@@ -40,6 +41,16 @@ pub(crate) const MAX_WEB_IMPORT_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
 /// `FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS` default. A part of empty objects compresses to almost
 /// nothing, so bytes alone do not bound what a restore holds.
 pub(crate) const MAX_IMPORT_RECORDS: u64 = 500_000;
+
+/// The largest manifest, on every target: the API's `DefaultMaximumManifestBytes`. One listing
+/// 100 000 attachments (the most entries an archive holds) with 40-character file names is about
+/// 9 MiB written indented, 93 bytes a path.
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The largest record, or other field, of a part document, on every target: the API's
+/// `DefaultMaximumRecordBytes`. A record of millions of list items deflates to a few kilobytes;
+/// it is refused before it is parsed.
+pub(crate) const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 /// The kind of host a build serves, which sets how much of an archive it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +120,11 @@ pub(crate) struct ReadLimits {
     /// The most records the restored parts may count, checked on the manifest's counts before
     /// any part is parsed.
     pub(crate) records: u64,
+    /// The most bytes the manifest may hold, checked before it is parsed.
+    pub(crate) manifest_bytes: u64,
+    /// The most bytes one record, or another field, of a part document may hold, checked
+    /// before it is parsed.
+    pub(crate) record_bytes: usize,
 }
 
 impl ReadLimits {
@@ -126,6 +142,8 @@ impl ReadLimits {
                 data_bytes: 128 * 1024 * 1024,
                 total_bytes: 256 * 1024 * 1024,
                 records: MAX_IMPORT_RECORDS,
+                manifest_bytes: MAX_MANIFEST_BYTES,
+                record_bytes: MAX_RECORD_BYTES,
             }
         } else {
             Self {
@@ -133,6 +151,8 @@ impl ReadLimits {
                 data_bytes: 512 * 1024 * 1024,
                 total_bytes: 1024 * 1024 * 1024,
                 records: MAX_IMPORT_RECORDS,
+                manifest_bytes: MAX_MANIFEST_BYTES,
+                record_bytes: MAX_RECORD_BYTES,
             }
         }
     }
@@ -350,6 +370,12 @@ impl<'a> Archive<'a> {
     /// against both, an attachment against the total), and checked against its declared length
     /// and checksum.
     fn entry(&mut self, path: &str, data: bool) -> Result<Vec<u8>, String> {
+        self.entry_within(path, data, u64::MAX)
+    }
+
+    /// [`Self::entry`], inflating at most `most` bytes whatever the entry declares: past them it
+    /// is refused as a manifest over its limit, the one entry read this way.
+    fn entry_within(&mut self, path: &str, data: bool, most: u64) -> Result<Vec<u8>, String> {
         let corrupt = || entry_corrupt(path);
         let mut entry = match self.zip.by_name(path) {
             Ok(entry) => entry,
@@ -368,11 +394,17 @@ impl<'a> Archive<'a> {
         } else {
             total_left
         };
+        if declared > most {
+            return Err(manifest_exceeded(most));
+        }
         let mut bytes = Vec::with_capacity(declared.min(budget).min(64 * 1024 * 1024) as usize);
         let read = (&mut entry)
-            .take(budget.saturating_add(1))
+            .take(budget.min(most).saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|_| corrupt())? as u64;
+        if read > most {
+            return Err(manifest_exceeded(most));
+        }
         if read > budget {
             return Err(if data && read > data_left {
                 format!(
@@ -400,9 +432,10 @@ impl<'a> Archive<'a> {
     fn document(
         &mut self,
         path: &str,
+        most: u64,
         unreadable: impl Fn(&str) -> String,
     ) -> Result<Map<String, Value>, String> {
-        let bytes = self.entry(path, true)?;
+        let bytes = self.entry_within(path, true, most)?;
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(document)) => Ok(document),
             Ok(_) => Err(unreadable("not a JSON object")),
@@ -417,13 +450,16 @@ impl<'a> Archive<'a> {
             return Err(MANIFEST_MISSING.to_owned());
         }
         let unreadable = |why: &str| format!("manifest.json cannot be read: {why}.");
-        if self
-            .declared_size(MANIFEST)
-            .is_some_and(|size| size > self.limits.data_bytes)
-        {
+        let declared = self.declared_size(MANIFEST);
+        if declared.is_some_and(|size| size > self.limits.manifest_bytes) {
+            return Err(manifest_exceeded(self.limits.manifest_bytes));
+        }
+        if declared.is_some_and(|size| size > self.limits.data_bytes) {
             return Err(data_exceeded(MANIFEST, self.limits.data_bytes));
         }
-        let manifest = self.document(MANIFEST, unreadable)?;
+        // At most `manifest_bytes` are inflated, so what is parsed is within the limit even when
+        // the declared size lies.
+        let manifest = self.document(MANIFEST, self.limits.manifest_bytes, unreadable)?;
         if manifest.get("archiveType").and_then(Value::as_str) != Some(ARCHIVE_TYPE) {
             return Err(ARCHIVE_TYPE_UNSUPPORTED.to_owned());
         }
@@ -544,10 +580,13 @@ impl<'a> Archive<'a> {
         let unreadable = |why: &str| format!("The part {part} ({path}) cannot be read: {why}.");
         let bytes = self.entry(path, true)?;
         let exceeded = Cell::new(false);
+        let oversized = Cell::new(false);
         let mut reader = serde_json::Deserializer::from_slice(&bytes);
         let parsed = PartSeed {
             count,
+            record_bytes: self.limits.record_bytes,
             exceeded: &exceeded,
+            oversized: &oversized,
         }
         .deserialize(&mut reader)
         .and_then(|document| reader.end().map(|()| document));
@@ -556,6 +595,12 @@ impl<'a> Archive<'a> {
             Err(_) if exceeded.get() => {
                 return Err(format!(
                     "{part}: the manifest counts {count} records, but {path} holds more."
+                ));
+            }
+            Err(_) if oversized.get() => {
+                return Err(format!(
+                    "{part}: {path} holds a record or field larger than {} bytes.",
+                    self.limits.record_bytes
                 ));
             }
             Err(error) if error.classify() == serde_json::error::Category::Data => {
@@ -590,10 +635,28 @@ struct PartDocument {
 
 /// Parses a part's document, stopping as soon as its `records` hold more than `count`: a part
 /// of empty objects inflates to millions of records from a few kilobytes, and each one parsed
-/// is held. `exceeded` tells that stop from a malformed document.
+/// is held. Each record, and each other field, is taken as raw text first and refused unparsed
+/// when it is over `record_bytes`: a record of millions of list items is as small deflated.
+/// `exceeded` and `oversized` tell those stops from a malformed document.
 struct PartSeed<'a> {
     count: u64,
+    record_bytes: usize,
     exceeded: &'a Cell<bool>,
+    oversized: &'a Cell<bool>,
+}
+
+/// The value `raw` holds, unless it is over `limit` bytes: then `oversized` is set and nothing
+/// is parsed.
+fn bounded<E: serde::de::Error>(
+    raw: &RawValue,
+    limit: usize,
+    oversized: &Cell<bool>,
+) -> Result<Value, E> {
+    if raw.get().len() > limit {
+        oversized.set(true);
+        return Err(E::custom("a record or field is over the limit"));
+    }
+    serde_json::from_str(raw.get()).map_err(E::custom)
 }
 
 impl<'de> DeserializeSeed<'de> for PartSeed<'_> {
@@ -620,10 +683,13 @@ impl<'de> Visitor<'de> for PartSeed<'_> {
             if name == "records" {
                 document.records = map.next_value_seed(RecordsSeed {
                     count: self.count,
+                    record_bytes: self.record_bytes,
                     exceeded: self.exceeded,
+                    oversized: self.oversized,
                 })?;
             } else {
-                let value = map.next_value::<Value>()?;
+                let raw = map.next_value::<&'de RawValue>()?;
+                let value = bounded(raw, self.record_bytes, self.oversized)?;
                 document.fields.insert(name, value);
             }
         }
@@ -631,10 +697,13 @@ impl<'de> Visitor<'de> for PartSeed<'_> {
     }
 }
 
-/// A part's `records`: the list, counted as it is parsed, or `None` when it is not a list.
+/// A part's `records`: the list, counted and bounded as it is parsed, or `None` when it is not a
+/// list.
 struct RecordsSeed<'a> {
     count: u64,
+    record_bytes: usize,
     exceeded: &'a Cell<bool>,
+    oversized: &'a Cell<bool>,
 }
 
 impl<'de> DeserializeSeed<'de> for RecordsSeed<'_> {
@@ -654,12 +723,12 @@ impl<'de> Visitor<'de> for RecordsSeed<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut records = Vec::new();
-        while let Some(record) = seq.next_element::<Value>()? {
+        while let Some(raw) = seq.next_element::<&'de RawValue>()? {
             if records.len() as u64 == self.count {
                 self.exceeded.set(true);
                 return Err(A::Error::custom("the part holds more records than counted"));
             }
-            records.push(record);
+            records.push(bounded(raw, self.record_bytes, self.oversized)?);
         }
         Ok(Some(records))
     }
@@ -826,6 +895,10 @@ fn entry_corrupt(path: &str) -> String {
     format!(
         "{path} cannot be read: the file is corrupt, encrypted or compressed in a way this core does not read."
     )
+}
+
+fn manifest_exceeded(limit: u64) -> String {
+    format!("{MANIFEST} is larger than {limit} bytes.")
 }
 
 fn data_exceeded(path: &str, limit: u64) -> String {
@@ -1719,14 +1792,88 @@ mod tests {
     }
 
     #[test]
-    fn given_each_target_when_the_record_bound_is_chosen_then_every_target_takes_500_000() {
+    fn given_the_read_limits_of_any_target_when_built_then_their_bounds_are_the_apis_defaults() {
         for target in [
             super::Target::Web,
             super::Target::Android,
             super::Target::Desktop,
         ] {
-            assert_eq!(500_000, ReadLimits::for_target(target).records);
+            let limits = ReadLimits::for_target(target);
+            assert_eq!(500_000, limits.records);
+            assert_eq!(16 * 1024 * 1024, limits.manifest_bytes);
+            assert_eq!(1024 * 1024, limits.record_bytes);
         }
+    }
+
+    #[test]
+    fn given_a_tiny_archive_whose_manifest_inflates_past_its_limit_when_read_then_refused_before_parsing()
+     {
+        // A valid manifest padded with white space past the limit: parsed, it would be accepted.
+        let mut entries = fixture();
+        let manifest = entries.get_mut("manifest.json").unwrap();
+        manifest.resize(super::MAX_MANIFEST_BYTES as usize + 1024, b' ');
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let deflated =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in &entries {
+            zip.start_file(name.as_str(), deflated).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        let content = zip.finish().unwrap().into_inner();
+        assert!(content.len() < 200 * 1024, "{}", content.len());
+
+        assert_eq!(
+            "manifest.json is larger than 16777216 bytes.",
+            refusal(&content)
+        );
+    }
+
+    #[test]
+    fn given_a_manifest_over_the_configured_limit_when_read_then_refused() {
+        let entries = fixture();
+        let size = entries["manifest.json"].len() as u64;
+        let limits = ReadLimits {
+            manifest_bytes: size - 1,
+            ..ReadLimits::DEFAULT
+        };
+
+        assert_eq!(
+            format!("manifest.json is larger than {} bytes.", size - 1),
+            refusal_within(&zip_of(&entries), limits)
+        );
+    }
+
+    #[test]
+    fn given_a_record_larger_than_the_record_limit_when_read_then_refused_before_it_is_parsed() {
+        // A record naming millions of tags from a few kilobytes would be held whole: it is refused
+        // first.
+        let items = vec!["0"; super::MAX_RECORD_BYTES / 2].join(",");
+        let content = tags_holding(&format!(r#"{{"publicId":"a","tagsIds":[{items}]}}"#), 1);
+        assert!(content.len() < 200 * 1024, "{}", content.len());
+
+        assert_eq!(
+            "tags: data/tags.json holds a record or field larger than 1048576 bytes.",
+            refusal(&content)
+        );
+    }
+
+    #[test]
+    fn given_a_part_field_larger_than_the_record_limit_when_read_then_refused() {
+        let items = vec!["0"; 2_000].join(",");
+        let mut entries = fixture();
+        entries.insert(
+            "data/tags.json".to_owned(),
+            format!(r#"{{"schemaVersion":[{items}],"records":[]}}"#).into_bytes(),
+        );
+        let limits = ReadLimits {
+            record_bytes: 1024,
+            ..ReadLimits::DEFAULT
+        };
+
+        assert_eq!(
+            "tags: data/tags.json holds a record or field larger than 1024 bytes.",
+            refusal_within(&zip_of(&entries), limits)
+        );
     }
 
     #[test]

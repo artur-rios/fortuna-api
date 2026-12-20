@@ -606,7 +606,15 @@ Core fields not in the archive (*derived, not archived*):
    128 MiB of data parts and 256 MiB in all (`ReadLimits::for_target`), since the parts are held
    parsed while the restore is planned. The API's limits are `FORTUNA_ARCHIVE_IMPORT_MAX_BYTES`
    (the upload, 2 GiB by default) and `FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES` (the manifest and
-   data parts inflated, 128 MiB by default); it reads at most 4 GiB in all.
+   data parts inflated, 128 MiB by default); it reads at most 4 GiB in all. Within those, both
+   sides refuse, before parsing it, a manifest over 16 MiB ("manifest.json is larger than
+   16777216 bytes."): one listing 100 000 attachments, the most entries an archive holds, with
+   40-character file names is about 9 MiB written indented, 93 bytes a path. They refuse a
+   record, or another field of a part document, over 1 MiB too, once its bytes are read and
+   before it is parsed ("{part}: {path} holds a record or field larger than 1048576 bytes."):
+   a record listing millions of ids deflates to a few kilobytes. The API's
+   `ArchiveReadLimits.DefaultMaximumManifestBytes` and `DefaultMaximumRecordBytes`, the core's
+   `MAX_MANIFEST_BYTES` and `MAX_RECORD_BYTES`, the same on every target.
 10. **Records.** A few kilobytes of deflated `{}` count millions of records, so bytes alone do
     not bound what a restore holds. The counts the manifest gives the restored parts are summed
     before any part is parsed, and an archive counting more than 500 000 records is refused

@@ -159,6 +159,99 @@ public sealed class ArchiveReaderTests
     }
 
     [UnitFact]
+    public async Task GivenTinyArchiveWhoseManifestInflatesPastItsLimit_WhenRead_ThenRefusedBeforeItIsParsed()
+    {
+        // A valid manifest padded with white space to just under the data limit: parsed, it would be accepted.
+        var manifest = ValidFiles()["manifest.json"];
+        var padding = (int)ArchiveReadLimits.DefaultMaximumDataBytes - manifest.Length - 1024;
+        using var output = new MemoryStream();
+        using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var (path, content) in ValidFiles())
+            {
+                using var stream = zip.CreateEntry(path, CompressionLevel.SmallestSize).Open();
+                stream.Write(Encoding.UTF8.GetBytes(content));
+                if (path == "manifest.json")
+                {
+                    var spaces = Encoding.UTF8.GetBytes(new string(' ', 1024 * 1024));
+                    for (var written = 0; written < padding; written += spaces.Length)
+                    {
+                        stream.Write(spaces, 0, Math.Min(spaces.Length, padding - written));
+                    }
+                }
+            }
+        }
+
+        var archive = output.ToArray();
+        Assert.True(archive.Length < 200 * 1024, $"The archive is {archive.Length} bytes.");
+
+        var result = await OpenAsync(archive);
+
+        Assert.Null(result.Reader);
+        Assert.Equal(
+            string.Format(ArchiveImportMessages.ManifestSizeExceeded, ArchiveReadLimits.DefaultMaximumManifestBytes),
+            result.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenManifestOverTheConfiguredLimit_WhenRead_ThenRefused()
+    {
+        var files = ValidFiles();
+        var limits = new ArchiveReadLimits(MaximumManifestBytes: files["manifest.json"].Length - 1);
+
+        var result = await OpenAsync(Zip(files), limits);
+
+        Assert.Null(result.Reader);
+        Assert.Equal(
+            string.Format(ArchiveImportMessages.ManifestSizeExceeded, files["manifest.json"].Length - 1),
+            result.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenRecordLargerThanTheRecordLimit_WhenRecordsRead_ThenRefusedBeforeItIsParsed()
+    {
+        // A record naming millions of tags from a few kilobytes would be materialized whole: it is refused first.
+        var items = string.Join(",", Enumerable.Repeat("0", ArchiveReadLimits.DefaultMaximumRecordBytes / 2));
+        var files = ValidFiles();
+        files[TagsPath] = "{\"schemaVersion\":1,\"records\":[{\"publicId\":\"a\",\"tagsIds\":[" + items + "]}]}";
+
+        using var reader = await OpenValidAsync(Zip(files.Select(item => (item.Key, item.Value)),
+            CompressionLevel.SmallestSize));
+
+        var refusal = Assert.Throws<ArchiveRefusalException>(() => reader.ReadRecords("tags"));
+        Assert.Equal(
+            string.Format(
+                ArchiveImportMessages.RecordSizeExceeded,
+                "tags",
+                TagsPath,
+                ArchiveReadLimits.DefaultMaximumRecordBytes),
+            refusal.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenRecordOrFieldLargerThanTheReadBufferCanHold_WhenRecordsRead_ThenRefused()
+    {
+        // Past the limit the buffer stops growing: a value that never fits is refused, whatever field holds it.
+        var items = string.Join(",", Enumerable.Repeat("0", 200_000));
+        var limits = new ArchiveReadLimits(MaximumRecordBytes: 1024);
+        foreach (var document in new[]
+                 {
+                     "{\"schemaVersion\":[" + items + "],\"records\":[]}",
+                     "{\"schemaVersion\":1,\"records\":[{\"publicId\":\"a\",\"name\":[" + items + "]}]}"
+                 })
+        {
+            var files = ValidFiles();
+            files[TagsPath] = document;
+            var result = await OpenAsync(Zip(files), limits);
+            using var reader = Assert.IsType<ArchiveReader>(result.Reader);
+
+            var refusal = Assert.Throws<ArchiveRefusalException>(() => reader.ReadRecords("tags"));
+
+            Assert.Equal(string.Format(ArchiveImportMessages.RecordSizeExceeded, "tags", TagsPath, 1024), refusal.Reason);
+        }
+    }
+
+    [UnitFact]
     public async Task GivenPartsCountingMoreRecordsThanTheConfiguredLimit_WhenRead_ThenRefused()
     {
         var files = ValidFiles(manifest => Part(manifest, "financial-accounts")["count"] = 2);

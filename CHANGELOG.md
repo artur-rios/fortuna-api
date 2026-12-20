@@ -54,6 +54,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     `FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES` (default 128 MiB) bounds what the manifest and data parts inflate to, and
     `FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS` (default 500 000) the records the manifest counts, checked before any part is
     parsed; each part is parsed a record at a time and refused as soon as it holds more records than counted. A
+    manifest over 16 MiB, and a record (or other part field) over 1 MiB, is refused before it is parsed. A
     storage outage or a lost database connection leaves the import running and retries it (up to three claims), and
     an instance that keeps serving queues again, every 5 minutes, an import left by a run that went away. Files a
     stopped run stored are deleted by the next run, by the failure of an import interrupted too often, and by an
@@ -61,8 +62,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Migration:** `AddDataImports`, in both databases (SQLite and PostgreSQL).
   - **Native core:** imports an archive through two new exports, `fortuna_api_me_data_import_post` and
     `fortuna_api_me_data_import_by_job_id_get`, and answers the new status `FORTUNA_STATUS_PAYLOAD_TOO_LARGE` (413).
-    An archive is limited to 512 MiB on desktop hosts and 128 MiB in the web core and on Android, and to 500 000
-    records; invalid base64 answers `400`, and a `replace` while another import or a data export of the account is
+    An archive is limited to 512 MiB on desktop hosts and 128 MiB in the web core and on Android, to 500 000
+    records, to a 16 MiB manifest and to 1 MiB a record; invalid base64 answers `400`, and a `replace` while another import or a data export of the account is
     pending or running answers `409`. Core schema version 10.
 
 ### Changed
