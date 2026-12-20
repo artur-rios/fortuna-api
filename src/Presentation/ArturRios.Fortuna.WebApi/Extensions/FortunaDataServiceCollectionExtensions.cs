@@ -32,6 +32,7 @@ using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Planning;
 using ArturRios.Fortuna.Shared.Projections;
 using ArturRios.Fortuna.Shared.Reporting;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Transactions;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Fortuna.WebApi.Configuration;
@@ -55,6 +56,7 @@ public static class FortunaDataServiceCollectionExtensions
             DetailedErrors: !environment.IsProduction()));
         // One writer for the process: it holds the per-transaction lock memory every context of a request shares.
         services.AddSingleton<SyncJournalWriter>();
+        services.AddScoped<ISyncVersionReader, EfSyncVersionReader>();
         services.AddDbContext<AppDbContext>((_, database) => DatabaseProvider.Configure(
             database,
             options.DataDatabaseType,

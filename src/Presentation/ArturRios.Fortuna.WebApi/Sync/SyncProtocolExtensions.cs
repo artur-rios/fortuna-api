@@ -11,7 +11,11 @@ public static class SyncProtocolExtensions
 {
     public static IServiceCollection AddSyncProtocol(this IServiceCollection services)
     {
-        services.Configure<MvcOptions>(mvc => mvc.Filters.Add<SyncRefusalExceptionFilter>());
+        services.Configure<MvcOptions>(mvc =>
+        {
+            mvc.Filters.Add<SyncRefusalExceptionFilter>();
+            mvc.Filters.Add<SyncPreconditionFilter>();
+        });
 
         return services;
     }

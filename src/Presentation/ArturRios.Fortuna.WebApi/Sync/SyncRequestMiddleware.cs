@@ -81,7 +81,8 @@ public sealed class SyncRequestMiddleware(RequestDelegate next)
         await next(context);
     }
 
-    private static bool IsWrite(string method) =>
+    /// <summary>Whether <paramref name="method" /> writes: POST, PUT, PATCH or DELETE.</summary>
+    internal static bool IsWrite(string method) =>
         HttpMethods.IsPost(method) || HttpMethods.IsPut(method) || HttpMethods.IsPatch(method) ||
         HttpMethods.IsDelete(method);
 

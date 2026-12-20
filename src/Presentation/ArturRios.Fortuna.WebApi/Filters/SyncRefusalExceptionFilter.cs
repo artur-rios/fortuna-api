@@ -29,7 +29,7 @@ public sealed class SyncRefusalExceptionFilter : IExceptionFilter
             };
             if (refusal is { } answer)
             {
-                context.Result = new ObjectResult(Body(answer.Code, answer.Message)) { StatusCode = answer.Status };
+                context.Result = Result(answer.Status, answer.Code, answer.Message);
                 context.ExceptionHandled = true;
 
                 return;
@@ -54,6 +54,10 @@ public sealed class SyncRefusalExceptionFilter : IExceptionFilter
             yield return nested;
         }
     }
+
+    /// <summary>A sync refusal's answer: <paramref name="status" /> with <see cref="Body" />.</summary>
+    public static ObjectResult Result(int status, string code, string message) =>
+        new(Body(code, message)) { StatusCode = status };
 
     /// <summary>The failure envelope of a sync refusal: its code in <c>data</c>, its message in <c>errors[0]</c>.</summary>
     public static DataOutput<SyncRefusal?> Body(string code, string message) =>

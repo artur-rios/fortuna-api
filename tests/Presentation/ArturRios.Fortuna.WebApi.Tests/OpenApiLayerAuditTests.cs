@@ -47,7 +47,8 @@ public sealed partial class OpenApiLayerAuditTests
     // AddSyncProtocol's global MVC filters, the only global filters there are, with what each answers.
     private static readonly string[] SyncGlobalFilters =
     [
-        "SyncRefusalExceptionFilter" // 409 id-taken, 412 changed-since, DataOutput<SyncRefusal>
+        "SyncRefusalExceptionFilter", // 409 id-taken, 412 changed-since, DataOutput<SyncRefusal>
+        "SyncPreconditionFilter" // 400 DataOutput for a malformed If-Match; 412 changed-since, DataOutput<SyncRefusal>
     ];
 
     // Every filter an action or controller carries, with what it answers.
