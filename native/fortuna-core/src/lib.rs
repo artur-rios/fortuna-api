@@ -11370,6 +11370,40 @@ mod tests {
         }
 
         #[test]
+        fn given_manual_exchange_rates_when_imported_then_they_neither_block_nor_are_replaced() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let rate = call(
+                fortuna_api_exchange_rates_post,
+                &format!(
+                    r#"{{"token":"{token}","body":{{"baseCurrencyCode":"USD","quoteCurrencyCode":"BRL","rate":5.25,"rateDate":"2026-09-08"}}}}"#
+                ),
+            );
+            assert_eq!(FORTUNA_STATUS_CREATED, rate.status, "{}", rate.body);
+            let rates = || {
+                Connection::open(&path)
+                    .unwrap()
+                    .query_row(
+                        "SELECT count(*) FROM native_offline_record WHERE resource = 'exchange-rates'",
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap()
+            };
+
+            // Rates are reference data the archive has no part for, as in the API: they are
+            // not the account's records.
+            assert_eq!(3, imported(&token, "empty", &fixture())["status"]);
+            assert_eq!(3, imported(&token, "replace", &fixture())["status"]);
+
+            assert_eq!(1, rates());
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
         fn given_replace_twice_when_imported_then_same_records() {
             let _guard = test_guard();
             stop();

@@ -1033,7 +1033,7 @@ impl NativeStore {
 
     /// Whether the owner holds any record but the profile and the local account: what an
     /// `empty`-mode import refuses (FR-EX-17, UC-92 AF-01). Import jobs are records of the
-    /// archive; export jobs and archive imports are not.
+    /// archive; export jobs, archive imports and manual exchange rates are not.
     pub(crate) fn holds_records(&self, user_id: Uuid) -> Result<bool, StoreError> {
         holds_records_on(&*self.open()?, &user_id.to_string()).map_err(|_| StoreError)
     }
@@ -1087,7 +1087,7 @@ impl NativeStore {
     /// Restores the archive's `plan` into the owner's account as import `id` completes, in one
     /// transaction: a refused or failed restore leaves the core unchanged (FR-EX-20). `replace`
     /// first removes the owner's records, jobs and archives, keeping the profile, the local
-    /// account and the archive imports; `empty` refuses an account that holds records. Every
+    /// account, the archive imports and the manual exchange rates (no part holds them); `empty` refuses an account that holds records. Every
     /// record is inserted with the archive's identity, times, deleted state and kept-aside
     /// fields, bypassing [`RecordTransaction::insert`]'s stamping, and the import is audited as
     /// one operation.
@@ -1106,12 +1106,14 @@ impl NativeStore {
             .map_err(|_| StoreError)?;
         let user = user_id.to_string();
         if replace {
-            transaction
-                .execute(
-                    "DELETE FROM native_offline_record WHERE user_id = ?1",
-                    params![user],
-                )
-                .map_err(|_| StoreError)?;
+            for resource in archived_resources_of(&transaction, &user).map_err(|_| StoreError)? {
+                transaction
+                    .execute(
+                        "DELETE FROM native_offline_record WHERE user_id = ?1 AND resource = ?2",
+                        params![user, resource],
+                    )
+                    .map_err(|_| StoreError)?;
+            }
             // The archive imports stay: they are job state, not records, and one of them is
             // running this restore.
             for sql in [
@@ -1324,13 +1326,31 @@ fn list_jobs_on(connection: &Connection, user_id: Uuid) -> Result<Vec<Value>, St
 
 /// See [`NativeStore::holds_records`].
 fn holds_records_on(connection: &Connection, user: &str) -> rusqlite::Result<bool> {
+    if !archived_resources_of(connection, user)?.is_empty() {
+        return Ok(true);
+    }
     connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM native_offline_record WHERE user_id = ?1)
-             OR EXISTS(SELECT 1 FROM native_operation_job
+        "SELECT EXISTS(SELECT 1 FROM native_operation_job
                        WHERE user_id = ?1 AND kind LIKE '/api/imports/%')",
         params![user],
         |row| row.get(0),
     )
+}
+
+/// The resources the owner holds records of that a personal-data archive has a part for. The
+/// others (the owner's manual exchange rates) are reference data in the API, outside the
+/// account's records: they never make an account "not empty", and a `replace` keeps them, since
+/// no archive could bring them back.
+fn archived_resources_of(connection: &Connection, user: &str) -> rusqlite::Result<Vec<String>> {
+    let mut statement = connection
+        .prepare("SELECT DISTINCT resource FROM native_offline_record WHERE user_id = ?1")?;
+    let resources = statement
+        .query_map(params![user], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(resources
+        .into_iter()
+        .filter(|resource| crate::archive_format::part_of(resource).is_some())
+        .collect())
 }
 
 /// The reason a restore gives when the store refuses the records of `resource`: the part, never
