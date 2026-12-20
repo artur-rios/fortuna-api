@@ -1,7 +1,7 @@
 using System.Net;
 using System.Text.Json;
-using ArturRios.Util.Test.Attributes;
 using ArturRios.Fortuna.WebApi.Tests.Billing;
+using ArturRios.Util.Test.Attributes;
 
 namespace ArturRios.Fortuna.WebApi.Tests.Sync;
 

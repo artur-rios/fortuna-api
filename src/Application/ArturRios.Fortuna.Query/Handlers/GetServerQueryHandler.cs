@@ -25,7 +25,8 @@ public sealed class GetServerQueryHandler(BillingOptions billing, SyncOptions sy
         {
             return DataOutput<ServerQueryOutput?>.New.WithData(new ServerQueryOutput
             {
-                PaymentsEnabled = false, LocalCopies = sync.Enabled
+                PaymentsEnabled = false,
+                LocalCopies = sync.Enabled
             });
         }
 
