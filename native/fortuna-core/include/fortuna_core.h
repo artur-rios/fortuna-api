@@ -162,6 +162,20 @@ int fortuna_replica_start(const char *request_json, char **response_json);
 int fortuna_replica_open(const char *request_json, char **response_json);
 
 /**
+ * `GET /api/replica/outbox?limit={n}`, core-only (not in `fortuna_capabilities`): the local
+ * copy's writes waiting for the server, oldest first, `{entries: [Entry]}`.
+ *
+ * Request: `{"token":"...","query":{"limit":100}}`. An entry is `{sequence, replayId, method,
+ * route, query, body, upload, assignedIds, baseVersions, ifMatch, madeAt}`: `route` is the
+ * concrete path, `upload` an attachment's `{fileName, contentType, content}` or null, and
+ * `ifMatch` the base version of the record the route targets, or null. `limit` defaults to 100;
+ * one outside 1 to 1,000 answers 400. Answers 409 `not-a-replica` in a core without a copy and
+ * 401 for a token that is not the copy's owner's. The response is library-owned and must be
+ * released with `fortuna_string_free`.
+ */
+int fortuna_replica_outbox(const char *request_json, char **response_json);
+
+/**
  * Mirror `GET /api/accounts/{id}` for the authenticated native local account.
  *
  * Transport metadata and route values are carried in one JSON object:

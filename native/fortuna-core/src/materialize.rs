@@ -19,6 +19,7 @@ use chrono::{NaiveDate, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::capture::Role;
 use super::operation::{
     OperationRequest, OperationSpec, failure, project_payload, request_body, success, value_decimal,
 };
@@ -175,7 +176,7 @@ fn materialize_rule(
                 "isPossibleDuplicate": possible_duplicate,
             });
             statement::assign(records, &mut transaction)?;
-            let stored = records.insert(TRANSACTIONS, transaction)?;
+            let stored = records.insert(Role::Id, TRANSACTIONS, transaction)?;
             occurrences.push(json!({
                 "occurredOn": due_text,
                 "transactionId": stored["id"],

@@ -1,11 +1,14 @@
-//! The local copy's marker and summary (`native_replica` and its outbox, conflict and refresh
-//! tables, schema version 11).
+//! The local copy's marker, summary and outbox (`native_replica` and its outbox, conflict and
+//! refresh tables, schema version 11).
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{DATA_IMPORT, NativeStore, StoreError};
+use crate::capture::{CallCapture, WriteNotes};
 use crate::operation::DEFAULT_CURRENCY;
 
 /// The display name a copy's profile has until its archive's profile is restored.
@@ -16,6 +19,194 @@ const STARTING_DISPLAY_NAME: &str = "Fortuna";
 /// `attachment-not-downloaded` refusal read it, so both say the same thing.
 pub(crate) const MISSING_ATTACHMENT_PREDICATE: &str = "resource = 'attachments' AND is_deleted = 0
      AND json_extract(body_json, '$.content') IS NULL";
+
+/// A pending write, as `native_replica_outbox` stores it: the JSON columns are kept as their
+/// text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboxEntry {
+    pub(crate) sequence: i64,
+    pub(crate) replay_id: String,
+    pub(crate) method: String,
+    pub(crate) route: String,
+    pub(crate) query_json: String,
+    pub(crate) body_json: Option<String>,
+    pub(crate) upload_json: Option<String>,
+    pub(crate) assigned_ids_json: String,
+    pub(crate) base_versions_json: String,
+    pub(crate) target_id: Option<String>,
+    pub(crate) touched_json: String,
+    pub(crate) made_at: String,
+}
+
+impl OutboxEntry {
+    /// The entry as `fortuna_replica_outbox` answers it (contract §4, `Entry`). `ifMatch` is the
+    /// target's base version, read now, so a settle that substitutes it moves it too.
+    fn to_contract(&self) -> Result<Value, StoreError> {
+        let parse = |text: &str| serde_json::from_str::<Value>(text).map_err(|_| StoreError);
+        let optional = |text: &Option<String>| text.as_deref().map_or(Ok(Value::Null), parse);
+        let base_versions = parse(&self.base_versions_json)?;
+        let if_match = self
+            .target_id
+            .as_deref()
+            .and_then(|target| base_versions.get(target))
+            .cloned()
+            .unwrap_or(Value::Null);
+        Ok(json!({
+            "sequence": self.sequence,
+            "replayId": self.replay_id,
+            "method": self.method,
+            "route": self.route,
+            "query": parse(&self.query_json)?,
+            "body": optional(&self.body_json)?,
+            "upload": optional(&self.upload_json)?,
+            "assignedIds": parse(&self.assigned_ids_json)?,
+            "baseVersions": base_versions,
+            "ifMatch": if_match,
+            "madeAt": self.made_at,
+        }))
+    }
+}
+
+/// Whether `entry` names one of `ids`: its route, query or body text holds one (any case), or
+/// one is among the ids it assigned, the records it touched, or its target. The upload is not
+/// read: base64 has no `-`, so it never holds a hyphenated id. `records` refuses to apply what a
+/// pending entry names, and a refused entry takes the later entries naming its records with it.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "`records` (outbox-not-empty) and `refuse` (its dependants) call it next"
+    )
+)]
+pub(crate) fn entry_names_any(entry: &OutboxEntry, ids: &BTreeSet<Uuid>) -> bool {
+    let text = [
+        Some(entry.route.as_str()),
+        Some(entry.query_json.as_str()),
+        entry.body_json.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n")
+    .to_lowercase();
+    let parsed = |text: &str| Uuid::parse_str(text).ok();
+    let assigned = serde_json::from_str::<BTreeMap<String, String>>(&entry.assigned_ids_json)
+        .unwrap_or_default();
+    let touched = serde_json::from_str::<Vec<String>>(&entry.touched_json).unwrap_or_default();
+    ids.iter().any(|id| text.contains(&id.to_string()))
+        || assigned
+            .values()
+            .chain(&touched)
+            .chain(&entry.target_id)
+            .filter_map(|id| parsed(id))
+            .any(|id| ids.contains(&id))
+}
+
+/// The owner's version of record `id` on the server: its `sync_version`, or 0 when it has none
+/// (a record this device created, not settled yet) or is not stored.
+pub(crate) fn sync_version(
+    connection: &Connection,
+    user_id: Uuid,
+    id: Uuid,
+) -> rusqlite::Result<i64> {
+    connection
+        .query_row(
+            "SELECT sync_version FROM native_offline_record
+             WHERE user_id = ?1 AND public_id = ?2 LIMIT 1",
+            params![user_id.to_string(), id.to_string()],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()
+        .map(|version| version.flatten().unwrap_or(0))
+}
+
+/// Records what one transaction of the captured `call` wrote (`notes`) in its outbox entry, in
+/// that transaction: the call's first such transaction inserts the entry, made at `timestamp`; a
+/// later one (a transaction update after its statement plan) adds its ids to it. Returns the
+/// entry's sequence.
+pub(crate) fn record_entry(
+    connection: &Connection,
+    call: &CallCapture,
+    notes: &WriteNotes,
+    timestamp: &str,
+) -> Result<i64, StoreError> {
+    let mut merged = call.notes.clone();
+    merged.merge(notes);
+    let assigned = serde_json::to_string(&merged.assigned).map_err(|_| StoreError)?;
+    let touched = serde_json::to_string(&merged.touched).map_err(|_| StoreError)?;
+    if let Some(sequence) = call.sequence {
+        connection
+            .execute(
+                "UPDATE native_replica_outbox SET assigned_ids_json = ?1, touched_json = ?2
+                 WHERE sequence = ?3",
+                params![assigned, touched, sequence],
+            )
+            .map_err(|_| StoreError)?;
+        return Ok(sequence);
+    }
+    let request = &call.request;
+    let text = |value: &Value| serde_json::to_string(value).map_err(|_| StoreError);
+    let base_versions = match request.target {
+        Some(target) => {
+            let version = call.base.map_or(0, |(_, version)| version);
+            json!({ target.to_string(): version })
+        }
+        None => json!({}),
+    };
+    connection
+        .execute(
+            "INSERT INTO native_replica_outbox(replay_id, method, route, query_json, body_json,
+                 upload_json, assigned_ids_json, base_versions_json, target_id, touched_json,
+                 made_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                call.replay_id.to_string(),
+                request.method,
+                request.route,
+                text(&request.query)?,
+                request.body.as_ref().map(text).transpose()?,
+                request.upload.as_ref().map(text).transpose()?,
+                assigned,
+                text(&base_versions)?,
+                request.target.map(|target| target.to_string()),
+                touched,
+                timestamp
+            ],
+        )
+        .map_err(|_| StoreError)?;
+    Ok(connection.last_insert_rowid())
+}
+
+/// The pending entries, oldest first, at most `limit` of them.
+pub(crate) fn outbox_on(
+    connection: &Connection,
+    limit: Option<usize>,
+) -> rusqlite::Result<Vec<OutboxEntry>> {
+    let limit = limit.map_or(-1, |limit| i64::try_from(limit).unwrap_or(i64::MAX));
+    let mut statement = connection.prepare(
+        "SELECT sequence, replay_id, method, route, query_json, body_json, upload_json,
+                assigned_ids_json, base_versions_json, target_id, touched_json, made_at
+         FROM native_replica_outbox ORDER BY sequence LIMIT ?1",
+    )?;
+    statement
+        .query_map([limit], |row| {
+            Ok(OutboxEntry {
+                sequence: row.get(0)?,
+                replay_id: row.get(1)?,
+                method: row.get(2)?,
+                route: row.get(3)?,
+                query_json: row.get(4)?,
+                body_json: row.get(5)?,
+                upload_json: row.get(6)?,
+                assigned_ids_json: row.get(7)?,
+                base_versions_json: row.get(8)?,
+                target_id: row.get(9)?,
+                touched_json: row.get(10)?,
+                made_at: row.get(11)?,
+            })
+        })?
+        .collect()
+}
 
 /// What [`NativeStore::begin_replica`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +372,15 @@ impl NativeStore {
         transaction.commit().map_err(|_| StoreError)
     }
 
+    /// The pending entries as `GET /api/replica/outbox` answers them, oldest first, at most
+    /// `limit` of them.
+    pub(crate) fn outbox_entries(&self, limit: usize) -> Result<Vec<Value>, StoreError> {
+        self.with_connection(|connection| outbox_on(connection, Some(limit)))?
+            .iter()
+            .map(OutboxEntry::to_contract)
+            .collect()
+    }
+
     /// What `GET /api/replica` answers, or `None` without a copy.
     pub(crate) fn replica_summary(&self) -> Result<Option<Value>, StoreError> {
         self.with_connection(|connection| {
@@ -253,4 +453,69 @@ fn discard_start_on(connection: &Connection, user: &str) -> rusqlite::Result<()>
 
 fn count(connection: &Connection, sql: &str) -> rusqlite::Result<i64> {
     connection.query_row(sql, [], |row| row.get(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    const NAMED: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    fn entry() -> OutboxEntry {
+        OutboxEntry {
+            sequence: 1,
+            replay_id: Uuid::new_v4().to_string(),
+            method: "POST".to_owned(),
+            route: "/api/transactions".to_owned(),
+            query_json: "{}".to_owned(),
+            body_json: None,
+            upload_json: None,
+            assigned_ids_json: "{}".to_owned(),
+            base_versions_json: "{}".to_owned(),
+            target_id: None,
+            touched_json: "[]".to_owned(),
+            made_at: "2026-12-20T10:00:00Z".to_owned(),
+        }
+    }
+
+    fn names(entry: &OutboxEntry) -> bool {
+        entry_names_any(entry, &BTreeSet::from([Uuid::parse_str(NAMED).unwrap()]))
+    }
+
+    #[test]
+    fn given_an_entry_naming_an_id_anywhere_but_its_upload_then_it_names_it() {
+        let mut ways: Vec<OutboxEntry> = Vec::new();
+        let mut way = |change: &dyn Fn(&mut OutboxEntry)| {
+            let mut named = entry();
+            change(&mut named);
+            ways.push(named);
+        };
+        way(&|entry| entry.route = format!("/api/transactions/{NAMED}/tags/x"));
+        way(&|entry| entry.query_json = json!({"accountId": NAMED}).to_string());
+        way(&|entry| {
+            entry.body_json = Some(json!({"financialAccountId": NAMED.to_uppercase()}).to_string());
+        });
+        way(&|entry| entry.assigned_ids_json = json!({"id": NAMED}).to_string());
+        way(&|entry| entry.touched_json = json!([NAMED]).to_string());
+        way(&|entry| entry.target_id = Some(NAMED.to_owned()));
+
+        for named in &ways {
+            assert!(names(named), "{:?}", named.route);
+        }
+        assert!(!names(&entry()));
+    }
+
+    #[test]
+    fn given_an_id_only_in_the_upload_then_the_entry_does_not_name_it() {
+        let mut uploaded = entry();
+        uploaded.upload_json = Some(
+            json!({"fileName": format!("{NAMED}.pdf"), "contentType": "application/pdf",
+                "content": NAMED})
+            .to_string(),
+        );
+
+        assert!(!names(&uploaded));
+    }
 }

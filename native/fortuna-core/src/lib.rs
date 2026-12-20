@@ -21,6 +21,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod aggregation;
 mod archive_format;
 mod archive_import;
+mod capture;
 mod classification;
 mod connection;
 mod export;
@@ -831,6 +832,24 @@ pub extern "C" fn fortuna_replica_open(
     guarded_call(response_json, || replica::open(request_json))
 }
 
+/// `GET /api/replica/outbox?limit={n}`, core-only (not in `fortuna_capabilities`): the local
+/// copy's writes waiting for the server, oldest first, `{entries: [Entry]}`.
+///
+/// Request: `{"token":"...","query":{"limit":100}}`. An entry is `{sequence, replayId, method,
+/// route, query, body, upload, assignedIds, baseVersions, ifMatch, madeAt}`: `route` is the
+/// concrete path, `upload` an attachment's `{fileName, contentType, content}` or null, and
+/// `ifMatch` the base version of the record the route targets, or null. `limit` defaults to 100;
+/// one outside 1 to 1,000 answers 400. Answers 409 `not-a-replica` in a core without a copy and
+/// 401 for a token that is not the copy's owner's. The response is library-owned and must be
+/// released with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_outbox(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::outbox(request_json))
+}
+
 /// Mirror `GET /api/accounts/{id}` for the authenticated native local account.
 ///
 /// Transport metadata and route values are carried in one JSON object:
@@ -1475,7 +1494,7 @@ mod tests {
         use super::*;
 
         /// The C exports written by hand in this file; every other export is generated per route.
-        const HAND_WRITTEN_EXPORTS: [&str; 10] = [
+        const HAND_WRITTEN_EXPORTS: [&str; 11] = [
             "fortuna_capabilities",
             "fortuna_initialize",
             "fortuna_shutdown",
@@ -1486,6 +1505,7 @@ mod tests {
             "fortuna_replica_state",
             "fortuna_replica_start",
             "fortuna_replica_open",
+            "fortuna_replica_outbox",
         ];
 
         /// Asserts that `symbol` reached an export: the answer is the core's own JSON envelope,
@@ -13621,6 +13641,693 @@ mod tests {
                 "{}",
                 erased_without_confirmation.body
             );
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_every_route_outside_the_server_only_list_then_server_only_is_false() {
+            for operation in NATIVE_OPERATIONS.iter().filter(|operation| {
+                !SERVER_ONLY_ROUTES.contains(&(operation.method, operation.path))
+            }) {
+                assert!(
+                    !crate::replica::server_only(operation.method, operation.path),
+                    "{} {}",
+                    operation.method,
+                    operation.path
+                );
+            }
+        }
+
+        // The outbox: every write a copy executes, recorded in the write's own transaction
+        // (Task 4).
+
+        /// The reads among the core's non-`GET` routes: never recorded.
+        const READS: [(&str, &str); 4] = [
+            ("POST", "/api/exchange-rates/convert"),
+            ("POST", "/api/exports"),
+            ("POST", "/api/reports/table"),
+            ("POST", "/api/me/data-export"),
+        ];
+        /// Records the API's fixture holds (`tests/fixtures/archives/api-v1.zip`).
+        const FIXTURE_ACCOUNT: &str = "00000005-0000-4000-8000-000000000001";
+        const FIXTURE_TRANSACTION: &str = "00000011-0000-4000-8000-000000000001";
+        const FIXTURE_CATEGORY: &str = "00000002-0000-4000-8000-000000000002";
+        /// The `syncSequence` [`start_copy`] gives every restored record.
+        const START_SEQUENCE: i64 = 77;
+        const LIMIT_OUT_OF_RANGE: &str = "Limit must be between 1 and 1000.";
+
+        fn new_account() -> Value {
+            serde_json::json!({"name": "Travel", "accountType": 1, "currencyCode": "BRL",
+                "openingBalance": 1})
+        }
+
+        fn outbox(token: &str, query: Value) -> Response {
+            call(
+                fortuna_replica_outbox,
+                &serde_json::json!({"token": token, "query": query}).to_string(),
+            )
+        }
+
+        /// The copy's pending entries, oldest first.
+        fn entries_of(token: &str) -> Vec<Value> {
+            let listed = outbox(token, serde_json::json!({}));
+            assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+            body_of(&listed)["data"]["entries"]
+                .as_array()
+                .unwrap()
+                .clone()
+        }
+
+        fn write_as(
+            function: NativeOperationFunction,
+            token: &str,
+            route: Value,
+            body: Value,
+        ) -> Response {
+            call(
+                function,
+                &serde_json::json!({"token": token, "route": route, "body": body}).to_string(),
+            )
+        }
+
+        fn created_id(response: &Response) -> String {
+            assert_eq!(FORTUNA_STATUS_CREATED, response.status, "{}", response.body);
+            body_of(response)["data"]["id"].as_str().unwrap().to_owned()
+        }
+
+        fn rename_account(token: &str, id: &str) -> Response {
+            write_as(
+                fortuna_api_accounts_by_id_put,
+                token,
+                serde_json::json!({"id": id}),
+                serde_json::json!({"name": "Renamed", "accountType": 1}),
+            )
+        }
+
+        fn outbox_rows(path: &Path) -> i64 {
+            rows(path, "SELECT COUNT(*) FROM native_replica_outbox")
+        }
+
+        #[test]
+        fn given_native_operations_then_every_write_but_reads_and_server_only_ones_is_captured() {
+            let captured: Vec<(&str, &str)> = NATIVE_OPERATIONS
+                .iter()
+                .map(|operation| (operation.method, operation.path))
+                .filter(|(method, path)| crate::replica::captured(method, path))
+                .collect();
+
+            assert_eq!(58, captured.len(), "{captured:?}");
+            for (method, path) in &captured {
+                assert_ne!("GET", *method, "{path}");
+                assert!(!READS.contains(&(method, path)), "{method} {path}");
+                assert!(
+                    !SERVER_ONLY_ROUTES.contains(&(method, path)),
+                    "{method} {path}"
+                );
+            }
+        }
+
+        #[test]
+        fn given_copy_when_an_account_is_created_then_one_entry_with_request_and_id_role() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+
+            let id = created_id(&write_as(
+                fortuna_api_accounts_post,
+                &copy.token,
+                serde_json::json!({}),
+                new_account(),
+            ));
+
+            let entries = entries_of(&copy.token);
+            assert_eq!(1, entries.len(), "{entries:?}");
+            let entry = &entries[0];
+            let keys: Vec<&str> = entry
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let mut expected = vec![
+                "sequence",
+                "replayId",
+                "method",
+                "route",
+                "query",
+                "body",
+                "upload",
+                "assignedIds",
+                "baseVersions",
+                "ifMatch",
+                "madeAt",
+            ];
+            expected.sort_unstable();
+            let mut keys = keys;
+            keys.sort_unstable();
+            assert_eq!(expected, keys);
+            assert!(entry["sequence"].as_i64().unwrap() > 0, "{entry}");
+            let replay = Uuid::parse_str(entry["replayId"].as_str().unwrap()).unwrap();
+            assert_eq!(replay.to_string(), entry["replayId"]);
+            assert_eq!("POST", entry["method"]);
+            assert_eq!("/api/accounts", entry["route"]);
+            assert_eq!(serde_json::json!({}), entry["query"]);
+            assert_eq!(new_account(), entry["body"]);
+            assert_eq!(Value::Null, entry["upload"]);
+            assert_eq!(serde_json::json!({"id": id}), entry["assignedIds"]);
+            assert_eq!(serde_json::json!({}), entry["baseVersions"]);
+            assert!(
+                chrono::DateTime::parse_from_rfc3339(entry["madeAt"].as_str().unwrap()).is_ok(),
+                "{entry}"
+            );
+            assert_eq!(1, body_of(&state(&copy.token))["data"]["pending"]);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_copy_when_an_account_is_created_then_if_match_is_null() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+
+            created_id(&write_as(
+                fortuna_api_accounts_post,
+                &copy.token,
+                serde_json::json!({}),
+                new_account(),
+            ));
+
+            let entries = entries_of(&copy.token);
+            assert_eq!(Value::Null, entries[0]["ifMatch"], "{entries:?}");
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_copy_when_a_write_sends_its_body_and_route_at_the_top_level_then_entry_carries_them()
+         {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+            // The core reads a missing `body` and `route` from the request's top level.
+            let mut top_level = new_account();
+            top_level["token"] = Value::from(copy.token.clone());
+            let created = call(fortuna_api_accounts_post, &top_level.to_string());
+            let id = created_id(&created);
+            let renamed = call(
+                fortuna_api_accounts_by_id_put,
+                &serde_json::json!({"token": copy.token, "id": id.to_uppercase(),
+                    "name": "Renamed", "accountType": 1})
+                .to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_OK, renamed.status, "{}", renamed.body);
+
+            let entries = entries_of(&copy.token);
+
+            assert_eq!(2, entries.len(), "{entries:?}");
+            assert_eq!(new_account(), entries[0]["body"]);
+            assert_eq!(format!("/api/accounts/{id}"), entries[1]["route"]);
+            assert_eq!(
+                serde_json::json!({"id": id.to_uppercase(), "name": "Renamed", "accountType": 1}),
+                entries[1]["body"]
+            );
+            assert_eq!(
+                serde_json::json!({id.clone(): 0}),
+                entries[1]["baseVersions"]
+            );
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_copy_when_a_write_is_refused_then_no_entry() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+
+            // An account that is not an object fails inside the store's write; a transaction
+            // without its fields is refused before one.
+            let refused = [
+                write_as(
+                    fortuna_api_accounts_post,
+                    &copy.token,
+                    serde_json::json!({}),
+                    serde_json::json!(["Travel"]),
+                ),
+                write_as(
+                    fortuna_api_transactions_post,
+                    &copy.token,
+                    serde_json::json!({}),
+                    serde_json::json!({"financialAccountId": FIXTURE_ACCOUNT}),
+                ),
+            ];
+
+            for refused in &refused {
+                assert_eq!(
+                    FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                    "{}",
+                    refused.body
+                );
+            }
+            assert!(entries_of(&copy.token).is_empty());
+            assert_eq!(0, outbox_rows(&path));
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_copy_when_reads_exports_and_reports_are_called_then_no_entry() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+            let query = serde_json::json!({"recordSet": "Transactions",
+                "columns": ["description", "amount", "occurredOn"]});
+            let mut export = query.clone();
+            export["format"] = Value::from("csv");
+
+            let answers = [
+                call(
+                    fortuna_api_accounts_get,
+                    &serde_json::json!({"token": copy.token}).to_string(),
+                ),
+                write_as(
+                    fortuna_api_reports_table_post,
+                    &copy.token,
+                    serde_json::json!({}),
+                    query,
+                ),
+                write_as(
+                    fortuna_api_exports_post,
+                    &copy.token,
+                    serde_json::json!({}),
+                    export,
+                ),
+                write_as(
+                    fortuna_api_exchange_rates_convert_post,
+                    &copy.token,
+                    serde_json::json!({}),
+                    serde_json::json!({"amounts": [{"amount": "10", "currencyCode": "BRL"}],
+                        "displayCurrencyCode": "BRL", "figureDate": "2026-09-09"}),
+                ),
+            ];
+
+            for answer in &answers {
+                assert_eq!(FORTUNA_STATUS_OK, answer.status, "{}", answer.body);
+            }
+            assert!(entries_of(&copy.token).is_empty());
+            assert_eq!(0, outbox_rows(&path));
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_copy_when_a_transaction_is_updated_then_route_names_it_and_base_version_is_its_sync_version()
+         {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+            Connection::open(&path)
+                .unwrap()
+                .execute(
+                    "UPDATE native_offline_record SET sync_version = 42 WHERE public_id = ?1",
+                    [FIXTURE_TRANSACTION],
+                )
+                .unwrap();
+
+            let updated = write_as(
+                fortuna_api_transactions_by_id_put,
+                &copy.token,
+                serde_json::json!({"id": FIXTURE_TRANSACTION}),
+                serde_json::json!({"direction": 1, "amount": "43", "occurredOn": "2026-07-28",
+                    "categoryId": FIXTURE_CATEGORY, "description": "Weekly market, edited"}),
+            );
+            assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
+
+            let entries = entries_of(&copy.token);
+            assert_eq!(1, entries.len(), "{entries:?}");
+            let entry = &entries[0];
+            assert_eq!("PUT", entry["method"]);
+            assert_eq!(
+                format!("/api/transactions/{FIXTURE_TRANSACTION}"),
+                entry["route"]
+            );
+            assert_eq!(serde_json::json!({}), entry["assignedIds"]);
+            assert_eq!(
+                serde_json::json!({FIXTURE_TRANSACTION: 42}),
+                entry["baseVersions"]
+            );
+            assert_eq!(42, entry["ifMatch"]);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_record_created_in_the_copy_when_updated_before_settling_then_base_version_is_zero()
+        {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+            let id = created_id(&write_as(
+                fortuna_api_accounts_post,
+                &copy.token,
+                serde_json::json!({}),
+                new_account(),
+            ));
+
+            let renamed = rename_account(&copy.token, &id);
+
+            assert_eq!(FORTUNA_STATUS_OK, renamed.status, "{}", renamed.body);
+            let entries = entries_of(&copy.token);
+            assert_eq!(2, entries.len(), "{entries:?}");
+            assert_eq!(format!("/api/accounts/{id}"), entries[1]["route"]);
+            assert_eq!(
+                serde_json::json!({id.clone(): 0}),
+                entries[1]["baseVersions"]
+            );
+            assert_eq!(0, entries[1]["ifMatch"]);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_record_from_the_start_archive_when_updated_then_base_version_is_the_sync_sequence()
+        {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+
+            let renamed = rename_account(&copy.token, FIXTURE_ACCOUNT);
+
+            assert_eq!(FORTUNA_STATUS_OK, renamed.status, "{}", renamed.body);
+            let entries = entries_of(&copy.token);
+            assert_eq!(1, entries.len(), "{entries:?}");
+            assert_eq!(
+                serde_json::json!({FIXTURE_ACCOUNT: START_SEQUENCE}),
+                entries[0]["baseVersions"]
+            );
+            assert_eq!(START_SEQUENCE, entries[0]["ifMatch"]);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_copy_when_a_record_is_hard_deleted_then_entry_keeps_the_base_version_read_before_removal()
+         {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+            let route = serde_json::json!({"id": FIXTURE_TRANSACTION});
+            let deleted = write_as(
+                fortuna_api_transactions_by_id_delete,
+                &copy.token,
+                route.clone(),
+                Value::Null,
+            );
+            assert_eq!(FORTUNA_STATUS_OK, deleted.status, "{}", deleted.body);
+
+            let removed = write_as(
+                fortuna_api_transactions_by_id_hard_delete,
+                &copy.token,
+                route,
+                Value::Null,
+            );
+
+            assert_eq!(FORTUNA_STATUS_OK, removed.status, "{}", removed.body);
+            assert_eq!(
+                0,
+                rows(
+                    &path,
+                    &format!(
+                        "SELECT COUNT(*) FROM native_offline_record
+                         WHERE public_id = '{FIXTURE_TRANSACTION}'"
+                    )
+                )
+            );
+            let entries = entries_of(&copy.token);
+            assert_eq!(2, entries.len(), "{entries:?}");
+            let entry = &entries[1];
+            assert_eq!("DELETE", entry["method"]);
+            assert_eq!(
+                format!("/api/transactions/{FIXTURE_TRANSACTION}/hard"),
+                entry["route"]
+            );
+            assert_eq!(Value::Null, entry["body"]);
+            assert_eq!(
+                serde_json::json!({FIXTURE_TRANSACTION: START_SEQUENCE}),
+                entry["baseVersions"]
+            );
+            assert_eq!(START_SEQUENCE, entry["ifMatch"]);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_copy_when_soft_deleted_and_restored_then_two_entries() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+            let route = serde_json::json!({"id": FIXTURE_ACCOUNT});
+
+            let deleted = write_as(
+                fortuna_api_accounts_by_id_delete,
+                &copy.token,
+                route.clone(),
+                Value::Null,
+            );
+            let restored = write_as(
+                fortuna_api_accounts_by_id_restore_post,
+                &copy.token,
+                route,
+                Value::Null,
+            );
+
+            assert_eq!(FORTUNA_STATUS_OK, deleted.status, "{}", deleted.body);
+            assert_eq!(FORTUNA_STATUS_OK, restored.status, "{}", restored.body);
+            let entries = entries_of(&copy.token);
+            assert_eq!(2, entries.len(), "{entries:?}");
+            assert_eq!(
+                (
+                    "DELETE",
+                    format!("/api/accounts/{FIXTURE_ACCOUNT}").as_str()
+                ),
+                (
+                    entries[0]["method"].as_str().unwrap(),
+                    entries[0]["route"].as_str().unwrap()
+                )
+            );
+            assert_eq!(
+                (
+                    "POST",
+                    format!("/api/accounts/{FIXTURE_ACCOUNT}/restore").as_str()
+                ),
+                (
+                    entries[1]["method"].as_str().unwrap(),
+                    entries[1]["route"].as_str().unwrap()
+                )
+            );
+            for entry in &entries {
+                assert_eq!(
+                    serde_json::json!({FIXTURE_ACCOUNT: START_SEQUENCE}),
+                    entry["baseVersions"]
+                );
+                assert_eq!(serde_json::json!({}), entry["assignedIds"]);
+            }
+            // The audit trail is the one a soft delete and a restore always wrote.
+            let connection = Connection::open(&path).unwrap();
+            let mut statement = connection
+                .prepare(
+                    "SELECT operation FROM native_audit_entry WHERE entity_id = ?1
+                     ORDER BY rowid",
+                )
+                .unwrap();
+            let operations: Vec<String> = statement
+                .query_map([FIXTURE_ACCOUNT], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(vec!["Delete", "Restore"], operations);
+            drop(statement);
+            drop(connection);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_copy_when_an_attachment_is_uploaded_then_entry_has_upload_and_body_without_content()
+         {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+            let file = serde_json::json!({"fileName": "receipt.pdf",
+                "contentType": "application/pdf",
+                "content": STANDARD.encode(b"%PDF-1.4 receipt")});
+
+            let attachment = created_id(&write_as(
+                fortuna_api_transactions_by_id_attachments_post,
+                &copy.token,
+                serde_json::json!({"id": FIXTURE_TRANSACTION}),
+                file.clone(),
+            ));
+
+            let entries = entries_of(&copy.token);
+            assert_eq!(1, entries.len(), "{entries:?}");
+            let entry = &entries[0];
+            assert_eq!(
+                format!("/api/transactions/{FIXTURE_TRANSACTION}/attachments"),
+                entry["route"]
+            );
+            assert_eq!(file, entry["upload"]);
+            assert_eq!(Value::Null, entry["body"]);
+            assert_eq!(serde_json::json!({"id": attachment}), entry["assignedIds"]);
+            // An attachment's route names its transaction, which the upload does not change.
+            assert_eq!(serde_json::json!({}), entry["baseVersions"]);
+            assert_eq!(Value::Null, entry["ifMatch"]);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_card_transaction_update_moving_it_to_a_new_cycle_then_one_entry_holds_both_commits()
+         {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+            let card = create_card(&copy.token, "BRL");
+            let purchase = charge(&copy.token, &card, FIXTURE_CATEGORY, 1, "100", "2026-03-01");
+            let first_statement = transaction_of(&copy.token, &purchase)["statementId"].clone();
+
+            // The statement plan commits the next cycle's statement, then the update commits.
+            let moved = write_as(
+                fortuna_api_transactions_by_id_put,
+                &copy.token,
+                serde_json::json!({"id": purchase}),
+                serde_json::json!({"direction": 1, "amount": "100", "occurredOn": "2026-03-20",
+                    "categoryId": FIXTURE_CATEGORY}),
+            );
+
+            assert_eq!(FORTUNA_STATUS_OK, moved.status, "{}", moved.body);
+            let next_statement = transaction_of(&copy.token, &purchase)["statementId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_ne!(first_statement, next_statement);
+            let entries = entries_of(&copy.token);
+            assert_eq!(3, entries.len(), "{entries:?}");
+            let entry = &entries[2];
+            assert_eq!("PUT", entry["method"]);
+            assert_eq!(format!("/api/transactions/{purchase}"), entry["route"]);
+            assert_eq!(
+                serde_json::json!({purchase.clone(): 0}),
+                entry["baseVersions"]
+            );
+            let touched: Vec<String> = serde_json::from_str(
+                &Connection::open(&path)
+                    .unwrap()
+                    .query_row(
+                        "SELECT touched_json FROM native_replica_outbox WHERE sequence = ?1",
+                        [entry["sequence"].as_i64().unwrap()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(touched.contains(&purchase), "{touched:?}");
+            assert!(touched.contains(&next_statement), "{touched:?}");
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_no_copy_when_writes_run_then_outbox_stays_empty() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+
+            let id = created_id(&write_as(
+                fortuna_api_accounts_post,
+                &token,
+                serde_json::json!({}),
+                new_account(),
+            ));
+            let renamed = rename_account(&token, &id);
+            let deleted = write_as(
+                fortuna_api_accounts_by_id_delete,
+                &token,
+                serde_json::json!({"id": id}),
+                Value::Null,
+            );
+
+            assert_eq!(FORTUNA_STATUS_OK, renamed.status, "{}", renamed.body);
+            assert_eq!(FORTUNA_STATUS_OK, deleted.status, "{}", deleted.body);
+            assert_eq!(0, outbox_rows(&path));
+            assert_refused(
+                &outbox(&token, serde_json::json!({})),
+                FORTUNA_STATUS_CONFLICT,
+                "not-a-replica",
+                "This core does not hold a local copy.",
+            );
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_outbox_limit_out_of_range_then_400() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let copy = start_copy(&path);
+            for _ in 0..2 {
+                created_id(&write_as(
+                    fortuna_api_accounts_post,
+                    &copy.token,
+                    serde_json::json!({}),
+                    new_account(),
+                ));
+            }
+
+            for limit in [
+                Value::from(0),
+                Value::from(1001),
+                Value::from(-1),
+                Value::from(1.5),
+                Value::from("many"),
+            ] {
+                let refused = outbox(&copy.token, serde_json::json!({"limit": limit}));
+                assert_eq!(
+                    FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                    "{limit}: {}",
+                    refused.body
+                );
+                assert_eq!(
+                    serde_json::json!([LIMIT_OUT_OF_RANGE]),
+                    body_of(&refused)["errors"]
+                );
+            }
+            let first = outbox(&copy.token, serde_json::json!({"limit": 1}));
+            assert_eq!(FORTUNA_STATUS_OK, first.status, "{}", first.body);
+            let first = body_of(&first)["data"]["entries"].clone();
+            let all = entries_of(&copy.token);
+            assert_eq!(serde_json::json!([all[0].clone()]), first);
+            assert_eq!(2, all.len());
+            assert!(all[0]["sequence"].as_i64() < all[1]["sequence"].as_i64());
+            let widest = outbox(&copy.token, serde_json::json!({"limit": "1000"}));
+            assert_eq!(FORTUNA_STATUS_OK, widest.status, "{}", widest.body);
+            assert_eq!(Value::Array(all), body_of(&widest)["data"]["entries"]);
             stop();
             let _ = std::fs::remove_file(path);
         }

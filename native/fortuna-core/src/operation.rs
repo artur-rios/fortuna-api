@@ -17,6 +17,7 @@ use zeroize::Zeroize;
 
 use super::aggregation;
 use super::archive_import;
+use super::capture::{self, CaptureGuard, CapturedRequest, Role};
 use super::classification::{self, CounterpartyLink, CounterpartyRename};
 use super::export;
 use super::hard_delete;
@@ -64,6 +65,8 @@ const NAME_MAXIMUM_LENGTH: usize = 200;
 const ATTACHMENT_MAXIMUM_BYTES: usize = 10 * 1024 * 1024;
 const ATTACHMENT_CONTENT_TYPES: [&str; 3] = ["application/pdf", "image/jpeg", "image/png"];
 const ATTACHMENT_FILE_REQUIRED: &str = "A document file is required.";
+/// The route that uploads a transaction's attachment.
+const ATTACHMENTS: &str = "/api/transactions/{id}/attachments";
 const SECRET_MINIMUM_LENGTH: usize = 8;
 /// Bounds the input handed to Argon2 from anonymous requests.
 const SECRET_MAXIMUM_LENGTH: usize = 1024;
@@ -240,6 +243,12 @@ pub(crate) fn execute(operation: OperationSpec, request_json: *const c_char) -> 
     {
         return refused;
     }
+    // In a local copy, the writes this call commits are recorded in its outbox entry, until the
+    // guard is dropped with the call.
+    let _capture = match begin_capture(&core, operation, &request) {
+        Ok(capture) => capture,
+        Err(response) => return response,
+    };
     let response = match (operation.method, operation.path) {
         ("POST", "/api/local-accounts") => create_local_account(&core, &mut request),
         ("GET", "/api/local-accounts/status") => local_account_status(&core),
@@ -251,6 +260,92 @@ pub(crate) fn execute(operation: OperationSpec, request_json: *const c_char) -> 
         _ => execute_authenticated(&core, operation, &mut request),
     };
     normalize_decimal_response(operation, response)
+}
+
+/// Begins capturing `request` when this core holds a local copy and records `operation` in its
+/// outbox (see [`super::replica::captured`]), before the route reads or consumes the request.
+fn begin_capture(
+    core: &Core,
+    operation: OperationSpec,
+    request: &OperationRequest,
+) -> Result<Option<CaptureGuard>, (c_int, String)> {
+    if !super::replica::captured(operation.method, operation.path) {
+        return Ok(None);
+    }
+    match core.store.replica_marker() {
+        Ok(Some(_)) => Ok(Some(capture::begin(captured_request(operation, request)))),
+        Ok(None) => Ok(None),
+        Err(_) => Err(failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR)),
+    }
+}
+
+/// The request `operation` executes, as its outbox entry replays it: the values the route reads
+/// (a missing `body` or route value falls back to the request's top level, as
+/// [`request_body`] and [`route_value`] do), an attachment's file apart from its body, and the
+/// record the route targets.
+fn captured_request(operation: OperationSpec, request: &OperationRequest) -> CapturedRequest {
+    let mut body = request.body.clone().or_else(|| {
+        (!request.extra.is_empty())
+            .then(|| Value::Object(request.extra.clone().into_iter().collect()))
+    });
+    let mut upload = None;
+    let uploads = (operation.method, operation.path) == ("POST", ATTACHMENTS);
+    if uploads && let Some(Value::Object(fields)) = body.as_mut() {
+        let file: Map<String, Value> = ["fileName", "contentType", "content"]
+            .into_iter()
+            .map(|name| (name.to_owned(), fields.remove(name).unwrap_or(Value::Null)))
+            .collect();
+        upload = Some(Value::Object(file));
+        if fields.is_empty() {
+            body = None;
+        }
+    }
+    // The records a route adds to its parent are not the parent's changes: their base version
+    // is not the parent's.
+    let adds_to_parent = matches!(
+        (operation.method, operation.path),
+        (
+            "POST",
+            "/api/investments/{id}/movements" | "/api/investments/{id}/valuations" | ATTACHMENTS
+        )
+    );
+    let target = if adds_to_parent || !operation.path.contains("{id}") {
+        None
+    } else {
+        route_uuid(request, "id")
+    };
+    CapturedRequest {
+        method: operation.method,
+        route: concrete_route(operation.path, request),
+        query: Value::Object(request.query.clone().into_iter().collect()),
+        body,
+        upload,
+        target,
+    }
+}
+
+/// `path` with each `{name}` replaced by the request's route value, an id in its canonical
+/// (lowercase, hyphenated) form.
+fn concrete_route(path: &str, request: &OperationRequest) -> String {
+    let mut route = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some((before, after)) = rest.split_once('{') {
+        let Some((name, remainder)) = after.split_once('}') else {
+            break;
+        };
+        route.push_str(before);
+        match route_value(request, name) {
+            Some(Value::String(text)) => match Uuid::parse_str(text) {
+                Ok(id) => route.push_str(&id.to_string()),
+                Err(_) => route.push_str(text),
+            },
+            Some(other) => route.push_str(&other.to_string()),
+            None => {}
+        }
+        rest = remainder;
+    }
+    route.push_str(rest);
+    route
 }
 
 fn execute_authenticated(
@@ -959,7 +1054,7 @@ fn execute_record_operation(
                 if resource == "transactions" {
                     statement::assign(records, &mut body)?;
                 }
-                records.insert(resource, body)
+                records.insert(Role::Id, resource, body)
             })
         } else {
             core.store.create_record(user_id, resource, body, timestamp)
@@ -1206,15 +1301,14 @@ fn nested_operation(
         _ => {}
     }
     // The HTTP host validates a file before it looks for the transaction it is for.
-    let attachment_body =
-        if operation.method == "POST" && operation.path == "/api/transactions/{id}/attachments" {
-            match attachment_upload(request_body(request)) {
-                Ok(body) => Some(body),
-                Err(errors) => return failures(FORTUNA_STATUS_BAD_REQUEST, errors),
-            }
-        } else {
-            None
-        };
+    let attachment_body = if operation.method == "POST" && operation.path == ATTACHMENTS {
+        match attachment_upload(request_body(request)) {
+            Ok(body) => Some(body),
+            Err(errors) => return failures(FORTUNA_STATUS_BAD_REQUEST, errors),
+        }
+    } else {
+        None
+    };
     let parent_resource = resource_for(operation.path);
     let Ok(Some(parent)) = core
         .store

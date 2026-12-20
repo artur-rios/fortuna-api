@@ -11,6 +11,7 @@ use chrono::NaiveDate;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::capture::Role;
 use super::operation::{OperationRequest, failure, request_body, success};
 use super::persistence::{RecordTransaction, StoreError, record_id};
 use super::{
@@ -140,7 +141,7 @@ pub(crate) fn create_counterparty(
         return Ok((existing, true));
     }
     Ok((
-        records.insert(COUNTERPARTIES, json!({ "name": name }))?,
+        records.insert(Role::Id, COUNTERPARTIES, json!({ "name": name }))?,
         false,
     ))
 }
@@ -205,7 +206,7 @@ pub(crate) fn apply_counterparty_link(
                     });
             let counterparty = match existing {
                 Some(counterparty) => counterparty,
-                None => records.insert(COUNTERPARTIES, json!({ "name": name }))?,
+                None => records.insert(Role::Id, COUNTERPARTIES, json!({ "name": name }))?,
             };
             Value::String(record_id(&counterparty).ok_or(StoreError)?.to_string())
         }

@@ -33,5 +33,6 @@ include = [
   "fortuna_replica_state",
   "fortuna_replica_start",
   "fortuna_replica_open",
+  "fortuna_replica_outbox",
   "fortuna_string_free",
 ]

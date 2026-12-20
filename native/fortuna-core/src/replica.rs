@@ -39,6 +39,10 @@ const DEVICE_KEY_REQUIRED: &str = "The device key must be base64 of 32 bytes.";
 const SERVER_ADDRESS_REQUIRED: &str =
     "The server address is required and must be at most 2000 characters.";
 const SUBJECT_REQUIRED: &str = "The subject is required and must be at most 200 characters.";
+const OUTBOX_LIMIT_OUT_OF_RANGE: &str = "Limit must be between 1 and 1000.";
+/// The entries `GET /api/replica/outbox` answers without a `limit`, and the most it answers.
+const OUTBOX_DEFAULT_LIMIT: usize = 100;
+const OUTBOX_MAXIMUM_LIMIT: usize = 1_000;
 const SERVER_ADDRESS_MAXIMUM_LENGTH: usize = 2_000;
 const SUBJECT_MAXIMUM_LENGTH: usize = 200;
 /// The bytes a device key decodes to.
@@ -81,6 +85,21 @@ pub(crate) fn server_only(method: &str, path: &str) -> bool {
         )
 }
 
+/// Whether a local copy records `method path` in its outbox: every write route the core answers
+/// but the reads (a conversion, an export, a report table, the personal-data archive) and the
+/// routes the server alone answers.
+pub(crate) fn captured(method: &str, path: &str) -> bool {
+    method != "GET"
+        && !matches!(
+            (method, path),
+            ("POST", "/api/exchange-rates/convert")
+                | ("POST", "/api/exports")
+                | ("POST", "/api/reports/table")
+                | ("POST", "/api/me/data-export")
+        )
+        && !server_only(method, path)
+}
+
 /// The 409 `replica-server-only` answer when this core holds a local copy and `method path` is
 /// the server's; `None` when the call goes on. It does no work and reads no token.
 pub(crate) fn refuse_server_only(core: &Core, method: &str, path: &str) -> Option<(c_int, String)> {
@@ -99,7 +118,7 @@ pub(crate) fn refuse_server_only(core: &Core, method: &str, path: &str) -> Optio
 
 /// A replica request: the common `{token, route, query, body}` of the exports.
 ///
-/// `route` and `query` are read by the operations the next tasks add. It is not `Debug`: the
+/// `route` is read by the operations the next tasks add. It is not `Debug`: the
 /// token and a body's `deviceKey` are never printed.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -190,6 +209,46 @@ pub(crate) fn state(request_json: *const c_char) -> (c_int, String) {
             serialize(&DataOutput::<Value>::failure(INTERNAL_ERROR)),
         ),
     }
+}
+
+/// `GET /api/replica/outbox?limit={n}`: the writes waiting for the server, oldest first.
+pub(crate) fn outbox(request_json: *const c_char) -> (c_int, String) {
+    let Some(core) = current_core() else {
+        return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
+    };
+    let Ok(mut request) = read_json::<ReplicaRequest>(request_json) else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON);
+    };
+    if let Err(refused) = copy_session(&core, &mut request) {
+        return refused;
+    }
+    let Some(limit) = outbox_limit(request.query.get("limit")) else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, OUTBOX_LIMIT_OUT_OF_RANGE);
+    };
+    match core.store.outbox_entries(limit) {
+        Ok(entries) => (
+            FORTUNA_STATUS_OK,
+            serialize(&DataOutput::success(
+                json!({"entries": entries}),
+                "Pending changes retrieved successfully.",
+            )),
+        ),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+/// The outbox's `limit`: absent (or null) is the default; a whole number from 1 to 1,000, as a
+/// JSON number or text (a query value may arrive as either), is itself; anything else `None`.
+fn outbox_limit(value: Option<&Value>) -> Option<usize> {
+    let limit = match value {
+        None | Some(Value::Null) => return Some(OUTBOX_DEFAULT_LIMIT),
+        Some(Value::Number(number)) => number.as_u64()?,
+        Some(Value::String(text)) => text.trim().parse::<u64>().ok()?,
+        Some(_) => return None,
+    };
+    usize::try_from(limit)
+        .ok()
+        .filter(|limit| (1..=OUTBOX_MAXIMUM_LIMIT).contains(limit))
 }
 
 fn failure(status: c_int, error: &str) -> (c_int, String) {

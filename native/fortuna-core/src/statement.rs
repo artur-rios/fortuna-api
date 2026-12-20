@@ -16,6 +16,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::capture::Role;
 use super::operation::{
     OperationRequest, OperationSpec, currency_minor_units, decimal_number, failure, paginated,
     query_value, request_body, route_uuid, success, value_decimal,
@@ -331,6 +332,7 @@ pub(crate) fn pay(
         leg
     };
     records.insert(
+        Role::Id,
         TRANSACTIONS,
         leg(
             outbound_id,
@@ -354,10 +356,11 @@ pub(crate) fn pay(
         inbound["appliedRate"] = Value::Number(decimal_number(*rate));
         inbound["rateDate"] = Value::String(rate_date.clone());
     }
-    records.insert(TRANSACTIONS, inbound)?;
+    records.insert(Role::Id, TRANSACTIONS, inbound)?;
     let applied_rate = conversion.as_ref().map(|(rate, _)| decimal_number(*rate));
     let rate_date = conversion.as_ref().map(|(_, date)| date.clone());
     records.insert(
+        Role::Id,
         TRANSFERS,
         json!({
             "id": transfer_id,
@@ -815,6 +818,7 @@ pub(crate) fn insert(
 ) -> Result<Value, StoreError> {
     let end = cycle.period_end.to_string();
     records.insert(
+        Role::Id,
         STATEMENTS,
         json!({
             "creditCardId": card_id,

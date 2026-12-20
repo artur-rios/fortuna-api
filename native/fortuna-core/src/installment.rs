@@ -16,6 +16,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::capture::Role;
 use super::classification;
 use super::hard_delete;
 use super::operation::{
@@ -231,6 +232,7 @@ fn record(
         // total so it always equals the sum of its installments (BR-10).
         let plan_id = Uuid::new_v4();
         let plan = records.insert(
+            Role::Id,
             PLANS,
             json!({
                 "id": plan_id,
@@ -276,7 +278,7 @@ fn record(
                 .map_err(|_| StoreError)?;
             classification::apply_counterparty_link(records, &mut installment, link)?;
             statement::assign(records, &mut installment)?;
-            stored.push(records.insert(TRANSACTIONS, installment)?);
+            stored.push(records.insert(Role::Id, TRANSACTIONS, installment)?);
         }
         Ok(Ok(snapshot(&plan, &stored, &card_currency)))
     });
