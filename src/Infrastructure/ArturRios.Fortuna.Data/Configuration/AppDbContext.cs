@@ -10,6 +10,7 @@ using ArturRios.Fortuna.Domain.Ingestion;
 using ArturRios.Fortuna.Domain.Investments;
 using ArturRios.Fortuna.Domain.Jobs;
 using ArturRios.Fortuna.Domain.Planning;
+using ArturRios.Fortuna.Domain.Sync;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Domain.Users;
 using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
@@ -65,6 +66,10 @@ public sealed class AppDbContext(
     public DbSet<Subscription> Subscriptions => Set<Subscription>();
     public DbSet<BillingEvent> BillingEvents => Set<BillingEvent>();
     public DbSet<PluggyItemDeletion> PluggyItemDeletions => Set<PluggyItemDeletion>();
+    public DbSet<SyncChange> SyncChanges => Set<SyncChange>();
+    public DbSet<SyncAccount> SyncAccounts => Set<SyncAccount>();
+    public DbSet<ReplayReceipt> ReplayReceipts => Set<ReplayReceipt>();
+    public DbSet<SyncSuperseded> SyncSuperseded => Set<SyncSuperseded>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
     /// <summary>

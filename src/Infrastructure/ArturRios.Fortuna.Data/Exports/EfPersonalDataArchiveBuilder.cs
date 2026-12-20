@@ -711,7 +711,11 @@ public static class PersonalDataArchiveCoverage
         typeof(Domain.Jobs.BackgroundJob),
         typeof(Domain.Billing.Subscription),
         typeof(Domain.Billing.BillingEvent),
-        typeof(DataImport)
+        typeof(DataImport),
+        typeof(Domain.Sync.SyncChange),
+        typeof(Domain.Sync.SyncAccount),
+        typeof(Domain.Sync.ReplayReceipt),
+        typeof(Domain.Sync.SyncSuperseded)
     };
 
     /// <summary>Why the billing entities are not archive parts.</summary>
@@ -719,4 +723,7 @@ public static class PersonalDataArchiveCoverage
 
     /// <summary>Why an archive import's job record is not an archive part: it is the state of a restore, not a record.</summary>
     public const string DataImportExclusionReason = "import job state";
+
+    /// <summary>Why the sync journal entities are not archive parts.</summary>
+    public const string SyncExclusionReason = "sync journal, not the user's records";
 }
