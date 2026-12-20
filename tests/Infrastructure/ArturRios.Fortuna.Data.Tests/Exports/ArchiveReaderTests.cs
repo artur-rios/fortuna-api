@@ -12,8 +12,9 @@ public sealed class ArchiveReaderTests
 {
     private const string TagsPath = "data/tags.json";
 
-    // Filler after the records, so a test can change a byte of a stored entry and keep the JSON valid.
-    private const string TagsContent = "{\"schemaVersion\":1,\"records\":[],\"filler\":\"AAAAAAAA\"}";
+    // One tag whose name a test can change a byte of, in a stored entry, and keep the JSON valid.
+    private const string TagsContent =
+        "{\"schemaVersion\":1,\"records\":[{\"publicId\":\"00000003-0000-4000-8000-000000000001\",\"name\":\"AAAAAAAA\"}]}";
 
     [UnitFact]
     public async Task GivenNotZip_WhenRead_ThenRefusedNotAZip()
@@ -108,19 +109,19 @@ public sealed class ArchiveReaderTests
 
         using var reader = await OpenValidAsync(Zip(files));
 
-        Assert.Empty(reader.ReadRecords("tags"));
+        Assert.Single(reader.ReadRecords("tags"));
     }
 
     [UnitFact]
     public async Task GivenPartCountThatDisagrees_WhenRecordsRead_ThenRefusedNamingThePart()
     {
         var files = ValidFiles();
-        files[TagsPath] = "{\"schemaVersion\":1,\"records\":[{\"publicId\":\"00000003-0000-4000-8000-000000000001\"}]}";
+        files[TagsPath] = "{\"schemaVersion\":1,\"records\":[{\"publicId\":\"a\"},{\"publicId\":\"b\"}]}";
 
         using var reader = await OpenValidAsync(Zip(files));
 
         var refusal = Assert.Throws<ArchiveRefusalException>(() => reader.ReadRecords("tags"));
-        Assert.Equal(string.Format(ArchiveImportMessages.PartCountMismatch, "tags", 0, TagsPath, 1), refusal.Reason);
+        Assert.Equal(string.Format(ArchiveImportMessages.PartCountMismatch, "tags", 1, TagsPath, 2), refusal.Reason);
     }
 
     [UnitFact]
@@ -238,6 +239,87 @@ public sealed class ArchiveReaderTests
     }
 
     [UnitFact]
+    public async Task GivenManifestFieldThisServerDoesNotKnow_WhenRead_ThenRefusedNamingIt()
+    {
+        var result = await OpenAsync(Zip(ValidFiles(manifest => manifest["signature"] = "abc")));
+
+        Assert.Null(result.Reader);
+        Assert.Equal(
+            string.Format(ArchiveImportMessages.DocumentFieldUnknown, "manifest.json", "signature"),
+            result.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenPartFieldThisServerDoesNotKnow_WhenRecordsRead_ThenRefusedNamingIt()
+    {
+        var files = ValidFiles();
+        files[TagsPath] = "{\"schemaVersion\":1,\"records\":[{\"publicId\":\"a\"}],\"nextPage\":2}";
+
+        using var reader = await OpenValidAsync(Zip(files));
+
+        var refusal = Assert.Throws<ArchiveRefusalException>(() => reader.ReadRecords("tags"));
+        Assert.Equal(string.Format(ArchiveImportMessages.DocumentFieldUnknown, TagsPath, "nextPage"), refusal.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenEndOfCentralDirectoryCountingMoreEntriesThanTheLimit_WhenRead_ThenRefusedBeforeTheDirectoryIsRead()
+    {
+        // The count claims a million entries; the directory holds twenty. Reading the directory would find the
+        // archive corrupt, so only the end record's count can give this refusal.
+        var archive = Zip(ValidFiles());
+        var end = LastIndexOf(archive, [0x50, 0x4b, 0x05, 0x06]);
+        BinaryPrimitives.WriteUInt16LittleEndian(archive.AsSpan(end + 8), 0xFFFF);
+        BinaryPrimitives.WriteUInt16LittleEndian(archive.AsSpan(end + 10), 0xFFFF);
+        archive = InsertZip64End(archive, end, 1_000_000);
+
+        var result = await OpenAsync(archive);
+
+        Assert.Null(result.Reader);
+        Assert.Equal(string.Format(ArchiveImportMessages.EntriesExceeded, 100_000), result.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenEndRecordThatUnderstatesItsEntries_WhenRead_ThenRefusedNotAZip()
+    {
+        var archive = Zip(ValidFiles());
+        var end = LastIndexOf(archive, [0x50, 0x4b, 0x05, 0x06]);
+        BinaryPrimitives.WriteUInt16LittleEndian(archive.AsSpan(end + 8), 3);
+        BinaryPrimitives.WriteUInt16LittleEndian(archive.AsSpan(end + 10), 3);
+
+        var result = await OpenAsync(archive);
+
+        Assert.Null(result.Reader);
+        Assert.Equal(ArchiveImportMessages.NotAZip, result.Reason);
+    }
+
+    [UnitFact]
+    public async Task GivenEndRecordThatUnderstatesADirectoryOverTheLimit_WhenRead_ThenRefusedFromTheDirectoryWalk()
+    {
+        var archive = Zip(ValidFiles());
+        var end = LastIndexOf(archive, [0x50, 0x4b, 0x05, 0x06]);
+        BinaryPrimitives.WriteUInt16LittleEndian(archive.AsSpan(end + 8), 3);
+        BinaryPrimitives.WriteUInt16LittleEndian(archive.AsSpan(end + 10), 3);
+
+        var result = await OpenAsync(archive, new ArchiveReadLimits(MaximumEntries: 5));
+
+        Assert.Equal(string.Format(ArchiveImportMessages.EntriesExceeded, 5), result.Reason);
+    }
+
+    [UnitFact]
+    public void GivenArchives_WhenTheirEntriesAreCountedFromTheEndRecord_ThenTheCountIsTheDeclaredOne()
+    {
+        var plain = Zip(ValidFiles());
+        var end = LastIndexOf(plain, [0x50, 0x4b, 0x05, 0x06]);
+        var zip64 = plain.ToArray();
+        BinaryPrimitives.WriteUInt16LittleEndian(zip64.AsSpan(end + 10), 0xFFFF);
+        zip64 = InsertZip64End(zip64, end, 1_000_000);
+
+        Assert.Equal(ValidFiles().Count, ZipCentralDirectory.ReadEntryCount(new MemoryStream(plain)));
+        Assert.Equal(1_000_000, ZipCentralDirectory.ReadEntryCount(new MemoryStream(zip64)));
+        Assert.Null(ZipCentralDirectory.ReadEntryCount(new MemoryStream("no end record here"u8.ToArray())));
+    }
+
+    [UnitFact]
     public async Task GivenValidArchiveOnAStreamThatCannotSeek_WhenRead_ThenItsRecordsAndMissingAttachmentsAreRead()
     {
         var missing = Guid.Parse("00000019-0000-4000-8000-000000000009");
@@ -293,7 +375,7 @@ public sealed class ArchiveReaderTests
                 ["name"] = name,
                 ["path"] = path,
                 ["schema"] = $"schemas/{name}.schema.json",
-                ["count"] = 0
+                ["count"] = name == "tags" ? 1 : 0
             });
             files[path] = name == "tags" ? TagsContent : "{\"schemaVersion\":1,\"records\":[]}";
         }
@@ -357,6 +439,35 @@ public sealed class ArchiveReaderTests
         change(copy, Find(0x04034b50, 30), Find(0x02014b50, 46));
 
         return copy;
+    }
+
+    private static int LastIndexOf(byte[] content, byte[] value)
+    {
+        for (var at = content.Length - value.Length; at >= 0; at--)
+        {
+            if (content.AsSpan(at, value.Length).SequenceEqual(value))
+            {
+                return at;
+            }
+        }
+
+        throw new InvalidOperationException("The bytes were not found.");
+    }
+
+    // Puts a Zip64 end record and its locator before the end record, as a writer of a huge archive does.
+    private static byte[] InsertZip64End(byte[] archive, int end, long entries)
+    {
+        var record = new byte[56];
+        BinaryPrimitives.WriteUInt32LittleEndian(record, 0x06064b50);
+        BinaryPrimitives.WriteUInt64LittleEndian(record.AsSpan(4), 44);
+        BinaryPrimitives.WriteUInt64LittleEndian(record.AsSpan(24), (ulong)entries);
+        BinaryPrimitives.WriteUInt64LittleEndian(record.AsSpan(32), (ulong)entries);
+        var locator = new byte[20];
+        BinaryPrimitives.WriteUInt32LittleEndian(locator, 0x07064b50);
+        BinaryPrimitives.WriteUInt64LittleEndian(locator.AsSpan(8), (ulong)end);
+        BinaryPrimitives.WriteUInt32LittleEndian(locator.AsSpan(16), 1);
+
+        return [.. archive.AsSpan(0, end), .. record, .. locator, .. archive.AsSpan(end)];
     }
 
     private static int IndexOf(byte[] content, byte[] value)

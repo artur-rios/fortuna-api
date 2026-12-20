@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.IO.Compression;
 using System.Text.Json;
@@ -30,6 +31,14 @@ public sealed class ArchiveReader : IDisposable
     private const string ManifestPath = "manifest.json";
     private const string ArchiveType = "fortuna-personal-data";
     private const int SchemaVersion = 1;
+
+    private static readonly IReadOnlySet<string> ManifestFields = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "schemaVersion", "archiveType", "generatedAt", "expiresAt", "parts", "attachments", "missingAttachments"
+    };
+
+    private static readonly IReadOnlySet<string> PartFields =
+        new HashSet<string>(StringComparer.Ordinal) { "schemaVersion", "records" };
 
     private readonly ZipArchive archive;
     private readonly Stream? ownedCopy;
@@ -80,6 +89,19 @@ public sealed class ArchiveReader : IDisposable
                 source = copy;
             }
 
+            // The count the end record declares is checked first: reading the directory of an archive of a million
+            // empty entries would hold hundreds of megabytes before any limit applied.
+            var readLimits = limits ?? ArchiveReadLimits.Default;
+            var declaredEntries = ZipCentralDirectory.ReadEntryCount(source, readLimits.MaximumEntries);
+            source.Position = 0;
+            if (declaredEntries > readLimits.MaximumEntries)
+            {
+                await DisposeAsync(copy);
+
+                return ArchiveReadResult.Refused(
+                    Format(ArchiveImportMessages.EntriesExceeded, readLimits.MaximumEntries));
+            }
+
             try
             {
                 archive = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true);
@@ -91,7 +113,7 @@ public sealed class ArchiveReader : IDisposable
                 return ArchiveReadResult.Refused(ArchiveImportMessages.NotAZip);
             }
 
-            var reader = new ArchiveReader(archive, copy, limits ?? ArchiveReadLimits.Default);
+            var reader = new ArchiveReader(archive, copy, readLimits);
             try
             {
                 reader.Validate();
@@ -147,6 +169,7 @@ public sealed class ArchiveReader : IDisposable
             throw Refusal(ArchiveImportMessages.SchemaVersionUnsupported, path, version);
         }
 
+        RefuseUnknownFields(root, path, PartFields);
         if (root["records"] is not JsonArray records)
         {
             throw Refusal(ArchiveImportMessages.PartUnreadable, part, path, "no records list");
@@ -218,8 +241,18 @@ public sealed class ArchiveReader : IDisposable
 
     private void Validate()
     {
+        IReadOnlyCollection<ZipArchiveEntry> all;
+        try
+        {
+            all = archive.Entries;
+        }
+        catch (InvalidDataException)
+        {
+            throw Refusal(ArchiveImportMessages.NotAZip);
+        }
+
         long declaredTotal = 0;
-        foreach (var entry in archive.Entries)
+        foreach (var entry in all)
         {
             if (entries.Count >= limits.MaximumEntries)
             {
@@ -253,6 +286,7 @@ public sealed class ArchiveReader : IDisposable
             throw Refusal(ArchiveImportMessages.SchemaVersionUnsupported, ManifestPath, version);
         }
 
+        RefuseUnknownFields(manifest, ManifestPath, ManifestFields);
         if (manifest["parts"] is not JsonArray listed)
         {
             throw Refusal(ArchiveImportMessages.ManifestUnreadable, "no parts list");
@@ -354,6 +388,16 @@ public sealed class ArchiveReader : IDisposable
         }
     }
 
+    // A field this server does not know was written by a newer version, whose meaning a restore cannot keep.
+    private static void RefuseUnknownFields(JsonObject document, string path, IReadOnlySet<string> known)
+    {
+        var unknown = document.Select(item => item.Key).FirstOrDefault(name => !known.Contains(name));
+        if (unknown is not null)
+        {
+            throw Refusal(ArchiveImportMessages.DocumentFieldUnknown, path, unknown);
+        }
+    }
+
     private static string SchemaVersionOf(JsonObject document) =>
         document["schemaVersion"] is JsonValue value && value.TryGetValue<int>(out var version)
             ? version.ToString(CultureInfo.InvariantCulture)
@@ -381,7 +425,10 @@ public sealed class ArchiveReader : IDisposable
     }
 
     private static ArchiveRefusalException Refusal(string template, params object?[] values) =>
-        new(string.Format(CultureInfo.InvariantCulture, template, values));
+        new(Format(template, values));
+
+    private static string Format(string template, params object?[] values) =>
+        string.Format(CultureInfo.InvariantCulture, template, values);
 }
 
 /// <summary>
@@ -556,4 +603,136 @@ public sealed record ArchiveReadResult(ArchiveReader? Reader, string? Reason)
 public sealed class ArchiveRefusalException(string reason) : Exception(reason)
 {
     public string Reason { get; } = reason;
+}
+
+/// <summary>
+///     Counts a ZIP's entries without reading its directory into memory: the count its end-of-central-directory record
+///     (or the Zip64 one) declares, and the records a walk of the directory finds, stopping past a limit. The larger
+///     wins, so an end record that understates the count does not let a huge directory through.
+/// </summary>
+internal static class ZipCentralDirectory
+{
+    private const uint EndSignature = 0x06054b50;
+    private const uint Zip64LocatorSignature = 0x07064b50;
+    private const uint Zip64EndSignature = 0x06064b50;
+    private const int EndSize = 22;
+    private const int LocatorSize = 20;
+    private const int Zip64EndSize = 56;
+    private const uint DirectorySignature = 0x02014b50;
+    private const int DirectoryRecordSize = 46;
+
+    /// <summary>
+    ///     The entry count, or <see langword="null" /> when the stream has no end record. The directory walk stops once
+    ///     it has counted more than <paramref name="stopAfter" /> records.
+    /// </summary>
+    public static long? ReadEntryCount(Stream archive, long stopAfter = long.MaxValue)
+    {
+        var end = ReadEnd(archive);
+        if (end is null)
+        {
+            return null;
+        }
+
+        var (declared, directoryOffset, directorySize) = end.Value;
+
+        return Math.Max(declared, WalkDirectory(archive, directoryOffset, directorySize, stopAfter));
+    }
+
+    // Counts the directory's records from their headers alone, up to one past the limit.
+    private static long WalkDirectory(Stream archive, long offset, long size, long stopAfter)
+    {
+        if (offset < 0 || size <= 0 || offset > archive.Length || size > archive.Length - offset)
+        {
+            return 0;
+        }
+
+        long count = 0;
+        var position = offset;
+        var header = new byte[DirectoryRecordSize];
+        while (position + DirectoryRecordSize <= offset + size && count <= stopAfter)
+        {
+            archive.Position = position;
+            archive.ReadExactly(header);
+            if (BinaryPrimitives.ReadUInt32LittleEndian(header) != DirectorySignature)
+            {
+                break;
+            }
+
+            count++;
+            position += DirectoryRecordSize +
+                BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(28)) +
+                BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(30)) +
+                BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(32));
+        }
+
+        return count;
+    }
+
+    private static (long Count, long DirectoryOffset, long DirectorySize)? ReadEnd(Stream archive)
+    {
+        if (!archive.CanSeek || archive.Length < EndSize)
+        {
+            return null;
+        }
+
+        // The end record is the last thing in the file, followed only by a comment of at most 65 535 bytes.
+        var tailLength = (int)Math.Min(archive.Length, EndSize + ushort.MaxValue);
+        var tailStart = archive.Length - tailLength;
+        var tail = ReadAt(archive, tailStart, tailLength);
+        for (var at = tailLength - EndSize; at >= 0; at--)
+        {
+            if (BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(at)) != EndSignature ||
+                at + EndSize + BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(at + 20)) != tailLength)
+            {
+                continue;
+            }
+
+            long count = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(at + 10));
+            long directorySize = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(at + 12));
+            long directoryOffset = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(at + 16));
+            var locatorAt = tailStart + at - LocatorSize;
+            var marked = count == ushort.MaxValue || directorySize == uint.MaxValue || directoryOffset == uint.MaxValue;
+            if (!marked || locatorAt < 0)
+            {
+                return (count, directoryOffset, directorySize);
+            }
+
+            // A marked field may be the real value, or the mark that the Zip64 end record holds it.
+            var locator = ReadAt(archive, locatorAt, LocatorSize);
+            if (BinaryPrimitives.ReadUInt32LittleEndian(locator) != Zip64LocatorSignature)
+            {
+                return (count, directoryOffset, directorySize);
+            }
+
+            var zip64At = BinaryPrimitives.ReadUInt64LittleEndian(locator.AsSpan(8));
+            if (zip64At > (ulong)(archive.Length - Zip64EndSize))
+            {
+                return null;
+            }
+
+            var zip64 = ReadAt(archive, (long)zip64At, Zip64EndSize);
+            if (BinaryPrimitives.ReadUInt32LittleEndian(zip64) != Zip64EndSignature)
+            {
+                return null;
+            }
+
+            return (
+                Clamp(BinaryPrimitives.ReadUInt64LittleEndian(zip64.AsSpan(32))),
+                Clamp(BinaryPrimitives.ReadUInt64LittleEndian(zip64.AsSpan(48))),
+                Clamp(BinaryPrimitives.ReadUInt64LittleEndian(zip64.AsSpan(40))));
+        }
+
+        return null;
+    }
+
+    private static long Clamp(ulong value) => value > long.MaxValue ? long.MaxValue : (long)value;
+
+    private static byte[] ReadAt(Stream archive, long position, int length)
+    {
+        var buffer = new byte[length];
+        archive.Position = position;
+        archive.ReadExactly(buffer);
+
+        return buffer;
+    }
 }

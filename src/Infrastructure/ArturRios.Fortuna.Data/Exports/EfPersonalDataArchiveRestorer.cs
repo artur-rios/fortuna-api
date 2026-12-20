@@ -650,7 +650,7 @@ public sealed partial class EfPersonalDataArchiveRestorer(
         {
             return await AbandonAsync(refusal.Reason, written);
         }
-        catch (DbUpdateException exception)
+        catch (DbUpdateException exception) when (!IsTransient(exception))
         {
             logger.LogWarning(exception, "Restoring the archive part {Part} failed", currentPart);
 
@@ -896,6 +896,14 @@ public sealed partial class EfPersonalDataArchiveRestorer(
 
     // A unique public-id index refused the row: another account took the identifier meanwhile (a concurrent
     // restore of the same archive). PostgreSQL names the index; SQLite names the column.
+    // A serialization failure or a deadlock says nothing about the archive: the restore is abandoned and the error
+    // rethrown, so the caller can run it again.
+    internal static bool IsTransient(DbUpdateException exception) =>
+        exception.InnerException is PostgresException
+        {
+            SqlState: PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected
+        };
+
     internal static bool IsPublicIdConflict(DbUpdateException exception) =>
         exception.InnerException switch
         {

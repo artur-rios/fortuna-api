@@ -32,6 +32,16 @@ public interface IPersonalDataArchiveRestorer
     ///     Restores <paramref name="archive" />. The attachment files are stored under keys derived from
     ///     <paramref name="importId" />, so running the same import again (after the process stopped halfway) first
     ///     clears whatever the stopped run had stored.
+    ///     <para>
+    ///         Precondition: never two concurrent calls with the same <paramref name="importId" />. The caller claims
+    ///         the import exclusively first. A second run's serializable snapshot predates the first run's commit, so
+    ///         neither its already-restored check nor its collision check would see the first run's rows; it would
+    ///         delete the first run's committed files before writing, and again when it rolls back.
+    ///     </para>
+    ///     <para>
+    ///         A serialization failure or deadlock is rethrown after the restore is abandoned (nothing is left); the
+    ///         caller may run the import again.
+    ///     </para>
     /// </summary>
     Task<ArchiveRestoreResult> RestoreAsync(
         long userId,

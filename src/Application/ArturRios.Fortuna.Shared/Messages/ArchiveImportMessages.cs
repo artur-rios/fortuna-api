@@ -31,6 +31,9 @@ public static class ArchiveImportMessages
     public const string FieldUnknown =
         "{0}: the record {1} has the field {2}, which this server does not know (the archive was written by a newer version).";
 
+    public const string DocumentFieldUnknown =
+        "{0} has the field {1}, which this server does not know (the archive was written by a newer version).";
+
     public const string FieldMissing = "{0}: the record {1} has no {2}.";
     public const string FieldInvalid = "{0}: the record {1} has an invalid {2}: {3}";
     public const string RecordDuplicated = "{0}: the record {1} appears more than once.";

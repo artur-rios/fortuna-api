@@ -849,7 +849,17 @@ public sealed class ArchiveRestoreConflictTests
         Assert.False(EfPersonalDataArchiveRestorer.IsPublicIdConflict(new DbUpdateException("other")));
     }
 
-    private static DbUpdateException Postgres(string state, string constraint) =>
+    [UnitFact]
+    public void GivenSerializationFailureOrDeadlock_WhenClassified_ThenItIsTransientAndNotARuleBroken()
+    {
+        Assert.True(EfPersonalDataArchiveRestorer.IsTransient(Postgres("40001", null)));
+        Assert.True(EfPersonalDataArchiveRestorer.IsTransient(Postgres("40P01", null)));
+        Assert.False(EfPersonalDataArchiveRestorer.IsTransient(Postgres("23505", "ix_tag_public_id")));
+        Assert.False(EfPersonalDataArchiveRestorer.IsTransient(Postgres("23514", "ck_tag_deletion_state")));
+        Assert.False(EfPersonalDataArchiveRestorer.IsTransient(new DbUpdateException("other")));
+    }
+
+    private static DbUpdateException Postgres(string state, string? constraint) =>
         new("failed", new Npgsql.PostgresException("failed", "ERROR", "ERROR", state, constraintName: constraint));
 
     private static DbUpdateException Sqlite(string message) =>
