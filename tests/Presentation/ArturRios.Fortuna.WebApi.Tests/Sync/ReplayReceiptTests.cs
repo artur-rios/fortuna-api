@@ -292,6 +292,8 @@ public sealed class ReplayReceiptTests : IAsyncLifetime
         {
             Assert.Equal(await VersionAsync(transaction), versions[transaction]);
             Assert.DoesNotContain(transaction, purged);
+            // R35: its version is a later write's, so the device reads its body; the counterparty is the replay's own.
+            Assert.Equal([transaction], SyncHeadersTests.Observed(repeat));
         }
         else
         {
@@ -387,6 +389,7 @@ public sealed class ReplayReceiptTests : IAsyncLifetime
         var versions = SyncHeadersTests.Versions(repeat).Versions;
         Assert.Equal(await VersionAsync(existing), versions[existing]);
         Assert.Equal(await VersionAsync(ids[SyncRoles.Id]), versions[ids[SyncRoles.Id]]);
+        Assert.Equal([existing], SyncHeadersTests.Observed(repeat));
         await using var context = CreateContext();
         Assert.Equal(1, await context.FinancialTransactions.CountAsync());
         Assert.Equal(1, await context.Counterparties.CountAsync());

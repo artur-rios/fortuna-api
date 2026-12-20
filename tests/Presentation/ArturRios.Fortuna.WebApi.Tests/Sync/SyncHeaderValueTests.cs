@@ -25,7 +25,7 @@ public sealed class SyncHeaderValueTests
         SyncHeaders.Apply(response, Request(), On);
 
         Assert.Equal(
-            "{\"versions\":{\"0b7c5a2e-6f1d-4c3a-9e8b-1d2c3b4a5f60\":5},\"purged\":[\"7e9a1c3b-2d4f-4a6b-8c0d-e1f2a3b4c5d6\"]}",
+            "{\"versions\":{\"0b7c5a2e-6f1d-4c3a-9e8b-1d2c3b4a5f60\":5},\"purged\":[\"7e9a1c3b-2d4f-4a6b-8c0d-e1f2a3b4c5d6\"],\"observed\":[]}",
             response.Headers[SyncHeaders.Versions].ToString());
         Assert.False(response.Headers.ContainsKey(SyncHeaders.Superseded));
     }
@@ -37,7 +37,23 @@ public sealed class SyncHeaderValueTests
 
         SyncHeaders.Apply(response, new SyncRequest(), On);
 
-        Assert.Equal("{\"versions\":{},\"purged\":[]}", response.Headers[SyncHeaders.Versions].ToString());
+        Assert.Equal("{\"versions\":{},\"purged\":[],\"observed\":[]}", response.Headers[SyncHeaders.Versions].ToString());
+    }
+
+    [UnitFact]
+    public void GivenRecordObservedWithoutBeingWritten_WhenApplied_ThenVersionsNamesItAsObserved()
+    {
+        var response = Response(StatusCodes.Status201Created);
+        var request = Request();
+        request.Observed(Server, 3);
+        request.Observed(Written, 4);
+
+        SyncHeaders.Apply(response, request, On);
+
+        Assert.Equal(
+            "{\"versions\":{\"0b7c5a2e-6f1d-4c3a-9e8b-1d2c3b4a5f60\":5,\"66666666-7777-8888-9999-00000000bbbb\":3}," +
+            "\"purged\":[\"7e9a1c3b-2d4f-4a6b-8c0d-e1f2a3b4c5d6\"],\"observed\":[\"66666666-7777-8888-9999-00000000bbbb\"]}",
+            response.Headers[SyncHeaders.Versions].ToString());
     }
 
     [UnitFact]
@@ -186,7 +202,7 @@ public sealed class SyncHeaderValueTests
         SyncHeaders.Apply(response, request, On with { VersionsHeaderLimit = 2 });
 
         Assert.Equal(
-            "{\"versions\":{\"0b7c5a2e-6f1d-4c3a-9e8b-1d2c3b4a5f60\":5},\"purged\":[\"7e9a1c3b-2d4f-4a6b-8c0d-e1f2a3b4c5d6\"]}",
+            "{\"versions\":{\"0b7c5a2e-6f1d-4c3a-9e8b-1d2c3b4a5f60\":5},\"purged\":[\"7e9a1c3b-2d4f-4a6b-8c0d-e1f2a3b4c5d6\"],\"observed\":[]}",
             response.Headers[SyncHeaders.Versions].ToString());
     }
 

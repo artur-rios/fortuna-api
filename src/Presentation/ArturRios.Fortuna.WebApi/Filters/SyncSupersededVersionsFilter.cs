@@ -13,7 +13,7 @@ namespace ArturRios.Fortuna.WebApi.Filters;
 ///             record, FR-SY-13) and every assigned id the account already held, a create sent again
 ///             (<see cref="AssignedIds.Repeated" />). One read each, through <see cref="ISyncVersionReader" />, and none
 ///             for an id the request already wrote or observed (a store's <c>SupersedeAsync</c>, a create answered as
-///             applied);
+///             applied). Each is observed (<see cref="SyncRequest.ObservedIds" />, R35): the device reads its body;
 ///         </item>
 ///         <item>
 ///             stores, under the replay id, the mappings no write of the request stored, a request that superseded

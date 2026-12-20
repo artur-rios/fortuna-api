@@ -486,6 +486,15 @@ public sealed class SyncHeadersTests : IAsyncLifetime
         return (versions, purged);
     }
 
+    /// <summary>The list form's <c>observed</c> ids: versions reported without the request having written them (R35).</summary>
+    internal static Guid[] Observed(HttpResponseMessage response)
+    {
+        Assert.True(response.Headers.TryGetValues(SyncHeaders.Versions, out var values), "No Fortuna-Versions header.");
+
+        return JsonDocument.Parse(Assert.Single(values)).RootElement.GetProperty("observed").EnumerateArray()
+            .Select(item => item.GetGuid()).ToArray();
+    }
+
     private AppDbContext CreateContext() => new(
         new DbContextOptionsBuilder<AppDbContext>().UseNpgsql(database.GetConnectionString()).Options,
         NullLoggerFactory.Instance,

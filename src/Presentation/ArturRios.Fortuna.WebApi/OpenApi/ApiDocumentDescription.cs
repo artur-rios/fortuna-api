@@ -32,8 +32,9 @@ public static class ApiDocumentDescription
         take `Fortuna-Assigned-Ids`, `Fortuna-Replay-Id` and, on a record's own route, `If-Match`, and answer
         `Fortuna-Versions`, `Fortuna-Superseded` and `Fortuna-Replayed`; their refusals are `invalid-assigned-ids`
         (400), `id-taken` (409), `changed-since` (412) and a 503 with `Retry-After` while the same replay id is still
-        being applied. `Fortuna-Versions` lists the records a write changed with their versions, up to 1,000; a
-        write that changes more names its range of the change feed instead,
+        being applied. `Fortuna-Versions` lists the records a write changed with their versions, up to 1,000, and in
+        `observed` the ids whose version it reports without having written them (read their bodies with
+        `GET /api/sync/records`); a write that changes more names its range of the change feed instead,
         `{"range":{"after":"<cursor>","through":<sequence>}}`.
 
         **No response at all.** Some failures end the connection without a status:

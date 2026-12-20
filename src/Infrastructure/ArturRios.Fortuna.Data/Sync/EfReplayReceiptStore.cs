@@ -113,6 +113,7 @@ public sealed class EfReplayReceiptStore(AppDbContext context, SyncJournalWriter
             .Distinct()
             .ToArray();
         var movedAdded = false;
+        var observed = new List<Guid>();
         if (moved.Length > 0)
         {
             var current = await isolated.SyncChanges.AsNoTracking()
@@ -126,6 +127,7 @@ public sealed class EfReplayReceiptStore(AppDbContext context, SyncJournalWriter
                 if (row.Kind == SyncChangeKind.Upsert)
                 {
                     versions[row.PublicId] = row.Sequence;
+                    observed.Add(row.PublicId);
                 }
                 else
                 {
@@ -138,6 +140,7 @@ public sealed class EfReplayReceiptStore(AppDbContext context, SyncJournalWriter
         foreach (var server in superseded.Values.Distinct().Where(server => !versions.ContainsKey(server)))
         {
             versions[server] = await journal.CurrentVersionAsync(isolated, userId, server, cancellationToken);
+            observed.Add(server);
         }
 
         // The range names the replay's rows only when they are one unbroken run and every record is among them: a row a
@@ -146,7 +149,8 @@ public sealed class EfReplayReceiptStore(AppDbContext context, SyncJournalWriter
 
         return new SyncVersions(versions, purged, superseded)
         {
-            Range = contiguous && !movedAdded ? new SyncRange(rows[0].Sequence - 1, rows[^1].Sequence) : null
+            Range = contiguous && !movedAdded ? new SyncRange(rows[0].Sequence - 1, rows[^1].Sequence) : null,
+            Observed = observed
         };
     }
 

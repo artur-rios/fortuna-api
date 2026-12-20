@@ -248,6 +248,8 @@ public sealed partial class AssignedIdTests : IAsyncLifetime
 
         Assert.Equal(HttpStatusCode.Created, repeat.StatusCode);
         Assert.Equal(version, Versions(repeat)[assigned]);
+        Assert.Equal([assigned], SyncHeadersTests.Observed(repeat));
+        Assert.Empty(SyncHeadersTests.Observed(first));
         Assert.False(repeat.Headers.Contains(SyncHeaders.Superseded));
         Assert.Equal(version, await VersionAsync(assigned));
     }

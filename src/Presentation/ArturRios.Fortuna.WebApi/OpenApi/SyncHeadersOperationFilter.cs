@@ -55,8 +55,11 @@ public sealed class SyncHeadersOperationFilter : IOperationFilter
             var headers = concrete.Headers ?? new Dictionary<string, IOpenApiHeader>();
             headers[SyncHeaders.Versions] = Header(
                 "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...}," +
-                "\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, " +
-                "the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. " +
+                "\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request " +
+                "changed with its new version, the ones it purged, and the current version of every server record " +
+                "named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids " +
+                "whose version is reported although the request did not write them: read their bodies with " +
+                "`GET /api/sync/records` and never take such a version without its body. " +
                 "A write that changes more than 1,000 records names its range of the account's change feed instead, " +
                 "`{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from " +
                 "that cursor up to that sequence.");

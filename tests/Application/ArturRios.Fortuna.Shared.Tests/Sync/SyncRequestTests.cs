@@ -48,6 +48,56 @@ public sealed class SyncRequestTests
     }
 
     [UnitFact]
+    public void GivenRecordsObservedOnly_WhenRead_ThenListedAsObservedInTheOrderObserved()
+    {
+        var request = new SyncRequest();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+
+        request.Observed(first, 7);
+        request.Observed(second, 2);
+        request.Observed(first, 8);
+
+        Assert.Equal([first, second], request.ObservedIds);
+    }
+
+    [UnitTheory]
+    [InlineData(true, SyncChangeKind.Upsert)]
+    [InlineData(false, SyncChangeKind.Upsert)]
+    [InlineData(true, SyncChangeKind.Purge)]
+    [InlineData(false, SyncChangeKind.Purge)]
+    public void GivenRecordObservedAndWritten_WhenRead_ThenNotObserved(bool observedFirst, SyncChangeKind kind)
+    {
+        // R35: a record the request wrote comes with its body in the device's own outbox entry, in either order.
+        var request = new SyncRequest();
+        var id = Guid.NewGuid();
+
+        if (observedFirst)
+        {
+            request.Observed(id, 3);
+            request.Recorded(id, 5, kind);
+        }
+        else
+        {
+            request.Recorded(id, 5, kind);
+            request.Observed(id, 3);
+        }
+
+        Assert.Empty(request.ObservedIds);
+    }
+
+    [UnitFact]
+    public void GivenAttemptObserved_WhenNextAttemptBegins_ThenNothingObserved()
+    {
+        var request = new SyncRequest();
+        request.Observed(Guid.NewGuid(), 4);
+
+        request.BeginAttempt();
+
+        Assert.Empty(request.ObservedIds);
+    }
+
+    [UnitFact]
     public void GivenRecordPurged_WhenRecorded_ThenRemovedFromVersionsAndListedOnce()
     {
         var request = new SyncRequest();

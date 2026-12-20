@@ -146,7 +146,14 @@ public sealed class SyncReplayMiddleware(RequestDelegate next, ILogger<SyncRepla
         request.BeginAttempt();
         foreach (var (id, version) in applied.Versions)
         {
-            request.Recorded(id, version, SyncChangeKind.Upsert);
+            if (applied.Observed.Contains(id))
+            {
+                request.Observed(id, version);
+            }
+            else
+            {
+                request.Recorded(id, version, SyncChangeKind.Upsert);
+            }
         }
 
         foreach (var id in applied.Purged)

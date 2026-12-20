@@ -15353,7 +15353,7 @@
     }
   },
   "info": {
-    "description": "Fortuna's personal finance API. Every response a client can receive is listed on its operation, from every\nlayer: the handler, the filters, model binding, the authentication and rate-limiting middleware, the\nexception handler, Kestrel and, where the API is deployed behind it, Traefik. A few things a response\ncannot say are stated here.\n\n**Handler statuses are an upper bound.** A status the handler answers is listed when a message the code\nit reaches names maps to it in the operation's status map. Code shared by several handlers, such as a\nstore or a helper that maps a whole feature's outcomes, brings every message it names, so an operation\ncan list a status its handler never meets. It never leaves one out.\n\n**Subscription required.** Where the instance takes payments (`GET /api/server` says `paymentsEnabled`),\na Heimdall user without a subscription that admits the server gets 402 with `data.code`\n`subscription-required` on every operation but the ones a person without a subscription can still call:\n`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`,\n`/api/auth`, `/api/currencies` and `/healthcheck`. The local account and administrators are never refused,\nand an instance without payments never answers it.\n\n**Local copies.** Where `GET /api/server` says `localCopies`, an app keeps a copy of a person's data and syncs\nit with `/api/sync`. `GET /api/sync/changes` pages the account's changes (`limit` 1 to 1,000, 500 by default)\nand `GET /api/sync/records` answers up to 200 ids a call; a refused cursor is `invalid-cursor` (400) or\n`cursor-expired` (410), and with local copies off both routes answer 404. The write routes a copy can replay\ntake `Fortuna-Assigned-Ids`, `Fortuna-Replay-Id` and, on a record's own route, `If-Match`, and answer\n`Fortuna-Versions`, `Fortuna-Superseded` and `Fortuna-Replayed`; their refusals are `invalid-assigned-ids`\n(400), `id-taken` (409), `changed-since` (412) and a 503 with `Retry-After` while the same replay id is still\nbeing applied. `Fortuna-Versions` lists the records a write changed with their versions, up to 1,000; a\nwrite that changes more names its range of the change feed instead,\n`{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`.\n\n**No response at all.** Some failures end the connection without a status:\n- a request body cut short of its `Content-Length`;\n- a request body sent too slowly, when the client is still sending as Kestrel closes the connection\n  after its 408;\n- a client that disconnects;\n- a failure after the response has started, which aborts it;\n- a keep-alive connection closed when idle (Kestrel after 130 s, Traefik after 180 s);\n- a request Traefik stops reading after 60 s;\n- over HTTP/2 between the client and Traefik, a stream reset.\n\n**In front of the API.** In environments behind Cloudflare, Cloudflare answers some requests itself,\nwith its own HTML pages and not this API's bodies: a request body over its limit (100 MB on the Free\nplan) with 413, and the origin failing with 520 to 526. Outside those, the deployment's own proxy answers\nonly the 502 and 504 listed on every operation.\n\n**Development.** In the Development environment, an unexpected failure is the developer exception page\n(`text/html`), not the JSON 500 documented here.\n\n**Outside the operations.** A path that matches no operation, including an id that fails its route\nconstraint (`{id:guid}`), gets 404, and a known path asked for with another method gets 405, both with no\nbody.",
+    "description": "Fortuna's personal finance API. Every response a client can receive is listed on its operation, from every\nlayer: the handler, the filters, model binding, the authentication and rate-limiting middleware, the\nexception handler, Kestrel and, where the API is deployed behind it, Traefik. A few things a response\ncannot say are stated here.\n\n**Handler statuses are an upper bound.** A status the handler answers is listed when a message the code\nit reaches names maps to it in the operation's status map. Code shared by several handlers, such as a\nstore or a helper that maps a whole feature's outcomes, brings every message it names, so an operation\ncan list a status its handler never meets. It never leaves one out.\n\n**Subscription required.** Where the instance takes payments (`GET /api/server` says `paymentsEnabled`),\na Heimdall user without a subscription that admits the server gets 402 with `data.code`\n`subscription-required` on every operation but the ones a person without a subscription can still call:\n`/api/me` and its consents, data export and erasure, `/api/server`, `/api/subscription`, `/api/billing`,\n`/api/auth`, `/api/currencies` and `/healthcheck`. The local account and administrators are never refused,\nand an instance without payments never answers it.\n\n**Local copies.** Where `GET /api/server` says `localCopies`, an app keeps a copy of a person's data and syncs\nit with `/api/sync`. `GET /api/sync/changes` pages the account's changes (`limit` 1 to 1,000, 500 by default)\nand `GET /api/sync/records` answers up to 200 ids a call; a refused cursor is `invalid-cursor` (400) or\n`cursor-expired` (410), and with local copies off both routes answer 404. The write routes a copy can replay\ntake `Fortuna-Assigned-Ids`, `Fortuna-Replay-Id` and, on a record's own route, `If-Match`, and answer\n`Fortuna-Versions`, `Fortuna-Superseded` and `Fortuna-Replayed`; their refusals are `invalid-assigned-ids`\n(400), `id-taken` (409), `changed-since` (412) and a 503 with `Retry-After` while the same replay id is still\nbeing applied. `Fortuna-Versions` lists the records a write changed with their versions, up to 1,000, and in\n`observed` the ids whose version it reports without having written them (read their bodies with\n`GET /api/sync/records`); a write that changes more names its range of the change feed instead,\n`{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`.\n\n**No response at all.** Some failures end the connection without a status:\n- a request body cut short of its `Content-Length`;\n- a request body sent too slowly, when the client is still sending as Kestrel closes the connection\n  after its 408;\n- a client that disconnects;\n- a failure after the response has started, which aborts it;\n- a keep-alive connection closed when idle (Kestrel after 130 s, Traefik after 180 s);\n- a request Traefik stops reading after 60 s;\n- over HTTP/2 between the client and Traefik, a stream reset.\n\n**In front of the API.** In environments behind Cloudflare, Cloudflare answers some requests itself,\nwith its own HTML pages and not this API's bodies: a request body over its limit (100 MB on the Free\nplan) with 413, and the origin failing with 520 to 526. Outside those, the deployment's own proxy answers\nonly the 502 and 504 listed on every operation.\n\n**Development.** In the Development environment, an unexpected failure is the developer exception page\n(`text/html`), not the JSON 500 documented here.\n\n**Outside the operations.** A path that matches no operation, including an id that fails its route\nconstraint (`{id:guid}`), gets 404, and a known path asked for with another method gets 405, both with no\nbody.",
     "title": "Fortuna API",
     "version": "v1"
   },
@@ -15638,7 +15638,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -15891,7 +15891,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -16309,7 +16309,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -16733,7 +16733,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -16979,7 +16979,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -17225,7 +17225,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -17708,7 +17708,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -21628,7 +21628,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -21881,7 +21881,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -22294,7 +22294,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -22874,7 +22874,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -23127,7 +23127,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -23553,7 +23553,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -23821,7 +23821,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -24087,7 +24087,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -24355,7 +24355,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -25893,7 +25893,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -25928,7 +25928,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -26181,7 +26181,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -26440,7 +26440,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -26728,7 +26728,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -27342,7 +27342,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -27595,7 +27595,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -28005,7 +28005,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -28273,7 +28273,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -28519,7 +28519,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -30488,7 +30488,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -30741,7 +30741,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -31154,7 +31154,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -32651,7 +32651,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -32904,7 +32904,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -33299,7 +33299,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -33760,7 +33760,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -34013,7 +34013,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -34438,7 +34438,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -34706,7 +34706,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -34972,7 +34972,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -35240,7 +35240,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -35706,7 +35706,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -38870,7 +38870,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -39126,7 +39126,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -39379,7 +39379,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -39784,7 +39784,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -41078,7 +41078,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -41339,7 +41339,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -42912,7 +42912,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -43165,7 +43165,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -43424,7 +43424,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -43979,7 +43979,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -44232,7 +44232,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -44650,7 +44650,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -45107,7 +45107,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -45376,7 +45376,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -45832,7 +45832,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -46087,7 +46087,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -46335,7 +46335,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -46579,7 +46579,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -46832,7 +46832,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }
@@ -47227,7 +47227,7 @@
                 }
               },
               "Fortuna-Versions": {
-                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded`. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
+                "description": "Sent with `FORTUNA_SYNC_ENABLED` on: a JSON object `{\"versions\":{\"<id>\":<version>,...},\"purged\":[\"<id>\",...],\"observed\":[\"<id>\",...]}` naming every synced record the request changed with its new version, the ones it purged, and the current version of every server record named in `Fortuna-Superseded` and of a create answered as already applied. `observed` lists the ids whose version is reported although the request did not write them: read their bodies with `GET /api/sync/records` and never take such a version without its body. A write that changes more than 1,000 records names its range of the account's change feed instead, `{\"range\":{\"after\":\"<cursor>\",\"through\":<sequence>}}`: read `GET /api/sync/changes` from that cursor up to that sequence.",
                 "schema": {
                   "type": "string"
                 }

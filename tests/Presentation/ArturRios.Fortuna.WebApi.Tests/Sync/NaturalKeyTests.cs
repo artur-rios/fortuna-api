@@ -64,6 +64,8 @@ public sealed class NaturalKeyTests : IAsyncLifetime
         Assert.Equal(new Dictionary<Guid, Guid> { [device] = existing }, Superseded(response));
         Assert.Equal(await VersionAsync(existing), Versions(response)[existing]);
         Assert.Equal(journaled ? await VersionAsync(existing) : 0, Versions(response)[existing]);
+        // R35: the server's counterparty is reported without the request having written it; the transaction was.
+        Assert.Equal([existing], SyncHeadersTests.Observed(response));
         await using var context = CreateContext();
         Assert.Equal(existing, (await context.Counterparties.SingleAsync()).PublicId);
         Assert.False(await context.SyncChanges.AnyAsync(item => item.PublicId == device));
@@ -242,6 +244,9 @@ public sealed class NaturalKeyTests : IAsyncLifetime
         {
             Assert.Equal(await VersionAsync(id), versions[id]);
         }
+
+        // R35: the resend wrote none of them, so each comes without a body and the device reads it.
+        Assert.Equal(ids.Values.Order(), SyncHeadersTests.Observed(again).Order());
 
         await using var context = CreateContext();
         Assert.Equal(1, await context.FinancialTransactions.CountAsync());

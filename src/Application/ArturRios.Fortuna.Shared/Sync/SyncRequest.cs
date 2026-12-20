@@ -24,6 +24,10 @@ public sealed class SyncRequest
     // the order is rebuilt once, when the response reads it.
     private readonly Dictionary<Guid, long> purged = [];
     private readonly HashSet<Guid> storedSuperseded = [];
+
+    // The ids the writes journaled, and those observed (named without being written), in the order first observed.
+    private readonly HashSet<Guid> written = [];
+    private readonly List<Guid> observed = [];
     private long removals;
 
     /// <summary>The acting profile's public id.</summary>
@@ -54,6 +58,15 @@ public sealed class SyncRequest
     /// <summary>The records the writes removed, in the order they were removed.</summary>
     public IReadOnlyCollection<Guid> Purged =>
         purged.OrderBy(removal => removal.Value).Select(removal => removal.Key).ToArray();
+
+    /// <summary>
+    ///     The records whose version the answer reports although the request wrote none of them (R35), in the order
+    ///     first observed: a natural key's server record, a create answered as already applied and the ids its first
+    ///     application made, a record the crash rule names as a later write left it. The device reads their bodies
+    ///     (<c>/api/sync/records</c>) and never takes one's version without it. A record the request wrote is never
+    ///     one of them, whether it was observed before or after.
+    /// </summary>
+    public IReadOnlyCollection<Guid> ObservedIds => observed.Where(id => !written.Contains(id)).ToArray();
 
     /// <summary>How many records the writes changed: versions plus purged, counted without ordering them.</summary>
     public int ChangeCount => versions.Count + purged.Count;
@@ -100,6 +113,8 @@ public sealed class SyncRequest
     {
         versions.Clear();
         purged.Clear();
+        written.Clear();
+        observed.Clear();
         storedSuperseded.Clear();
         ExpectationVerified = false;
         AssignedIds.ForgetSuperseded();
@@ -115,14 +130,22 @@ public sealed class SyncRequest
     ///     applied, a natural key's server record) at its current <paramref name="version" />; the larger of it and a
     ///     version the request recorded is kept.
     /// </summary>
-    public void Observed(Guid publicId, long version) =>
+    public void Observed(Guid publicId, long version)
+    {
+        if (!observed.Contains(publicId))
+        {
+            observed.Add(publicId);
+        }
+
         versions[publicId] = versions.TryGetValue(publicId, out var recorded) ? Math.Max(recorded, version) : version;
+    }
 
     /// <summary>Notes that the mappings of <paramref name="deviceIds" /> were stored by a transaction that committed.</summary>
     public void SupersededStored(IEnumerable<Guid> deviceIds) => storedSuperseded.UnionWith(deviceIds);
 
     public void Recorded(Guid publicId, long sequence, SyncChangeKind kind)
     {
+        written.Add(publicId);
         if (kind == SyncChangeKind.Purge)
         {
             versions.Remove(publicId);

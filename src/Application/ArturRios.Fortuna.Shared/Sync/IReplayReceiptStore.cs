@@ -31,8 +31,17 @@ public sealed record SyncVersions(
     IReadOnlyCollection<Guid> Purged,
     IReadOnlyDictionary<Guid, Guid> Superseded)
 {
-    /// <summary>The account sequences its journal rows hold, null without one: an answer too long to list names it.</summary>
+    /// <summary>
+    ///     The account sequences its journal rows hold, when they are one unbroken run that names every record of the
+    ///     answer; null otherwise. An answer too long to list names it.
+    /// </summary>
     public SyncRange? Range { get; init; }
+
+    /// <summary>
+    ///     The ids of <see cref="Versions" /> the replay did not write (R35): a record a later write took the row of, and
+    ///     a superseding record the replay did not change. Their versions come without bodies.
+    /// </summary>
+    public IReadOnlyCollection<Guid> Observed { get; init; } = [];
 
     /// <summary>Whether a journal row or a stored mapping carries the replay id: the replay applied something.</summary>
     public bool Applied => Versions.Count > 0 || Purged.Count > 0 || Superseded.Count > 0;

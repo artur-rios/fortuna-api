@@ -21,8 +21,9 @@ public static class SyncHeaders
 
     /// <summary>
     ///     Writes the answer's headers from <paramref name="request" /> on a 2xx (a refused or failed write changed
-    ///     nothing): <c>{"versions":{"&lt;id&gt;":&lt;version&gt;,…},"purged":["&lt;id&gt;",…]}</c> with sync on, and
-    ///     the superseded ids when there are any. Past <see cref="SyncOptions.VersionsHeaderLimit" /> records (a bulk
+    ///     nothing): <c>{"versions":{"&lt;id&gt;":&lt;version&gt;,…},"purged":["&lt;id&gt;",…],"observed":["&lt;id&gt;",…]}</c>
+    ///     with sync on, <c>observed</c> naming the versions reported without the request having written their records
+    ///     (<see cref="SyncRequest.ObservedIds" />, R35), and the superseded ids when there are any. Past <see cref="SyncOptions.VersionsHeaderLimit" /> records (a bulk
     ///     write) the versions name the request's range of the account's journal instead,
     ///     <c>{"range":{"after":"&lt;cursor&gt;","through":B}}</c>: the request held the account's counter, so its
     ///     changes are the feed's rows after the cursor's account sequence up to B, which the device reads from the
@@ -79,6 +80,13 @@ public static class SyncHeaders
         writer.WriteEndObject();
         writer.WriteStartArray("purged");
         foreach (var id in request.Purged)
+        {
+            writer.WriteStringValue(id.ToString("D"));
+        }
+
+        writer.WriteEndArray();
+        writer.WriteStartArray("observed");
+        foreach (var id in request.ObservedIds)
         {
             writer.WriteStringValue(id.ToString("D"));
         }
