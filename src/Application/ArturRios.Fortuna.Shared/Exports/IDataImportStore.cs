@@ -28,6 +28,7 @@ public sealed record QueueDataImportRequest(
     long UserId,
     DataImportMode Mode,
     string StorageKey,
+    bool Billed,
     string? CorrelationId,
     DateTimeOffset RequestedAt);
 
@@ -43,7 +44,8 @@ public sealed record DataImportWorkItem(
     Guid UserPublicId,
     ArchiveImportMode Mode,
     string StorageKey,
-    int Attempt);
+    int Attempt,
+    bool Billed);
 
 public enum DataImportClaimOutcome
 {
@@ -105,6 +107,12 @@ public interface IDataImportStore
     ///     is gone (the process stopped) is claimed again; one interrupted too often is failed instead.
     /// </summary>
     Task<DataImportClaim> ClaimAsync(Guid importId, DateTimeOffset now, CancellationToken cancellationToken);
+
+    /// <summary>
+    ///     Whether the import's restore committed: the restore writes the import's audit entry in its own transaction,
+    ///     so a run that stopped after the commit and before recording the outcome left that marker.
+    /// </summary>
+    Task<bool> IsRestoredAsync(Guid importId, CancellationToken cancellationToken);
 
     /// <summary>Completes a running import; <paramref name="counts" /> null records them as unknown.</summary>
     Task<JobTransitionOutcome> CompleteAsync(

@@ -1,6 +1,5 @@
 using ArturRios.Fortuna.Command.Input;
 using ArturRios.Fortuna.Command.Output;
-using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Domain.Exports;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Billing;
@@ -85,6 +84,7 @@ public sealed class RequestPersonalDataImportCommandHandler(
                     owner.UserId,
                     mode,
                     storageKey,
+                    SynchronizationGate.IsGated(actors.Actor),
                     command.CorrelationId,
                     timeProvider.GetUtcNow()),
                 CancellationToken.None);
@@ -111,7 +111,7 @@ public sealed class RequestPersonalDataImportCommandHandler(
     }
 
     /// <summary>
-    ///     FR-BL-14 with payments on, for the requests the billing gate covers: the attachments the archive's ZIP
+    ///     FR-BL-14 under <see cref="ArchiveImportQuota" />, the rule the job applies too: the attachments the archive's ZIP
     ///     declares, plus in <c>empty</c> mode what the account stores (replace mode removes it), must fit the plan's
     ///     allowance. The declared sizes may understate the files; the job checks the records again.
     /// </summary>
@@ -121,8 +121,17 @@ public sealed class RequestPersonalDataImportCommandHandler(
         Stream archive,
         CancellationToken cancellationToken)
     {
-        if (!billing.PaymentsEnabled || !SynchronizationGate.IsGated(actors.Actor) ||
-            await subscriptions.FindByUserAsync(userId, cancellationToken) is not { AdmitsServer: true } subscription)
+        var billed = SynchronizationGate.IsGated(actors.Actor);
+        if (!billing.PaymentsEnabled || !billed)
+        {
+            return null;
+        }
+
+        var allowance = ArchiveImportQuota.Allowance(
+            billing,
+            billed,
+            await subscriptions.FindByUserAsync(userId, cancellationToken));
+        if (allowance is null)
         {
             return null;
         }
@@ -138,7 +147,7 @@ public sealed class RequestPersonalDataImportCommandHandler(
         var stored = mode == DataImportMode.Empty
             ? (await subscriptions.UsageAsync(userId, cancellationToken)).AttachmentBytes
             : 0;
-        var allowed = PlanCatalog.AttachmentBytes(subscription.Plan);
+        var allowed = allowance.Value;
 
         return declared.Value > allowed - stored
             ? new BillingRefusal

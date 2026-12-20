@@ -106,4 +106,5 @@ public static class ArchiveImportMessages
 
     public const string RestoreFailed = "The archive could not be restored.";
     public const string NoLongerRunning = "The personal data archive import is no longer running.";
+    public const string ImportBusy = "Another run is restoring this personal data archive import.";
 }

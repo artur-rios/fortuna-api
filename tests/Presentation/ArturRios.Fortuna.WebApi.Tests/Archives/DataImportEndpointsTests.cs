@@ -9,6 +9,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Exports;
+using ArturRios.Fortuna.Data.Tests.Exports;
 using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Exports;
@@ -271,7 +272,7 @@ public sealed class DataImportEndpointsTests : IAsyncLifetime
         await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
         var second = await RunJobAsync(factory, jobId);
 
-        Assert.True(second.Success, string.Join(" ", second.Errors));
+        Assert.Equal([ArchiveImportMessages.ImportBusy], second.Errors);
         Assert.Equal(1, gate.Calls);
         Assert.Equal(DataImportStatus.Running, await StatusAsync(factory, jobId));
         gate.Release.SetResult();
@@ -313,8 +314,9 @@ public sealed class DataImportEndpointsTests : IAsyncLifetime
     }
 
     [FunctionalFact]
-    public async Task GivenReplaceMode_WhenImported_ThenOwnImportKeptAndOtherImportsPurged()
+    public async Task GivenReplaceMode_WhenImported_ThenTheRecordsGoAndEveryImportsJobStateStays()
     {
+        // Imports are job state, not records: a replace removes neither its own nor another queued one.
         var subject = Guid.NewGuid();
         await using var factory = Start();
         using var client = GateSupport.Signed(factory, subject);
@@ -328,12 +330,13 @@ public sealed class DataImportEndpointsTests : IAsyncLifetime
 
         var data = await DataAsync(await client.GetAsync($"/api/me/data-import/{running}"));
         Assert.Equal((int)DataImportStatus.Completed, data.GetProperty("status").GetInt32());
-        Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync($"/api/me/data-import/{other}")).StatusCode);
-        Assert.Empty(storage.Keys("imports/"));
+        var queued = await DataAsync(await client.GetAsync($"/api/me/data-import/{other}"));
+        Assert.Equal((int)DataImportStatus.Pending, queued.GetProperty("status").GetInt32());
+        Assert.Equal([$"imports/archives/{user.PublicId:N}/{other:N}.zip"], storage.Keys("imports/"));
         await using var scope = factory.Services.CreateAsyncScope();
         var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         Assert.False(await context.Tags.IgnoreQueryFilters().AnyAsync(item => item.UserId == user.Id && item.Name == "Existing"));
-        Assert.False(await context.BackgroundJobs.AnyAsync(item => item.Id == otherJob));
+        Assert.True(await context.BackgroundJobs.AnyAsync(item => item.Id == otherJob));
         Assert.NotNull(await BackgroundJobOfAsync(factory, running));
     }
 
@@ -375,6 +378,156 @@ public sealed class DataImportEndpointsTests : IAsyncLifetime
         await using var check = factory.Services.CreateAsyncScope();
         var context = check.ServiceProvider.GetRequiredService<AppDbContext>();
         Assert.False(await context.BackgroundJobs.AnyAsync(item => item.Id == job));
+    }
+
+    [FunctionalFact]
+    public async Task GivenBusyRunAndItsHolderStopped_WhenRecoveredAndReconciled_ThenTheImportCompletes()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start();
+        using var client = GateSupport.Signed(factory, subject);
+        var jobId = await ImportedAsync(client, Fixture(), "empty");
+        var job = await factory.Services.GetRequiredService<IBackgroundJobQueue>().DequeueAsync(CancellationToken.None);
+
+        // Another instance holds the import; this one's run of the shared job finds it busy.
+        await using (var holderScope = factory.Services.CreateAsyncScope())
+        {
+            await using var claim = await holderScope.ServiceProvider.GetRequiredService<IDataImportStore>()
+                .ClaimAsync(jobId, DateTimeOffset.UtcNow, CancellationToken.None);
+            Assert.Equal(DataImportClaimOutcome.Claimed, claim.Outcome);
+            await using var scope = factory.Services.CreateAsyncScope();
+            await scope.ServiceProvider.GetRequiredService<BackgroundJobProcessor>()
+                .ProcessAsync(job, CancellationToken.None);
+
+            // The holder stops: its lock goes with its session, the import is left running.
+        }
+
+        Assert.Equal(DataImportStatus.Running, await StatusAsync(factory, jobId));
+
+        await RecoverAndProcessAsync(factory);
+
+        var data = await DataAsync(await client.GetAsync($"/api/me/data-import/{jobId}"));
+        Assert.Equal((int)DataImportStatus.Completed, data.GetProperty("status").GetInt32());
+        Assert.Equal(18, data.GetProperty("counts").GetProperty("transactions").GetInt32());
+        await using var check = factory.Services.CreateAsyncScope();
+        var context = check.ServiceProvider.GetRequiredService<AppDbContext>();
+        Assert.Equal(BackgroundJobState.Succeeded, (await context.BackgroundJobs.SingleAsync(item => item.Id == job)).State);
+    }
+
+    [FunctionalFact]
+    public async Task GivenRoomLeftWithPaymentsOn_WhenImported_ThenTheQuotaPassesAndTheArchiveIsRestored()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start(paymentsOn: true);
+        using var client = GateSupport.Signed(factory, subject);
+        await GateSupport.SeedAsync(factory, client, subject, SubscriptionState.Active, Plan.Sync);
+        var jobId = await ImportedAsync(client, Fixture(), "empty");
+
+        await ProcessNextAsync(factory);
+
+        var data = await DataAsync(await client.GetAsync($"/api/me/data-import/{jobId}"));
+        Assert.Equal((int)DataImportStatus.Completed, data.GetProperty("status").GetInt32());
+        Assert.Equal(3, data.GetProperty("counts").GetProperty("attachments").GetInt32());
+    }
+
+    [FunctionalFact]
+    public async Task GivenImportRunning_WhenAccountErased_ThenNothingIsRestoredAndTheImportIsGone()
+    {
+        var subject = Guid.NewGuid();
+        var gate = new RestoreGate();
+        await using var factory = Start(configure: services =>
+        {
+            services.AddScoped<EfPersonalDataArchiveRestorer>();
+            services.RemoveAll<IPersonalDataArchiveRestorer>();
+            services.AddScoped<IPersonalDataArchiveRestorer>(provider =>
+                new GatedRestorer(provider.GetRequiredService<EfPersonalDataArchiveRestorer>(), gate));
+        });
+        using var client = GateSupport.Signed(factory, subject);
+        var jobId = await ImportedAsync(client, Fixture(), "empty");
+        var run = Task.Run(() => RunJobAsync(factory, jobId));
+        await gate.Entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        var erasure = await client.PostAsJsonAsync("/api/me/erasure", new { Confirmation = "ERASE" });
+        gate.Release.SetResult();
+        var output = await run.WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.Equal(HttpStatusCode.OK, erasure.StatusCode);
+        Assert.Contains(ArchiveImportMessages.NotFound, output.Errors);
+        await AssertNothingStoredAsync(factory);
+        Assert.Empty(storage.Keys("attachments/"));
+        await using var scope = factory.Services.CreateAsyncScope();
+        var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        Assert.False(await context.UserProfiles.AnyAsync(item => item.ExternalSubject == subject.ToString("D")));
+        Assert.False(await context.FinancialTransactions.IgnoreQueryFilters().AnyAsync());
+        Assert.False(await context.Attachments.IgnoreQueryFilters().AnyAsync());
+    }
+
+    [FunctionalFact]
+    public async Task GivenLiveTransactionOnDeletedCategory_WhenImported_ThenBothRestored()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start();
+        using var client = GateSupport.Signed(factory, subject);
+        await ImportedAsync(client, Fixture(), "empty");
+
+        await ProcessNextAsync(factory);
+
+        var user = await UserAsync(factory, subject);
+        await using var scope = factory.Services.CreateAsyncScope();
+        var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var category = await context.Categories.IgnoreQueryFilters().SingleAsync(item => item.PublicId == FixtureId(2, 4));
+        var transaction = await context.FinancialTransactions.IgnoreQueryFilters()
+            .SingleAsync(item => item.PublicId == FixtureId(11, 4));
+        Assert.True(category.IsDeleted);
+        Assert.False(transaction.IsDeleted);
+        Assert.Equal(category.Id, transaction.CategoryId);
+        Assert.Equal(user.Id, category.UserId);
+        Assert.Equal(user.Id, transaction.UserId);
+    }
+
+    [FunctionalFact]
+    public async Task GivenTwoReceiptsOfTheSameName_WhenImported_ThenBothFilesAreStored()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start();
+        using var client = GateSupport.Signed(factory, subject);
+        await ImportedAsync(client, Fixture(), "empty");
+
+        await ProcessNextAsync(factory);
+
+        await using var scope = factory.Services.CreateAsyncScope();
+        var context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var receipts = await context.Attachments.IgnoreQueryFilters()
+            .Where(item => item.FileName == "receipt.pdf")
+            .OrderBy(item => item.PublicId)
+            .ToListAsync();
+        Assert.Equal([FixtureId(19, 1), FixtureId(19, 2)], receipts.Select(item => item.PublicId));
+        Assert.NotEqual(receipts[0].StorageKey, receipts[1].StorageKey);
+        Assert.Equal("receipt one", storage.Text(receipts[0].StorageKey));
+        Assert.Equal("receipt two!", storage.Text(receipts[1].StorageKey));
+    }
+
+    [FunctionalFact]
+    public async Task GivenReplaceTwice_WhenImported_ThenTheAccountIsTheSameAndMatchesTheArchive()
+    {
+        var subject = Guid.NewGuid();
+        await using var factory = Start();
+        using var client = GateSupport.Signed(factory, subject);
+        await SeedTagAsync(factory, client, subject);
+        var fixture = Fixture();
+        var user = await UserAsync(factory, subject);
+
+        await ImportedAsync(client, fixture, "replace");
+        await ProcessNextAsync(factory);
+        var first = await ArchiveAsync(factory, user.PublicId);
+        await ImportedAsync(client, fixture, "replace");
+        await ProcessNextAsync(factory);
+        var second = await ArchiveAsync(factory, user.PublicId);
+
+        Assert.Empty(ArchiveComparer.Compare(first, second));
+        var differences = ArchiveComparer.Compare(fixture, second);
+        Assert.True(differences.Count == 0, string.Join(Environment.NewLine, differences));
+        Assert.Equal(3, storage.Keys("attachments/").Length);
     }
 
     // Room for the multipart framing, so a body of this many extra bytes is over the limit however it is framed.
@@ -434,10 +587,13 @@ public sealed class DataImportEndpointsTests : IAsyncLifetime
     /// <summary>What an instance starting does: requeue every job left pending or running, then run them.</summary>
     private static async Task RecoverAndProcessAsync(WebApplicationFactory<Program> factory)
     {
-        IReadOnlyList<BackgroundJob> jobs;
+        IReadOnlyList<Guid> jobs;
         await using (var scope = factory.Services.CreateAsyncScope())
         {
-            jobs = await scope.ServiceProvider.GetRequiredService<IBackgroundJobStore>().RecoverAsync(CancellationToken.None);
+            jobs = await new BackgroundJobRecovery(
+                    scope.ServiceProvider.GetRequiredService<IBackgroundJobStore>(),
+                    scope.ServiceProvider.GetServices<IBackgroundJobReconciliation>())
+                .RecoverAsync(CancellationToken.None);
         }
 
         Assert.NotEmpty(jobs);
@@ -445,9 +601,24 @@ public sealed class DataImportEndpointsTests : IAsyncLifetime
         {
             await using var scope = factory.Services.CreateAsyncScope();
             await scope.ServiceProvider.GetRequiredService<BackgroundJobProcessor>()
-                .ProcessAsync(job.Id, CancellationToken.None);
+                .ProcessAsync(job, CancellationToken.None);
         }
     }
+
+    private async Task<byte[]> ArchiveAsync(WebApplicationFactory<Program> factory, Guid userPublicId)
+    {
+        await using var scope = factory.Services.CreateAsyncScope();
+        var now = DateTimeOffset.UtcNow;
+        var result = await scope.ServiceProvider.GetRequiredService<IPersonalDataArchiveBuilder>()
+            .BuildAsync(userPublicId, now, now.AddHours(24), CancellationToken.None);
+        Assert.Equal(PersonalDataArchiveOutcome.Built, result.Outcome);
+
+        return result.Archive!.Content;
+    }
+
+    // The fixture's identifiers (ArchiveFixtureSeed.Id in Data.Tests): kind and position, zero-padded.
+    private static Guid FixtureId(int kind, int position) =>
+        new($"{kind:00000000}-0000-4000-8000-{position:000000000000}");
 
     private static async Task<ProcessOutput> RunJobAsync(WebApplicationFactory<Program> factory, Guid importId)
     {
@@ -617,6 +788,8 @@ public sealed class DataImportEndpointsTests : IAsyncLifetime
         private readonly ConcurrentDictionary<string, byte[]> values = new(StringComparer.Ordinal);
 
         public bool Contains(string key) => values.ContainsKey(key);
+
+        public string Text(string key) => Encoding.UTF8.GetString(values[key]);
 
         public string[] Keys(string prefix) =>
             values.Keys.Where(key => key.StartsWith(prefix, StringComparison.Ordinal)).ToArray();

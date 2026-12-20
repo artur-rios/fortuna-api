@@ -1074,6 +1074,10 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                         .HasColumnType("TEXT")
                         .HasColumnName("background_job_id");
 
+                    b.Property<bool>("Billed")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("billed");
+
                     b.Property<string>("CountsJson")
                         .HasColumnType("TEXT")
                         .HasColumnName("counts_json");

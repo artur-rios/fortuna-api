@@ -1,5 +1,4 @@
 using ArturRios.Fortuna.Data.Configuration;
-using ArturRios.Fortuna.Domain.Exports;
 using ArturRios.Fortuna.Domain.Users;
 using Microsoft.EntityFrameworkCore;
 
@@ -17,7 +16,7 @@ internal sealed record UserOwnedRecords(
     string[] AttachmentKeys,
     int ExportCount,
     int DataImportCount,
-    Guid? KeptImportId,
+    bool KeepImports,
     string[] ObjectKeys);
 
 /// <summary>
@@ -30,15 +29,15 @@ internal sealed record UserOwnedRecords(
 internal static class UserRecordsDeletion
 {
     /// <summary>
-    ///     Reads the keys of what the user owns. <paramref name="keptImportId" /> names the archive import that is
-    ///     running the deletion (replace mode): its job record, its background job and its uploaded archive stay. Erasure
-    ///     and the purge keep none.
+    ///     Reads the keys of what the user owns. With <paramref name="keepImports" /> (a replace-mode archive import)
+    ///     the user's archive imports stay, with their background jobs and uploaded archives: they are job state, not
+    ///     records, and one of them is running the deletion. Erasure and the purge keep none.
     /// </summary>
     public static async Task<UserOwnedRecords> CollectAsync(
         AppDbContext context,
         UserProfile user,
         CancellationToken cancellationToken,
-        Guid? keptImportId = null)
+        bool keepImports = false)
     {
         var accountIds = await context.FinancialAccounts
             .Where(item => item.UserId == user.Id)
@@ -64,9 +63,11 @@ internal static class UserRecordsDeletion
             .Where(item => item.UserId == user.Id)
             .Select(item => new { item.BackgroundJobId, item.StorageKey })
             .ToArrayAsync(cancellationToken);
-        var dataImports = await DataImportsOf(context, user.Id, keptImportId)
-            .Select(item => new { item.BackgroundJobId, item.StorageKey })
-            .ToArrayAsync(cancellationToken);
+        var dataImports = keepImports
+            ? []
+            : await context.DataImports.Where(item => item.UserId == user.Id)
+                .Select(item => new { item.BackgroundJobId, item.StorageKey })
+                .ToArrayAsync(cancellationToken);
         var importJobIds = importJobs.Select(item => item.Id).ToArray();
         var importJobPublicIds = importJobs.Select(item => item.PublicId).ToArray();
         var exportJobIds = exports.Select(item => item.BackgroundJobId)
@@ -119,7 +120,7 @@ internal static class UserRecordsDeletion
             attachmentKeys,
             exports.Length,
             dataImports.Length,
-            keptImportId,
+            keepImports,
             objectKeys);
     }
 
@@ -192,7 +193,10 @@ internal static class UserRecordsDeletion
         await context.DataExports
             .Where(item => item.UserId == userId)
             .ExecuteDeleteAsync(cancellationToken);
-        await DataImportsOf(context, userId, records.KeptImportId).ExecuteDeleteAsync(cancellationToken);
+        if (!records.KeepImports)
+        {
+            await context.DataImports.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
+        }
         await context.BackgroundJobs
             .Where(item => backgroundJobIds.Contains(item.Id))
             .ExecuteDeleteAsync(cancellationToken);
@@ -211,9 +215,4 @@ internal static class UserRecordsDeletion
         await context.ProcessingConsents.Where(item => item.UserId == userId)
             .ExecuteDeleteAsync(cancellationToken);
     }
-
-    private static IQueryable<DataImport> DataImportsOf(AppDbContext context, long userId, Guid? keptImportId) =>
-        keptImportId is { } kept
-            ? context.DataImports.Where(item => item.UserId == userId && item.PublicId != kept)
-            : context.DataImports.Where(item => item.UserId == userId);
 }

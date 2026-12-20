@@ -1,6 +1,5 @@
 using System.Data.Common;
 using System.Text.Json;
-using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Exports;
@@ -54,10 +53,12 @@ public sealed class PersonalDataImportJobHandler(
             case DataImportClaimOutcome.NotFound:
                 return ProcessOutput.New.WithError(ArchiveImportMessages.NotFound);
             case DataImportClaimOutcome.Busy:
-                // Another run holds the import and records its outcome; this one must not touch it.
+                // Another run holds the import and records its outcome; this one must not touch it. The shared
+                // background job ends failed, not done: if the holder dies before recording the outcome, start-up
+                // reconciliation reopens it (IBackgroundJobReconciliation).
                 logger.LogInformation("Archive import {ImportId} is being restored by another run", job.ImportId);
 
-                return ProcessOutput.New;
+                return ProcessOutput.New.WithError(ArchiveImportMessages.ImportBusy);
             case DataImportClaimOutcome.Finished:
                 // A run that finished may have stopped before it deleted the upload.
                 if (claim.StorageKey is not null)
@@ -73,7 +74,7 @@ public sealed class PersonalDataImportJobHandler(
         try
         {
             outcome = work.Attempt > MaximumClaims
-                ? ImportOutcome.Failed(ArchiveImportMessages.ImportInterrupted)
+                ? await InterruptedAsync(work, cancellationToken)
                 : await RunAsync(work, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -91,6 +92,15 @@ public sealed class PersonalDataImportJobHandler(
 
         return await RecordAsync(work, outcome);
     }
+
+    /// <summary>
+    ///     An import claimed more often than <see cref="MaximumClaims" /> is not restored again, but the last run may
+    ///     have committed before it stopped: its commit marker completes the import instead of failing it.
+    /// </summary>
+    private async Task<ImportOutcome> InterruptedAsync(DataImportWorkItem work, CancellationToken cancellationToken) =>
+        await imports.IsRestoredAsync(work.ImportId, cancellationToken)
+            ? ImportOutcome.Completed(null)
+            : ImportOutcome.Failed(ArchiveImportMessages.ImportInterrupted);
 
     private async Task<ImportOutcome> RunAsync(DataImportWorkItem work, CancellationToken cancellationToken)
     {
@@ -148,18 +158,26 @@ public sealed class PersonalDataImportJobHandler(
     }
 
     /// <summary>
-    ///     FR-BL-14 with payments on: the archive's attachments, plus in <c>empty</c> mode what the account stores, must fit
-    ///     the plan's allowance. The archive's records are read for their sizes here, since the sizes its ZIP entries
-    ///     declare (checked at the request) may understate them; the restore then checks each record against its file.
-    ///     A job carries no role, so only a live subscription sets an allowance, as for a queued synchronization.
+    ///     FR-BL-14, under the request's own rule (<see cref="ArchiveImportQuota" />): the archive's attachments, plus in
+    ///     <c>empty</c> mode what the account stores, must fit the plan's allowance. The archive's records are read for
+    ///     their sizes here, since the sizes its ZIP entries declare (checked at the request) may understate them; the
+    ///     restore then checks each record against its file.
     /// </summary>
     private async Task<bool?> PassesQuotaAsync(
         DataImportWorkItem work,
         Stream archive,
         CancellationToken cancellationToken)
     {
-        if (!billing.PaymentsEnabled ||
-            await subscriptions.FindByUserAsync(work.UserId, cancellationToken) is not { IsLive: true } subscription)
+        if (!billing.PaymentsEnabled || !work.Billed)
+        {
+            return null;
+        }
+
+        var allowance = ArchiveImportQuota.Allowance(
+            billing,
+            work.Billed,
+            await subscriptions.FindByUserAsync(work.UserId, cancellationToken));
+        if (allowance is null)
         {
             return null;
         }
@@ -177,7 +195,7 @@ public sealed class PersonalDataImportJobHandler(
             ? (await subscriptions.UsageAsync(work.UserId, cancellationToken)).AttachmentBytes
             : 0;
 
-        return archived <= PlanCatalog.AttachmentBytes(subscription.Plan) - stored;
+        return archived <= allowance.Value - stored;
     }
 
     private async Task<ProcessOutput> RecordAsync(DataImportWorkItem work, ImportOutcome outcome)

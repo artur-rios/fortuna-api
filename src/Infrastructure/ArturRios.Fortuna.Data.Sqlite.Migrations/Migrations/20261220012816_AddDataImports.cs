@@ -21,6 +21,7 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                     user_id = table.Column<long>(type: "INTEGER", nullable: false),
                     background_job_id = table.Column<Guid>(type: "TEXT", nullable: false),
                     mode = table.Column<short>(type: "INTEGER", nullable: false),
+                    billed = table.Column<bool>(type: "INTEGER", nullable: false),
                     status = table.Column<short>(type: "INTEGER", nullable: false),
                     storage_key = table.Column<string>(type: "TEXT", maxLength: 500, nullable: false),
                     counts_json = table.Column<string>(type: "TEXT", nullable: true),

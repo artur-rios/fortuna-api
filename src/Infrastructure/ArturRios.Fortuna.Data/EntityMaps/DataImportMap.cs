@@ -24,6 +24,7 @@ public sealed class DataImportMap : IEntityTypeConfiguration<DataImport>
         builder.Property(import => import.CountsJson).HasColumnType("jsonb");
         builder.Property(import => import.Reason).HasMaxLength(1000);
         builder.Property(import => import.Attempts).IsRequired();
+        builder.Property(import => import.Billed).IsRequired();
         builder.Property(import => import.CreatedAt).IsRequired();
         builder.Property(import => import.UpdatedAt).IsRequired();
         builder.Property(import => import.ExpiresAt);

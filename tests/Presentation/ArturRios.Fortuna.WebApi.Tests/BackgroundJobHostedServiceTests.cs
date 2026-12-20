@@ -58,13 +58,34 @@ public sealed class BackgroundJobHostedServiceTests
         Assert.Equal(BackgroundJobState.Succeeded, job.State);
     }
 
+    [UnitFact]
+    public async Task GivenReconciliationReopensAJob_WhenServiceStarts_ThenTheJobIsQueuedAndProcessed()
+    {
+        var job = BackgroundJob.Create("probe", "{}", "probe-3", null, DateTimeOffset.UtcNow);
+        var store = new FlakyStore(job, failures: 0);
+        var handler = new RecordingHandler();
+        using var service = Service(new BackgroundJobQueue(4), store, handler, new FixedReconciliation([job.Id]));
+
+        await service.StartAsync(CancellationToken.None);
+        await handler.Executed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await service.StopAsync(CancellationToken.None);
+
+        Assert.Equal(BackgroundJobState.Succeeded, job.State);
+    }
+
     private static BackgroundJobHostedService Service(
         IBackgroundJobQueue queue,
         IBackgroundJobStore store,
-        IBackgroundJobHandler handler)
+        IBackgroundJobHandler handler,
+        IBackgroundJobReconciliation? reconciliation = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
+        if (reconciliation is not null)
+        {
+            services.AddSingleton(reconciliation);
+        }
+
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton(store);
         services.AddSingleton(handler);
@@ -76,6 +97,12 @@ public sealed class BackgroundJobHostedServiceTests
             provider.GetRequiredService<IServiceScopeFactory>(),
             TimeProvider.System,
             NullLogger<BackgroundJobHostedService>.Instance);
+    }
+
+    private sealed class FixedReconciliation(IReadOnlyList<Guid> jobIds) : IBackgroundJobReconciliation
+    {
+        public Task<IReadOnlyList<Guid>> ReconcileAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(jobIds);
     }
 
     private sealed class RecordingHandler : IBackgroundJobHandler

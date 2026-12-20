@@ -107,6 +107,39 @@ public sealed class BackgroundJobTests
         Assert.Throws<InvalidOperationException>(job.Retry);
     }
 
+    [UnitTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GivenFinishedJobWhoseWorkIsNotDone_WhenReopened_ThenItReturnsToPending(bool succeeded)
+    {
+        var now = new DateTimeOffset(2026, 12, 20, 12, 0, 0, TimeSpan.Zero);
+        var job = BackgroundJob.Create("personal-data-import", "{}", "import-1", null, now);
+        job.Start(now);
+        if (succeeded)
+        {
+            job.Succeed(now);
+        }
+        else
+        {
+            job.Fail("busy", now);
+        }
+
+        job.Reopen();
+
+        Assert.Equal(BackgroundJobState.Pending, job.State);
+        Assert.Null(job.StartedAt);
+        Assert.Null(job.CompletedAt);
+        Assert.Null(job.FailureReason);
+    }
+
+    [UnitFact]
+    public void GivenPendingJob_WhenReopened_ThenInvalidOperationExceptionIsThrown()
+    {
+        var job = BackgroundJob.Create("personal-data-import", "{}", "import-2", null, DateTimeOffset.UtcNow);
+
+        Assert.Throws<InvalidOperationException>(job.Reopen);
+    }
+
     [UnitFact]
     public void GivenPendingJob_WhenSucceededWithoutStarting_ThenInvalidOperationExceptionIsThrown()
     {

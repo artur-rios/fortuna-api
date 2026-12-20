@@ -577,7 +577,7 @@ public sealed partial class EfPersonalDataArchiveRestorer(
 
             if (mode == ArchiveImportMode.Replace)
             {
-                replacedObjects = await PurgeAsync(user, importId, cancellationToken);
+                replacedObjects = await PurgeAsync(user, cancellationToken);
                 user = await context.UserProfiles.SingleAsync(item => item.Id == userId, cancellationToken);
             }
 
@@ -892,13 +892,13 @@ public sealed partial class EfPersonalDataArchiveRestorer(
         await context.ImportJobs.AnyAsync(item => item.UserId == userId, cancellationToken);
 
     // Replace mode removes what the deletion of an ended subscription's data removes, inside this transaction;
-    // the removed records' stored objects are deleted once it commits. The import running now is the one thing
-    // kept: its job record, its background job and its uploaded archive.
-    private async Task<string[]> PurgeAsync(UserProfile user, Guid importId, CancellationToken cancellationToken)
+    // the removed records' stored objects are deleted once it commits. The user's archive imports stay, with their
+    // background jobs and uploads: they are job state, not records, and one of them is running this restore.
+    private async Task<string[]> PurgeAsync(UserProfile user, CancellationToken cancellationToken)
     {
         await EfBillingConnectionStore.RevokeLiveConnectionsAsync(context, user.Id, time.GetUtcNow(), cancellationToken);
         await context.SaveChangesAsync(cancellationToken);
-        var records = await UserRecordsDeletion.CollectAsync(context, user, cancellationToken, keptImportId: importId);
+        var records = await UserRecordsDeletion.CollectAsync(context, user, cancellationToken, keepImports: true);
         await UserRecordsDeletion.DeleteRecordsAsync(context, records, cancellationToken);
 
         // Bulk deletes bypassed the change tracker: what it still holds of the deleted rows is stale.

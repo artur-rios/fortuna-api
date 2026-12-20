@@ -1112,6 +1112,10 @@ namespace ArturRios.Fortuna.Data.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("background_job_id");
 
+                    b.Property<bool>("Billed")
+                        .HasColumnType("boolean")
+                        .HasColumnName("billed");
+
                     b.Property<string>("CountsJson")
                         .HasColumnType("jsonb")
                         .HasColumnName("counts_json");

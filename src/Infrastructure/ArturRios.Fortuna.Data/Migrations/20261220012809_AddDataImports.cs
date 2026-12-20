@@ -23,6 +23,7 @@ namespace ArturRios.Fortuna.Data.Migrations
                     user_id = table.Column<long>(type: "bigint", nullable: false),
                     background_job_id = table.Column<Guid>(type: "uuid", nullable: false),
                     mode = table.Column<short>(type: "smallint", nullable: false),
+                    billed = table.Column<bool>(type: "boolean", nullable: false),
                     status = table.Column<short>(type: "smallint", nullable: false),
                     storage_key = table.Column<string>(type: "character varying(500)", maxLength: 500, nullable: false),
                     counts_json = table.Column<string>(type: "jsonb", nullable: true),

@@ -35,6 +35,7 @@ public sealed class DataImport
         Guid publicId,
         DataImportMode mode,
         string storageKey,
+        bool billed,
         DateTimeOffset createdAt)
     {
         User = user ?? throw new ArgumentNullException(nameof(user));
@@ -52,6 +53,7 @@ public sealed class DataImport
         UserId = user.Id;
         Mode = mode;
         StorageKey = BoundedText.Required(storageKey, 500, nameof(storageKey));
+        Billed = billed;
         Status = DataImportStatus.Pending;
         CreatedAt = createdAt;
         UpdatedAt = createdAt;
@@ -64,6 +66,13 @@ public sealed class DataImport
     public Guid? BackgroundJobId { get; private set; }
     public BackgroundJob? BackgroundJob { get; private set; }
     public DataImportMode Mode { get; private set; }
+
+    /// <summary>
+    ///     Whether the request came from a user the billing gates apply to (a Heimdall user, not the local account or
+    ///     an administrator): with payments on, the plan's attachment allowance then applies to the job as it did to
+    ///     the request (FR-BL-14).
+    /// </summary>
+    public bool Billed { get; private set; }
     public DataImportStatus Status { get; private set; }
 
     /// <summary>Where the uploaded archive waits for the job; it is deleted once the job has finished.</summary>
@@ -103,9 +112,17 @@ public sealed class DataImport
         BackgroundJobId = job.Id;
     }
 
+    /// <summary>
+    ///     A run claims the import: a pending one starts, and a running one whose run stopped (the process died) is
+    ///     claimed again. Each claim is counted, so an import the process keeps stopping on can be failed.
+    /// </summary>
     public void Start(DateTimeOffset startedAt)
     {
-        JobLifecycle.EnsureCanStart(Phase, "import");
+        if (Status is not (DataImportStatus.Pending or DataImportStatus.Running))
+        {
+            throw new InvalidOperationException("Only an unfinished import can be claimed.");
+        }
+
         Status = DataImportStatus.Running;
         Attempts++;
         UpdatedAt = startedAt;

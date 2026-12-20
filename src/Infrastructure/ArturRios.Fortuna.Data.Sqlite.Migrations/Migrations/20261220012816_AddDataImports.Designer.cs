@@ -11,7 +11,7 @@ using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
 {
     [DbContext(typeof(AppDbContext))]
-    [Migration("20261220005713_AddDataImports")]
+    [Migration("20261220012816_AddDataImports")]
     partial class AddDataImports
     {
         /// <inheritdoc />
@@ -1076,6 +1076,10 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                     b.Property<Guid>("BackgroundJobId")
                         .HasColumnType("TEXT")
                         .HasColumnName("background_job_id");
+
+                    b.Property<bool>("Billed")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("billed");
 
                     b.Property<string>("CountsJson")
                         .HasColumnType("TEXT")

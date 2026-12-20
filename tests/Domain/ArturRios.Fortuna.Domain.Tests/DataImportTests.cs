@@ -17,9 +17,10 @@ public sealed class DataImportTests
         var user = User();
         var id = Guid.NewGuid();
 
-        var import = new DataImport(user, id, DataImportMode.Replace, "imports/archives/a/b.zip", Now);
+        var import = new DataImport(user, id, DataImportMode.Replace, "imports/archives/a/b.zip", true, Now);
 
         Assert.Equal(id, import.PublicId);
+        Assert.True(import.Billed);
         Assert.Equal(DataImportStatus.Pending, import.Status);
         Assert.Equal(DataImportMode.Replace, import.Mode);
         Assert.Equal(0, import.Attempts);
@@ -39,6 +40,29 @@ public sealed class DataImportTests
         Assert.Equal(1, import.Attempts);
         Assert.Equal("{\"tags\":2}", import.CountsJson);
         Assert.Equal(Now.AddMinutes(2).Add(Retention), import.ExpiresAt);
+    }
+
+    [UnitFact]
+    public void GivenRunningImportWhoseRunStopped_WhenStartedAgain_ThenItStaysRunningAndCountsTheClaim()
+    {
+        var import = Import();
+        import.Start(Now);
+
+        import.Start(Now.AddMinutes(5));
+
+        Assert.Equal(DataImportStatus.Running, import.Status);
+        Assert.Equal(2, import.Attempts);
+        Assert.Equal(Now.AddMinutes(5), import.UpdatedAt);
+    }
+
+    [UnitFact]
+    public void GivenFinishedImport_WhenStartedAgain_ThenItIsRejected()
+    {
+        var import = Import();
+        import.Start(Now);
+        import.Fail("refused", Now, Retention);
+
+        Assert.Throws<InvalidOperationException>(() => import.Start(Now));
     }
 
     [UnitFact]
@@ -66,11 +90,11 @@ public sealed class DataImportTests
     public void GivenEmptyIdentifier_WhenImportCreated_ThenItIsRejected()
     {
         Assert.Throws<ArgumentException>(() =>
-            new DataImport(User(), Guid.Empty, DataImportMode.Empty, "imports/archives/a/b.zip", Now));
+            new DataImport(User(), Guid.Empty, DataImportMode.Empty, "imports/archives/a/b.zip", false, Now));
     }
 
     private static DataImport Import() =>
-        new(User(), Guid.NewGuid(), DataImportMode.Empty, "imports/archives/a/b.zip", Now);
+        new(User(), Guid.NewGuid(), DataImportMode.Empty, "imports/archives/a/b.zip", false, Now);
 
     private static UserProfile User() =>
         new(Guid.NewGuid(), "Importing Owner", new Currency("BRL", "Brazilian Real", 2), Now.AddDays(-1));

@@ -12,7 +12,7 @@ using Npgsql.EntityFrameworkCore.PostgreSQL.Metadata;
 namespace ArturRios.Fortuna.Data.Migrations
 {
     [DbContext(typeof(AppDbContext))]
-    [Migration("20261220005706_AddDataImports")]
+    [Migration("20261220012809_AddDataImports")]
     partial class AddDataImports
     {
         /// <inheritdoc />
@@ -1114,6 +1114,10 @@ namespace ArturRios.Fortuna.Data.Migrations
                     b.Property<Guid>("BackgroundJobId")
                         .HasColumnType("uuid")
                         .HasColumnName("background_job_id");
+
+                    b.Property<bool>("Billed")
+                        .HasColumnType("boolean")
+                        .HasColumnName("billed");
 
                     b.Property<string>("CountsJson")
                         .HasColumnType("jsonb")

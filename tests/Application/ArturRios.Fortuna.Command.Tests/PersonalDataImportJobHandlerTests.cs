@@ -81,14 +81,17 @@ public sealed class PersonalDataImportJobHandlerTests
     }
 
     [UnitFact]
-    public async Task GivenImportClaimedByAnotherRun_WhenJobRuns_ThenNothingIsRestoredOrRecorded()
+    public async Task GivenImportClaimedByAnotherRun_WhenJobRuns_ThenItFailsBusyWithoutTouchingTheImport()
     {
+        // The shared background job must not read as done: the run did not do the work. Start-up reconciliation
+        // reopens it if the holder dies before it records the import's outcome.
         var world = new World();
         world.Imports.Claim = () => new DataImportClaim(DataImportClaimOutcome.Busy);
 
         var output = await world.RunAsync();
 
-        Assert.True(output.Success);
+        Assert.False(output.Success);
+        Assert.Equal([ArchiveImportMessages.ImportBusy], output.Errors);
         Assert.Equal(0, world.Restorer.Calls);
         Assert.False(world.Imports.CompletedCalled);
         Assert.Null(world.Imports.FailedReason);
@@ -119,6 +122,46 @@ public sealed class PersonalDataImportJobHandlerTests
         Assert.Equal(0, world.Restorer.Calls);
         Assert.Equal(ArchiveImportMessages.ImportInterrupted, world.Imports.FailedReason);
         Assert.False(world.Storage.Contains(Key));
+    }
+
+    [UnitFact]
+    public async Task GivenInterruptedTooOftenAfterItsRestoreCommitted_WhenClaimedAgain_ThenCompletedWithoutRestoring()
+    {
+        var world = new World { Attempt = PersonalDataImportJobHandler.MaximumClaims + 1 };
+        world.Imports.Restored = true;
+
+        var output = await world.RunAsync();
+
+        Assert.True(output.Success, string.Join(" ", output.Errors));
+        Assert.Equal(0, world.Restorer.Calls);
+        Assert.True(world.Imports.CompletedCalled);
+        Assert.Null(world.Imports.Completed);
+        Assert.Null(world.Imports.FailedReason);
+        Assert.False(world.Storage.Contains(Key));
+    }
+
+    [UnitFact]
+    public async Task GivenImportRequestedByAnUnbilledActor_WhenJobRunsWithPaymentsOn_ThenNoQuotaApplies()
+    {
+        var world = new World { PaymentsEnabled = true, Billed = false };
+        world.Inspector.Recorded = 5 * Gibibyte;
+
+        var output = await world.RunAsync();
+
+        Assert.True(output.Success, string.Join(" ", output.Errors));
+        Assert.Equal(1, world.Restorer.Calls);
+    }
+
+    [UnitFact]
+    public async Task GivenSubscriptionThatDoesNotAdmitTheServer_WhenJobRunsWithPaymentsOn_ThenNoAllowanceApplies()
+    {
+        var world = new World { PaymentsEnabled = true, Granted = false };
+        world.Inspector.Recorded = 5 * Gibibyte;
+
+        var output = await world.RunAsync();
+
+        Assert.True(output.Success, string.Join(" ", output.Errors));
+        Assert.Equal(1, world.Restorer.Calls);
     }
 
     [UnitTheory]
@@ -202,6 +245,8 @@ public sealed class PersonalDataImportJobHandlerTests
         public int Attempt { get; init; } = 1;
         public bool PaymentsEnabled { get; init; }
         public long StoredBytes { get; init; }
+        public bool Billed { get; init; } = true;
+        public bool Granted { get; init; } = true;
 
         public World() => Storage.Put(Key, [80, 75, 5, 6]);
 
@@ -209,9 +254,13 @@ public sealed class PersonalDataImportJobHandlerTests
         {
             Imports.Claim ??= () => new DataImportClaim(
                 DataImportClaimOutcome.Claimed,
-                new DataImportWorkItem(ImportId, UserId, Guid.NewGuid(), Mode, Key, Attempt));
+                new DataImportWorkItem(ImportId, UserId, Guid.NewGuid(), Mode, Key, Attempt, Billed));
             var subscription = Subscription.ForUser(UserId);
-            subscription.Grant(Plan.Sync, null, Now.AddDays(-1));
+            if (Granted)
+            {
+                subscription.Grant(Plan.Sync, null, Now.AddDays(-1));
+            }
+
             var handler = new PersonalDataImportJobHandler(
                 Imports,
                 Restorer,
@@ -235,6 +284,10 @@ public sealed class PersonalDataImportJobHandlerTests
         public bool CompletedCalled { get; private set; }
         public IReadOnlyDictionary<string, int>? Completed { get; private set; }
         public string? FailedReason { get; private set; }
+        public bool Restored { get; set; }
+
+        public Task<bool> IsRestoredAsync(Guid importId, CancellationToken cancellationToken) =>
+            Task.FromResult(Restored);
 
         public Task<DataImportClaim> ClaimAsync(Guid importId, DateTimeOffset now, CancellationToken cancellationToken) =>
             Task.FromResult(Claim!());

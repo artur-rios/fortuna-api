@@ -17,7 +17,7 @@ namespace ArturRios.Fortuna.Data.Exports;
 ///     session ends, a crash included; on SQLite, which one process owns, with an in-process lock. Under the lock the
 ///     import moves to Running with a guarded update, committed at once, that counts the claim.
 /// </summary>
-public sealed class EfDataImportStore(AppDbContext context) : IDataImportStore
+public sealed class EfDataImportStore(AppDbContext context) : IDataImportStore, IBackgroundJobReconciliation
 {
     // The advisory-lock namespace of archive imports ("IMPO"), joined with the import's key.
     private const long ImportLockNamespace = 0x494D504F_00000000;
@@ -48,7 +48,13 @@ public sealed class EfDataImportStore(AppDbContext context) : IDataImportStore
         CancellationToken cancellationToken)
     {
         var user = await context.UserProfiles.SingleAsync(item => item.Id == request.UserId, cancellationToken);
-        var import = new DataImport(user, request.ImportId, request.Mode, request.StorageKey, request.RequestedAt);
+        var import = new DataImport(
+            user,
+            request.ImportId,
+            request.Mode,
+            request.StorageKey,
+            request.Billed,
+            request.RequestedAt);
         var backgroundJob = BackgroundJob.Create(
             PersonalDataImportJob.Type,
             JsonSerializer.Serialize(new PersonalDataImportJobPayload(import.PublicId), JsonOptions),
@@ -113,7 +119,8 @@ public sealed class EfDataImportStore(AppDbContext context) : IDataImportStore
                 current.UserPublicId,
                 current.Mode == DataImportMode.Replace ? ArchiveImportMode.Replace : ArchiveImportMode.Empty,
                 current.StorageKey,
-                current.Attempts);
+                current.Attempts,
+                current.Billed);
 
             return new DataImportClaim(DataImportClaimOutcome.Claimed, work, hold: hold);
         }
@@ -122,6 +129,33 @@ public sealed class EfDataImportStore(AppDbContext context) : IDataImportStore
             await hold.DisposeAsync();
             throw;
         }
+    }
+
+    public Task<bool> IsRestoredAsync(Guid importId, CancellationToken cancellationToken) =>
+        context.AuditEntries.AnyAsync(
+            item => item.Operation == EfPersonalDataArchiveRestorer.AuditOperation && item.EntityPublicId == importId,
+            cancellationToken);
+
+    /// <summary>
+    ///     Start-up reconciliation: an import still pending or running whose background job has finished was left by a
+    ///     run that found it held by another, whose holder then stopped (or by a holder's requeue after another
+    ///     instance had already started). Its job is reopened, to be queued with the recovered ones.
+    /// </summary>
+    public async Task<IReadOnlyList<Guid>> ReconcileAsync(CancellationToken cancellationToken)
+    {
+        var jobs = await context.DataImports
+            .Where(item => item.Status == DataImportStatus.Pending || item.Status == DataImportStatus.Running)
+            .Select(item => item.BackgroundJob!)
+            .Where(job => job.State == BackgroundJobState.Succeeded || job.State == BackgroundJobState.Failed)
+            .ToListAsync(cancellationToken);
+        foreach (var job in jobs)
+        {
+            job.Reopen();
+        }
+
+        await context.SaveChangesAsync(cancellationToken);
+
+        return jobs.Select(job => job.Id).ToArray();
     }
 
     public async Task<JobTransitionOutcome> CompleteAsync(
@@ -229,7 +263,8 @@ public sealed class EfDataImportStore(AppDbContext context) : IDataImportStore
                 item.Mode,
                 item.Status,
                 item.StorageKey,
-                item.Attempts))
+                item.Attempts,
+                item.Billed))
             .SingleOrDefaultAsync(cancellationToken);
 
     private async Task<IAsyncDisposable?> TryHoldAsync(long key, Guid importId, CancellationToken cancellationToken)
@@ -260,7 +295,8 @@ public sealed class EfDataImportStore(AppDbContext context) : IDataImportStore
         DataImportMode Mode,
         DataImportStatus Status,
         string StorageKey,
-        int Attempts);
+        int Attempts,
+        bool Billed);
 
     private sealed class LocalHold(string key) : IAsyncDisposable
     {
