@@ -63,7 +63,7 @@ pub const FORTUNA_STATUS_UNAUTHORIZED: c_int = 401;
 pub const FORTUNA_STATUS_NOT_FOUND: c_int = 404;
 /// Initialization was requested while the core was already initialized.
 pub const FORTUNA_STATUS_CONFLICT: c_int = 409;
-/// The upload is larger than the core accepts (a personal-data archive over 512 MiB).
+/// The upload is larger than the core accepts (a personal-data archive over this build's limit).
 pub const FORTUNA_STATUS_PAYLOAD_TOO_LARGE: c_int = 413;
 /// Persistence or another unexpected native-core operation failed.
 pub const FORTUNA_STATUS_INTERNAL_ERROR: c_int = 500;

@@ -49,7 +49,7 @@
 #define FORTUNA_STATUS_CONFLICT 409
 
 /**
- * The upload is larger than the core accepts (a personal-data archive over 512 MiB).
+ * The upload is larger than the core accepts (a personal-data archive over this build's limit).
  */
 #define FORTUNA_STATUS_PAYLOAD_TOO_LARGE 413
 

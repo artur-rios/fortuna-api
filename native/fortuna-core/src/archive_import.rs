@@ -4,12 +4,16 @@
 //! written yet. A refusal's reason names the part, record, field or file at fault, never a value
 //! the archive holds (`docs/archive-format.md`, "Rules a restore applies").
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rust_decimal::Decimal;
+use serde::de::{
+    DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 use zip::ZipArchive;
@@ -21,22 +25,52 @@ use crate::archive_format::{
 };
 use crate::operation::{currency_supported, decimal_number, value_decimal};
 
-/// The largest archive a native host imports (`docs/archive-format.md`, "Size"): the archive is
-/// held whole in memory while it is read.
+/// The largest archive a desktop host imports (`docs/archive-format.md`, "Size"): the archive
+/// is held whole in memory while it is read.
 pub(crate) const MAX_IMPORT_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
 
-/// The largest archive the web core imports. wasm32's linear memory is 4 GiB at most and never
-/// shrinks, and while an import is queued it holds the request text, its C copy, the decoded
-/// archive and the plan's attachment bytes at once: past this a large archive could trap the
-/// worker, which then stays crashed until the page reloads.
+/// The largest archive the web core and Android import. wasm32's linear memory is 4 GiB at most
+/// and never shrinks, and while an import is queued it holds the request text, its C copy, the
+/// decoded archive and the plan's attachment bytes at once: past this a large archive could
+/// trap the worker, which then stays crashed until the page reloads. A phone's low-memory
+/// killer stops an app long before that.
 pub(crate) const MAX_WEB_IMPORT_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
 
-/// The limit of this build's target.
-pub(crate) const IMPORT_ARCHIVE_LIMIT: usize = import_limit_for(cfg!(target_arch = "wasm32"));
+/// The most records an archive's restored parts may count, on every target: the API's
+/// `FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS` default. A part of empty objects compresses to almost
+/// nothing, so bytes alone do not bound what a restore holds.
+pub(crate) const MAX_IMPORT_RECORDS: u64 = 500_000;
 
-/// The archive size limit of the web core (`web`) or of a native host.
-pub(crate) const fn import_limit_for(web: bool) -> usize {
-    if web {
+/// The kind of host a build serves, which sets how much of an archive it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    Web,
+    Android,
+    Desktop,
+}
+
+impl Target {
+    /// This build's target.
+    pub(crate) const CURRENT: Self = if cfg!(target_arch = "wasm32") {
+        Self::Web
+    } else if cfg!(target_os = "android") {
+        Self::Android
+    } else {
+        Self::Desktop
+    };
+
+    /// Whether the target reads the smaller limits.
+    const fn small(self) -> bool {
+        matches!(self, Self::Web | Self::Android)
+    }
+}
+
+/// The limit of this build's target.
+pub(crate) const IMPORT_ARCHIVE_LIMIT: usize = import_limit_for(Target::CURRENT);
+
+/// The archive size limit of `target`.
+pub(crate) const fn import_limit_for(target: Target) -> usize {
+    if target.small() {
         MAX_WEB_IMPORT_ARCHIVE_BYTES
     } else {
         MAX_IMPORT_ARCHIVE_BYTES
@@ -72,28 +106,33 @@ pub(crate) struct ReadLimits {
     pub(crate) entries: u64,
     pub(crate) data_bytes: u64,
     pub(crate) total_bytes: u64,
+    /// The most records the restored parts may count, checked on the manifest's counts before
+    /// any part is parsed.
+    pub(crate) records: u64,
 }
 
 impl ReadLimits {
     /// The limits of this build's target.
-    pub(crate) const DEFAULT: Self = Self::for_target(cfg!(target_arch = "wasm32"));
+    pub(crate) const DEFAULT: Self = Self::for_target(Target::CURRENT);
 
-    /// The limits of the web core (`web`) or of a native host. What is inflated is held parsed,
-    /// about twice over, while the plan is built: the web core, whose archive is at most
-    /// [`MAX_WEB_IMPORT_ARCHIVE_BYTES`], reads a quarter of a native host's, so a small archive
-    /// that inflates far cannot trap its worker.
-    pub(crate) const fn for_target(web: bool) -> Self {
-        if web {
+    /// The limits of `target`. What is inflated is held parsed, about twice over, while the
+    /// plan is built: the web core and Android, whose archive is at most
+    /// [`MAX_WEB_IMPORT_ARCHIVE_BYTES`], read a quarter of a desktop host's, so a small archive
+    /// that inflates far cannot exhaust their memory.
+    pub(crate) const fn for_target(target: Target) -> Self {
+        if target.small() {
             Self {
                 entries: 100_000,
                 data_bytes: 128 * 1024 * 1024,
                 total_bytes: 256 * 1024 * 1024,
+                records: MAX_IMPORT_RECORDS,
             }
         } else {
             Self {
                 entries: 100_000,
                 data_bytes: 512 * 1024 * 1024,
                 total_bytes: 1024 * 1024 * 1024,
+                records: MAX_IMPORT_RECORDS,
             }
         }
     }
@@ -440,6 +479,17 @@ impl<'a> Archive<'a> {
                 return Err(data_exceeded(path, self.limits.data_bytes));
             }
         }
+        // Bytes alone do not bound what a restore holds: a part of empty objects compresses to
+        // almost nothing. The counts are checked before any part is parsed.
+        let records = parts
+            .values()
+            .fold(0_u64, |total, (_, count)| total.saturating_add(*count));
+        if records > self.limits.records {
+            return Err(format!(
+                "The archive's parts count more than {} records.",
+                self.limits.records
+            ));
+        }
         // Both sides write every part: a manifest that leaves one out is truncated, and in
         // replace mode the records it left out would be lost without a word.
         if let Some(part) = RESTORED_PARTS
@@ -488,15 +538,37 @@ impl<'a> Archive<'a> {
     }
 
     /// The records of the restored `part` at `path`: a document at schema version 1 holding
-    /// the number of records the manifest counts.
+    /// the number of records the manifest counts. The records are counted as they are parsed,
+    /// and the part is refused as soon as it holds one more than `count`.
     fn records(&mut self, part: &str, path: &str, count: u64) -> Result<Vec<Value>, String> {
         let unreadable = |why: &str| format!("The part {part} ({path}) cannot be read: {why}.");
-        let mut document = self.document(path, unreadable)?;
-        if document.get("schemaVersion").and_then(Value::as_i64) != Some(1) {
+        let bytes = self.entry(path, true)?;
+        let exceeded = Cell::new(false);
+        let mut reader = serde_json::Deserializer::from_slice(&bytes);
+        let parsed = PartSeed {
+            count,
+            exceeded: &exceeded,
+        }
+        .deserialize(&mut reader)
+        .and_then(|document| reader.end().map(|()| document));
+        let document = match parsed {
+            Ok(document) => document,
+            Err(_) if exceeded.get() => {
+                return Err(format!(
+                    "{part}: the manifest counts {count} records, but {path} holds more."
+                ));
+            }
+            Err(error) if error.classify() == serde_json::error::Category::Data => {
+                return Err(unreadable("not a JSON object"));
+            }
+            Err(_) => return Err(unreadable("it is not valid JSON")),
+        };
+        drop(bytes);
+        if document.fields.get("schemaVersion").and_then(Value::as_i64) != Some(1) {
             return Err(version_unsupported(path));
         }
-        refuse_unknown_fields(&document, path, &PART_FIELDS)?;
-        let Some(Value::Array(records)) = document.remove("records") else {
+        refuse_unknown_fields(&document.fields, path, &PART_FIELDS)?;
+        let Some(records) = document.records else {
             return Err(unreadable("it has no records list"));
         };
         if records.len() as u64 != count {
@@ -506,6 +578,119 @@ impl<'a> Archive<'a> {
             ));
         }
         Ok(records)
+    }
+}
+
+/// A part's document as it is parsed: its fields but `records`, and the records, if `records`
+/// is a list.
+struct PartDocument {
+    fields: Map<String, Value>,
+    records: Option<Vec<Value>>,
+}
+
+/// Parses a part's document, stopping as soon as its `records` hold more than `count`: a part
+/// of empty objects inflates to millions of records from a few kilobytes, and each one parsed
+/// is held. `exceeded` tells that stop from a malformed document.
+struct PartSeed<'a> {
+    count: u64,
+    exceeded: &'a Cell<bool>,
+}
+
+impl<'de> DeserializeSeed<'de> for PartSeed<'_> {
+    type Value = PartDocument;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PartSeed<'_> {
+    type Value = PartDocument;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut document = PartDocument {
+            fields: Map::new(),
+            records: None,
+        };
+        while let Some(name) = map.next_key::<String>()? {
+            if name == "records" {
+                document.records = map.next_value_seed(RecordsSeed {
+                    count: self.count,
+                    exceeded: self.exceeded,
+                })?;
+            } else {
+                let value = map.next_value::<Value>()?;
+                document.fields.insert(name, value);
+            }
+        }
+        Ok(document)
+    }
+}
+
+/// A part's `records`: the list, counted as it is parsed, or `None` when it is not a list.
+struct RecordsSeed<'a> {
+    count: u64,
+    exceeded: &'a Cell<bool>,
+}
+
+impl<'de> DeserializeSeed<'de> for RecordsSeed<'_> {
+    type Value = Option<Vec<Value>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RecordsSeed<'_> {
+    type Value = Option<Vec<Value>>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a list of records")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut records = Vec::new();
+        while let Some(record) = seq.next_element::<Value>()? {
+            if records.len() as u64 == self.count {
+                self.exceeded.set(true);
+                return Err(A::Error::custom("the part holds more records than counted"));
+            }
+            records.push(record);
+        }
+        Ok(Some(records))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
     }
 }
 
@@ -780,6 +965,15 @@ fn attach_files(
     for (index, (record, planned)) in attachments.iter_mut().enumerate() {
         let id = planned.body["id"].as_str().unwrap_or_default().to_owned();
         let label = archive_label(record, Some(index + 1));
+        // As the API: every attachment, a missing one too, has a positive size.
+        if !planned.body["sizeInBytes"]
+            .as_i64()
+            .is_some_and(|size| size > 0)
+        {
+            return Err(format!(
+                "attachments: the record {label} has an invalid sizeInBytes: a positive size is required."
+            ));
+        }
         let Some(path) = record["archivePath"].as_str() else {
             if manifest.missing.contains(&id) {
                 continue;
@@ -796,7 +990,7 @@ fn attach_files(
             .and_then(|(root, rest)| (root == "attachments").then_some(rest))
             .and_then(|rest| rest.split_once('/'))
             .is_some_and(|(owner, name)| {
-                owner.eq_ignore_ascii_case(&folder) && !name.is_empty() && !name.contains('/')
+                owner == folder && !name.is_empty() && !name.contains('/')
             });
         if !in_folder || !manifest.attachments.contains(path) {
             return Err(format!(
@@ -1086,33 +1280,41 @@ mod tests {
     }
 
     #[test]
-    fn given_each_target_when_the_import_limit_is_chosen_then_the_web_core_takes_128_mib() {
+    fn given_each_target_when_the_import_limit_is_chosen_then_the_web_core_and_android_take_128_mib()
+     {
+        use super::Target;
         // The web core holds the request, its decoded bytes and the plan in wasm32's 4 GiB
-        // linear memory at once; a native host keeps the format's 512 MiB.
-        assert_eq!(128 * 1024 * 1024, super::import_limit_for(true));
-        assert_eq!(512 * 1024 * 1024, super::import_limit_for(false));
+        // linear memory at once, and a phone's low-memory killer stops an app far sooner; a
+        // desktop host keeps the format's 512 MiB.
+        assert_eq!(128 * 1024 * 1024, super::import_limit_for(Target::Web));
+        assert_eq!(128 * 1024 * 1024, super::import_limit_for(Target::Android));
+        assert_eq!(512 * 1024 * 1024, super::import_limit_for(Target::Desktop));
         assert_eq!(
-            super::import_limit_for(cfg!(target_arch = "wasm32")),
+            super::import_limit_for(Target::CURRENT),
             super::IMPORT_ARCHIVE_LIMIT
         );
         assert_eq!(super::IMPORT_ARCHIVE_LIMIT, super::archive_limit());
     }
 
     #[test]
-    fn given_each_target_when_read_limits_are_chosen_then_the_web_core_inflates_a_quarter() {
-        // What an archive may inflate to is held parsed, roughly twice: the web core's 128 MiB
-        // archive may inflate to 128 MiB of data parts and 256 MiB in all.
-        let web = ReadLimits::for_target(true);
-        assert_eq!(
-            (100_000, 128 * 1024 * 1024, 256 * 1024 * 1024),
-            (web.entries, web.data_bytes, web.total_bytes)
-        );
-        let native = ReadLimits::for_target(false);
+    fn given_each_target_when_read_limits_are_chosen_then_the_web_core_and_android_inflate_a_quarter()
+     {
+        use super::Target;
+        // What an archive may inflate to is held parsed, roughly twice: a 128 MiB archive may
+        // inflate to 128 MiB of data parts and 256 MiB in all.
+        for small in [Target::Web, Target::Android] {
+            let limits = ReadLimits::for_target(small);
+            assert_eq!(
+                (100_000, 128 * 1024 * 1024, 256 * 1024 * 1024),
+                (limits.entries, limits.data_bytes, limits.total_bytes)
+            );
+        }
+        let desktop = ReadLimits::for_target(Target::Desktop);
         assert_eq!(
             (100_000, 512 * 1024 * 1024, 1024 * 1024 * 1024),
-            (native.entries, native.data_bytes, native.total_bytes)
+            (desktop.entries, desktop.data_bytes, desktop.total_bytes)
         );
-        let chosen = ReadLimits::for_target(cfg!(target_arch = "wasm32"));
+        let chosen = ReadLimits::for_target(Target::CURRENT);
         assert_eq!(
             (chosen.entries, chosen.data_bytes, chosen.total_bytes),
             (
@@ -1365,6 +1567,166 @@ mod tests {
 
         assert!(reason.contains("attachments"), "{reason}");
         assert!(reason.contains("missingAttachments"), "{reason}");
+    }
+
+    /// The fixture with the lease's file gone and its attachment listed as missing.
+    fn lease_missing(change: impl FnOnce(&mut Value)) -> Vec<u8> {
+        let mut entries = fixture();
+        let file = "attachments/00000019000040008000000000000003/lease.txt";
+        entries.remove(file);
+        let mut manifest = json_of(&entries, "manifest.json");
+        manifest["attachments"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|path| path != file);
+        manifest["missingAttachments"] = json!(["00000019-0000-4000-8000-000000000003"]);
+        entries.insert(
+            "manifest.json".to_owned(),
+            serde_json::to_vec(&manifest).unwrap(),
+        );
+        let mut attachments = json_of(&entries, "data/attachments.json");
+        attachments["records"][2]["archivePath"] = Value::Null;
+        change(&mut attachments["records"][2]);
+        entries.insert(
+            "data/attachments.json".to_owned(),
+            serde_json::to_vec(&attachments).unwrap(),
+        );
+        zip_of(&entries)
+    }
+
+    #[test]
+    fn given_an_attachment_in_a_folder_of_another_case_when_read_then_refused() {
+        // As the API compares `attachments/{publicId:N}/` ordinally: an id with letters, its
+        // folder upper-cased.
+        let mut entries = fixture();
+        let file = "attachments/00000019000040008000000000000003/lease.txt";
+        let renamed = "attachments/0000001900004000800000000000000C/lease.txt";
+        let bytes = entries.remove(file).unwrap();
+        entries.insert(renamed.to_owned(), bytes);
+        let mut manifest = json_of(&entries, "manifest.json");
+        for path in manifest["attachments"].as_array_mut().unwrap() {
+            if path == file {
+                *path = json!(renamed);
+            }
+        }
+        entries.insert(
+            "manifest.json".to_owned(),
+            serde_json::to_vec(&manifest).unwrap(),
+        );
+        let mut attachments = json_of(&entries, "data/attachments.json");
+        attachments["records"][2]["archivePath"] = json!(renamed);
+        attachments["records"][2]["publicId"] = json!("00000019-0000-4000-8000-00000000000c");
+        entries.insert(
+            "data/attachments.json".to_owned(),
+            serde_json::to_vec(&attachments).unwrap(),
+        );
+
+        let reason = refusal(&zip_of(&entries));
+
+        assert!(
+            reason.contains("attachments/0000001900004000800000000000000c/"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn given_an_attachment_listed_as_missing_without_a_size_when_read_then_refused() {
+        let content = lease_missing(|lease| lease["sizeInBytes"] = json!(0));
+
+        assert_eq!(
+            "attachments: the record 00000019-0000-4000-8000-000000000003 has an invalid sizeInBytes: a positive size is required.",
+            refusal(&content)
+        );
+    }
+
+    #[test]
+    fn given_an_empty_attachment_file_when_read_then_refused() {
+        let mut entries = fixture();
+        let file = "attachments/00000019000040008000000000000003/lease.txt";
+        entries.insert(file.to_owned(), Vec::new());
+        let mut attachments = json_of(&entries, "data/attachments.json");
+        attachments["records"][2]["sizeInBytes"] = json!(0);
+        entries.insert(
+            "data/attachments.json".to_owned(),
+            serde_json::to_vec(&attachments).unwrap(),
+        );
+
+        assert_eq!(
+            "attachments: the record 00000019-0000-4000-8000-000000000003 has an invalid sizeInBytes: a positive size is required.",
+            refusal(&zip_of(&entries))
+        );
+    }
+
+    /// The fixture whose tags part holds `records` and whose manifest counts `count` of them.
+    fn tags_holding(records: &str, count: u64) -> Vec<u8> {
+        let mut entries = fixture();
+        entries.insert(
+            "data/tags.json".to_owned(),
+            format!(r#"{{"schemaVersion":1,"records":[{records}]}}"#).into_bytes(),
+        );
+        let mut manifest = json_of(&entries, "manifest.json");
+        for part in manifest["parts"].as_array_mut().unwrap() {
+            if part["name"] == "tags" {
+                part["count"] = json!(count);
+            }
+        }
+        entries.insert(
+            "manifest.json".to_owned(),
+            serde_json::to_vec(&manifest).unwrap(),
+        );
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let deflated =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in &entries {
+            zip.start_file(name.as_str(), deflated).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn given_a_tiny_archive_counting_millions_of_empty_records_when_read_then_refused_before_parsing()
+     {
+        let millions = 3_000_000;
+        let records = vec!["{}"; millions].join(",");
+        let content = tags_holding(&records, millions as u64);
+        assert!(content.len() < 1024 * 1024, "{}", content.len());
+
+        // Parsed, the first record would be refused for its missing fields: the bound comes first.
+        assert_eq!(
+            "The archive's parts count more than 500000 records.",
+            refusal(&content)
+        );
+    }
+
+    #[test]
+    fn given_a_part_holding_more_records_than_its_count_when_read_then_refused_while_streaming() {
+        let tags = json_of(&fixture(), "data/tags.json")["records"].clone();
+        let listed = tags.as_array().unwrap().len();
+        let mut records: Vec<String> = tags
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Value::to_string)
+            .collect();
+        records.extend(std::iter::repeat_n("{}".to_owned(), 1_000));
+        let content = tags_holding(&records.join(","), listed as u64);
+
+        assert_eq!(
+            format!("tags: the manifest counts {listed} records, but data/tags.json holds more."),
+            refusal(&content)
+        );
+    }
+
+    #[test]
+    fn given_each_target_when_the_record_bound_is_chosen_then_every_target_takes_500_000() {
+        for target in [
+            super::Target::Web,
+            super::Target::Android,
+            super::Target::Desktop,
+        ] {
+            assert_eq!(500_000, ReadLimits::for_target(target).records);
+        }
     }
 
     #[test]
