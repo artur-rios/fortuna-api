@@ -132,6 +132,8 @@ public sealed class FoundationApiTests
     [InlineData("FORTUNA_UPLOAD_MAX_BYTES", "0")]
     [InlineData("FORTUNA_UPLOAD_MAX_BYTES", "invalid")]
     [InlineData("FORTUNA_UPLOAD_ALLOWED_CONTENT_TYPES", "not-a-mime-type")]
+    [InlineData("FORTUNA_ARCHIVE_IMPORT_MAX_BYTES", "0")]
+    [InlineData("FORTUNA_ARCHIVE_IMPORT_MAX_BYTES", "invalid")]
     public void GivenInvalidUploadPolicy_WhenConfigurationLoads_ThenStartupIsRejected(
         string key,
         string value)
@@ -143,6 +145,18 @@ public sealed class FoundationApiTests
             FortunaOptions.From(values.GetValueOrDefault));
 
         Assert.Contains(key, exception.Message, StringComparison.Ordinal);
+    }
+
+    [UnitFact]
+    public void GivenArchiveImportLimit_WhenConfigurationLoads_ThenItIsReadOrDefaultsToTwoGibibytes()
+    {
+        var values = ValidSettings();
+
+        Assert.Equal(2_147_483_648, FortunaOptions.From(values.GetValueOrDefault).ArchiveImportMaximumBytes);
+
+        values["FORTUNA_ARCHIVE_IMPORT_MAX_BYTES"] = "4294967296";
+
+        Assert.Equal(4_294_967_296, FortunaOptions.From(values.GetValueOrDefault).ArchiveImportMaximumBytes);
     }
 
     [UnitFact]

@@ -60,13 +60,16 @@ public abstract class FortunaController : Controller
 
     /// <summary>
     ///     A billing refusal carries its code in the failure envelope's <c>data</c> (<see cref="BillingRefusal" />),
-    ///     whatever the handler's output type: the answer keeps its status, messages and errors.
+    ///     whatever the handler's output type: the answer keeps its status, messages and errors. An output that
+    ///     carries its own refusal (<see cref="IBillingRefusalCarrier" />) gives it, with its byte counts.
     /// </summary>
     private static ActionResult<DataOutput<T?>> WithRefusal<T>(
         DataOutput<T?> result,
         ActionResult<DataOutput<T?>> answer)
     {
-        if (result.Success || BillingRefusal.ForMessage(result.Errors.FirstOrDefault()) is not { } refusal ||
+        if (result.Success ||
+            ((result.Data as IBillingRefusalCarrier)?.Refusal ??
+             BillingRefusal.ForMessage(result.Errors.FirstOrDefault())) is not { } refusal ||
             answer.Result is not ObjectResult { StatusCode: { } status })
         {
             return answer;

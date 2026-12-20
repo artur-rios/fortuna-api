@@ -190,7 +190,9 @@ public sealed class PersonalDataArchiveRestorerTests : IAsyncLifetime
         Assert.NotEmpty(Part(fixture, "data/audit-entries.json"));
         Assert.Contains(Part(fixture, "data/import-jobs.json"), job => job!["connectionId"] is not null);
 
-        var result = await RestoreAsync(fixture, ArchiveImportMode.Empty);
+        var importId = Guid.NewGuid();
+
+        var result = await RestoreAsync(fixture, ArchiveImportMode.Empty, importId: importId);
 
         Assert.True(result.Succeeded, result.Reason);
         Assert.False(result.Counts.ContainsKey("connections"));
@@ -198,8 +200,12 @@ public sealed class PersonalDataArchiveRestorerTests : IAsyncLifetime
         await using var context = CreateContext();
         Assert.False(await context.Connections.AnyAsync());
         Assert.False(await context.ConnectionResources.AnyAsync());
-        Assert.False(await context.AuditEntries.AnyAsync());
-        Assert.False(await context.AuditSubjects.AnyAsync());
+        // The archive's audit trail is not restored: the one entry is the import's own (FR-EX-19).
+        var entry = Assert.Single(await context.AuditEntries.ToListAsync());
+        Assert.Equal(EfPersonalDataArchiveRestorer.AuditOperation, entry.Operation);
+        Assert.Equal(EfPersonalDataArchiveRestorer.AuditEntityType, entry.EntityType);
+        Assert.Equal(importId, entry.EntityPublicId);
+        Assert.Equal(userId, (await context.AuditSubjects.SingleAsync()).UserId);
         Assert.Equal(2, await context.ImportJobs.CountAsync());
         Assert.All(await context.ImportJobs.ToListAsync(), job => Assert.Null(job.ConnectionId));
     }
@@ -486,6 +492,23 @@ public sealed class PersonalDataArchiveRestorerTests : IAsyncLifetime
         Assert.Equal(ArchiveImportMessages.ImportAlreadyRestored, result.Reason);
         Assert.Equal(keys, objects.Keys.Order());
         Assert.Empty(ArchiveComparer.Compare(fixture, await ArchiveAsync()));
+    }
+
+    [FunctionalFact]
+    public async Task GivenImportAuditedButItsAttachmentsGone_WhenRunAgain_ThenRefusedAsAlreadyRestored()
+    {
+        // An archive without attachments leaves no stored key to recognise its import by: its audit entry does.
+        var importId = Guid.NewGuid();
+        var fixture = await FixtureAsync();
+        Assert.True((await RestoreAsync(fixture, ArchiveImportMode.Empty, importId: importId)).Succeeded);
+        await using (var context = CreateContext())
+        {
+            await context.Attachments.ExecuteDeleteAsync();
+        }
+
+        var result = await RestoreAsync(fixture, ArchiveImportMode.Replace, importId: importId);
+
+        Assert.Equal(ArchiveImportMessages.ImportAlreadyRestored, result.Reason);
     }
 
     [FunctionalFact]

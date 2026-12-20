@@ -2,6 +2,7 @@ using System.Globalization;
 using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.WebApi.Controllers;
 using ArturRios.Fortuna.WebApi.Filters;
+using ArturRios.Fortuna.WebApi.Requests;
 using ArturRios.Fortuna.WebApi.Security;
 using ArturRios.Output;
 using ArturRios.Util.WebApi.Security.Attributes;
@@ -256,9 +257,9 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             Add(StatusCodes.Status400BadRequest, ErrorSource.Binding);
         }
 
-        if (metadata.OfType<UploadLimitAttribute>().Any())
+        foreach (var upload in metadata.OfType<UploadLimitAttribute>())
         {
-            Add(StatusCodes.Status400BadRequest, ErrorSource.UploadLimit);
+            Add(UploadLimits.TooLargeStatus(upload.Kind), ErrorSource.UploadLimit);
         }
 
         if (metadata.OfType<AllowedQueryAttribute>().Any())

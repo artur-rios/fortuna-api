@@ -82,7 +82,7 @@ public sealed class EfUserErasureStore(
         {
             ["attachments"] = records.AttachmentKeys.Length,
             ["exports"] = records.ExportCount,
-            ["imports"] = importJobIds.Length + importedRecordCount,
+            ["imports"] = importJobIds.Length + importedRecordCount + records.DataImportCount,
             ["jobs"] = backgroundJobIds.Length,
             ["credentials"] = await context.LocalAccounts.CountAsync(
                 item => item.UserId == user.Id, cancellationToken),

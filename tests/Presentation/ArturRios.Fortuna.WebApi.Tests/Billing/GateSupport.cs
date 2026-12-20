@@ -20,8 +20,20 @@ internal static class GateSupport
         FreshDatabase database,
         bool paymentsOn = true,
         bool localAuth = false,
-        Action<IServiceCollection>? configure = null) =>
-        BillingTestHost.Start(
+        Action<IServiceCollection>? configure = null,
+        IDictionary<string, string?>? settings = null)
+    {
+        var all = new Dictionary<string, string?>
+        {
+            ["FORTUNA_PAYMENTS_ENABLED"] = paymentsOn ? "true" : "false",
+            ["FORTUNA_LOCAL_AUTH_ENABLED"] = localAuth ? "true" : "false"
+        };
+        foreach (var (name, value) in settings ?? new Dictionary<string, string?>())
+        {
+            all[name] = value;
+        }
+
+        return BillingTestHost.Start(
             database,
             services =>
             {
@@ -29,11 +41,8 @@ internal static class GateSupport
                 services.AddSingleton<IHeimdallPersonGateway>(new NoEmailGateway());
                 configure?.Invoke(services);
             },
-            new Dictionary<string, string?>
-            {
-                ["FORTUNA_PAYMENTS_ENABLED"] = paymentsOn ? "true" : "false",
-                ["FORTUNA_LOCAL_AUTH_ENABLED"] = localAuth ? "true" : "false"
-            });
+            all);
+    }
 
     public static HttpClient Signed(WebApplicationFactory<Program> factory, Guid subject, HeimdallRoles role = HeimdallRoles.User)
     {

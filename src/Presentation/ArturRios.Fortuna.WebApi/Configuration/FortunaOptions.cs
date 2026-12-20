@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using ArturRios.Fortuna.Integration.Security;
 using ArturRios.Fortuna.Shared.Billing;
+using ArturRios.Fortuna.Shared.Exports;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Users;
 
@@ -40,6 +41,10 @@ public sealed record FortunaOptions
     public int TransactionMaximumTags { get; init; }
     public int ExcelImportMaximumFileBytes { get; init; }
     public int PdfInvoiceImportMaximumFileBytes { get; init; }
+
+    /// <summary>The largest personal-data archive an import accepts (<c>FORTUNA_ARCHIVE_IMPORT_MAX_BYTES</c>).</summary>
+    public long ArchiveImportMaximumBytes { get; init; }
+
     public int UploadMaximumBytes { get; init; }
     public IReadOnlyCollection<string> UploadAllowedContentTypes { get; init; } = [];
     public bool RunMigrations { get; init; }
@@ -146,6 +151,9 @@ public sealed record FortunaOptions
             PdfInvoiceImportMaximumFileBytes = settings.PositiveInteger(
                 "FORTUNA_PDF_IMPORT_MAX_BYTES",
                 20 * 1024 * 1024),
+            ArchiveImportMaximumBytes = settings.PositiveLong(
+                "FORTUNA_ARCHIVE_IMPORT_MAX_BYTES",
+                ArchiveImportOptions.DefaultMaximumBytes),
             UploadMaximumBytes = settings.PositiveInteger("FORTUNA_UPLOAD_MAX_BYTES", 10 * 1024 * 1024),
             UploadAllowedContentTypes = settings.ContentTypes("FORTUNA_UPLOAD_ALLOWED_CONTENT_TYPES"),
             RunMigrations = settings.Boolean("FORTUNA_RUN_MIGRATIONS", false),
@@ -244,6 +252,13 @@ public sealed record FortunaOptions
                 int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0
                     ? parsed
                     : null,
+                ConfigurationMessages.PositiveInteger(key));
+
+        public long PositiveLong(string key, long fallback) =>
+            Convert(key, fallback, value =>
+                long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0
+                    ? parsed
+                    : (long?)null,
                 ConfigurationMessages.PositiveInteger(key));
 
         public int NonNegativeInteger(string key, int fallback) =>

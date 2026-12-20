@@ -8,6 +8,7 @@ using ArturRios.Fortuna.Data.Billing;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Users;
 using ArturRios.Fortuna.Domain.Attachments;
+using ArturRios.Fortuna.Domain.Auditing;
 using ArturRios.Fortuna.Domain.Currencies;
 using ArturRios.Fortuna.Domain.Ingestion;
 using ArturRios.Fortuna.Domain.Users;
@@ -79,6 +80,11 @@ public sealed partial class EfPersonalDataArchiveRestorer(
 
         return await WriteAsync(userId, importId, reader, plan, mode, cancellationToken);
     }
+
+    /// <summary>The audit operation of a restored import, whose entity is the import (FR-EX-19).</summary>
+    public const string AuditOperation = "ImportPersonalDataArchive";
+
+    public const string AuditEntityType = "DataImport";
 
     /// <summary>The key a restored attachment's file is stored under: one per import and attachment.</summary>
     internal static string StorageKey(Guid userPublicId, Guid importId, Guid attachmentPublicId) =>
@@ -551,23 +557,27 @@ public sealed partial class EfPersonalDataArchiveRestorer(
             var attachmentKeys = plan.Parts.Single(part => part.Part.EntityType == typeof(Attachment)).Records
                 .ToDictionary(record => record, record => StorageKey(user.PublicId, importId, (Guid)record.Key!));
 
-            // A key a committed record holds means this import was restored already: its files are not this run's
-            // to clear or overwrite.
+            // A key a committed record holds, or the import's audit entry, means this import was restored already: a
+            // run committed and stopped before its outcome was recorded. Its files are not this run's to clear or
+            // overwrite.
             var keys = attachmentKeys.Values.ToArray();
-            if (await AnyChunkAsync(keys, chunk => context.Attachments.AnyAsync(
+            if (await context.AuditEntries.AnyAsync(
+                    item => item.Operation == AuditOperation && item.EntityPublicId == importId,
+                    cancellationToken) ||
+                await AnyChunkAsync(keys, chunk => context.Attachments.AnyAsync(
                     item => chunk.Contains(item.StorageKey), cancellationToken)))
             {
                 return await AbandonAsync(ArchiveImportMessages.ImportAlreadyRestored, written);
             }
 
-            if (mode == ArchiveImportMode.Empty && await HoldsRecordsAsync(userId, cancellationToken))
+            if (mode == ArchiveImportMode.Empty && await HoldsRecordsAsync(context, userId, cancellationToken))
             {
                 return await AbandonAsync(ArchiveImportMessages.AccountNotEmpty, written);
             }
 
             if (mode == ArchiveImportMode.Replace)
             {
-                replacedObjects = await PurgeAsync(user, cancellationToken);
+                replacedObjects = await PurgeAsync(user, importId, cancellationToken);
                 user = await context.UserProfiles.SingleAsync(item => item.Id == userId, cancellationToken);
             }
 
@@ -639,6 +649,9 @@ public sealed partial class EfPersonalDataArchiveRestorer(
                 await context.SaveChangesAsync(cancellationToken);
                 counts[currentPart] = 1;
             }
+
+            // FR-EX-19: the import is audited as one operation, in its own transaction, as an erasure is.
+            await AuditAsync(user, importId, cancellationToken);
 
             await transaction.CommitAsync(cancellationToken);
             context.ChangeTracker.Clear();
@@ -839,7 +852,33 @@ public sealed partial class EfPersonalDataArchiveRestorer(
         return false;
     }
 
-    private async Task<bool> HoldsRecordsAsync(long userId, CancellationToken cancellationToken) =>
+    private async Task AuditAsync(UserProfile user, Guid importId, CancellationToken cancellationToken)
+    {
+        var subject = await context.AuditSubjects.SingleOrDefaultAsync(
+            item => item.UserId == user.Id,
+            cancellationToken);
+        if (subject is null)
+        {
+            subject = new AuditSubject(user);
+            context.AuditSubjects.Add(subject);
+        }
+
+        context.AuditEntries.Add(new AuditEntry(
+            subject.SubjectReference,
+            AuditOperation,
+            AuditEntityType,
+            importId,
+            AuditOutcome.Succeeded,
+            null,
+            time.GetUtcNow()));
+        await context.SaveChangesAsync(cancellationToken);
+    }
+
+    /// <summary>Whether the account holds any record but its profile: what <c>empty</c> mode refuses (FR-EX-17).</summary>
+    internal static async Task<bool> HoldsRecordsAsync(
+        AppDbContext context,
+        long userId,
+        CancellationToken cancellationToken) =>
         await context.Categories.AnyAsync(item => item.UserId == userId, cancellationToken) ||
         await context.Tags.AnyAsync(item => item.UserId == userId, cancellationToken) ||
         await context.Counterparties.AnyAsync(item => item.UserId == userId, cancellationToken) ||
@@ -853,12 +892,13 @@ public sealed partial class EfPersonalDataArchiveRestorer(
         await context.ImportJobs.AnyAsync(item => item.UserId == userId, cancellationToken);
 
     // Replace mode removes what the deletion of an ended subscription's data removes, inside this transaction;
-    // the removed records' stored objects are deleted once it commits.
-    private async Task<string[]> PurgeAsync(UserProfile user, CancellationToken cancellationToken)
+    // the removed records' stored objects are deleted once it commits. The import running now is the one thing
+    // kept: its job record, its background job and its uploaded archive.
+    private async Task<string[]> PurgeAsync(UserProfile user, Guid importId, CancellationToken cancellationToken)
     {
         await EfBillingConnectionStore.RevokeLiveConnectionsAsync(context, user.Id, time.GetUtcNow(), cancellationToken);
         await context.SaveChangesAsync(cancellationToken);
-        var records = await UserRecordsDeletion.CollectAsync(context, user, cancellationToken);
+        var records = await UserRecordsDeletion.CollectAsync(context, user, cancellationToken, keptImportId: importId);
         await UserRecordsDeletion.DeleteRecordsAsync(context, records, cancellationToken);
 
         // Bulk deletes bypassed the change tracker: what it still holds of the deleted rows is stale.

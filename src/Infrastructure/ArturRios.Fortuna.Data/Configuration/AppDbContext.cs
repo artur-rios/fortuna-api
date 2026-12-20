@@ -34,6 +34,7 @@ public sealed class AppDbContext(
     public DbSet<Currency> Currencies => Set<Currency>();
     public DbSet<ExchangeRate> ExchangeRates => Set<ExchangeRate>();
     public DbSet<DataExport> DataExports => Set<DataExport>();
+    public DbSet<DataImport> DataImports => Set<DataImport>();
     public DbSet<BackgroundJob> BackgroundJobs => Set<BackgroundJob>();
     public DbSet<UserProfile> UserProfiles => Set<UserProfile>();
     public DbSet<ProcessingConsent> ProcessingConsents => Set<ProcessingConsent>();

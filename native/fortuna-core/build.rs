@@ -161,6 +161,9 @@ fn exclusion_reason(_method: &str, path: &str) -> Option<&'static str> {
     if path.starts_with("/api/users") {
         return Some("offline installations have no instance administrator");
     }
+    if path.starts_with("/api/me/data-import") {
+        return Some("until the core implements the archive import");
+    }
     match path {
         "/api/exchange-rates/sync" => Some("rate synchronization requires a remote source"),
         "/api/local-accounts/password-reset" => Some("local recovery uses recovery codes"),

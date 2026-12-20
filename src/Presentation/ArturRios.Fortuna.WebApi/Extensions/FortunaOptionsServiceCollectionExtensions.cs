@@ -48,6 +48,7 @@ public static class FortunaOptionsServiceCollectionExtensions
         services.AddSingleton(new ExcelImportOptions(options.ExcelImportMaximumFileBytes));
         services.AddSingleton(new PdfInvoiceImportOptions(
             options.PdfInvoiceImportMaximumFileBytes));
+        services.AddSingleton(new ArchiveImportOptions(options.ArchiveImportMaximumBytes));
         services.AddSingleton(new AttachmentOptions(
             options.UploadMaximumBytes,
             options.UploadAllowedContentTypes));

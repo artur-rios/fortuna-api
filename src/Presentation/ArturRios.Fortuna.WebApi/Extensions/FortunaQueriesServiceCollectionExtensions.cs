@@ -149,6 +149,9 @@ public static class FortunaQueriesServiceCollectionExtensions
         services.AddValidatedQueryHandler<GetPersonalDataExportQuery,
             PersonalDataExportQueryOutput, GetPersonalDataExportQueryHandler,
             GetPersonalDataExportQueryValidator>();
+        services.AddValidatedQueryHandler<GetPersonalDataImportQuery,
+            PersonalDataImportQueryOutput, GetPersonalDataImportQueryHandler,
+            GetPersonalDataImportQueryValidator>();
         services.AddValidatedPaginatedQueryHandler<ListImportJobsQuery,
             ImportJobOutput, ListImportJobsQueryHandler,
             ListImportJobsQueryValidator>();

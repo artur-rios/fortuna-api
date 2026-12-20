@@ -1095,6 +1095,90 @@ namespace ArturRios.Fortuna.Data.Migrations
                         });
                 });
 
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Exports.DataImport", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<int>("Attempts")
+                        .HasColumnType("integer")
+                        .HasColumnName("attempts");
+
+                    b.Property<Guid>("BackgroundJobId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("background_job_id");
+
+                    b.Property<string>("CountsJson")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("counts_json");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<DateTimeOffset?>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("expires_at");
+
+                    b.Property<short>("Mode")
+                        .HasColumnType("smallint")
+                        .HasColumnName("mode");
+
+                    b.Property<Guid>("PublicId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("public_id");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)")
+                        .HasColumnName("reason");
+
+                    b.Property<short>("Status")
+                        .HasColumnType("smallint")
+                        .HasColumnName("status");
+
+                    b.Property<string>("StorageKey")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("storage_key");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.Property<long>("UserId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_data_import");
+
+                    b.HasIndex("BackgroundJobId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_data_import_background_job_id");
+
+                    b.HasIndex("PublicId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_data_import_public_id");
+
+                    b.HasIndex("UserId", "CreatedAt")
+                        .HasDatabaseName("ix_data_import_user_id_created_at");
+
+                    b.ToTable("data_import", "fortuna", t =>
+                        {
+                            t.HasCheckConstraint("ck_data_import_attempts", "attempts >= 0");
+
+                            t.HasCheckConstraint("ck_data_import_mode", "mode BETWEEN 1 AND 2");
+
+                            t.HasCheckConstraint("ck_data_import_status", "status BETWEEN 1 AND 4");
+                        });
+                });
+
             modelBuilder.Entity("ArturRios.Fortuna.Domain.Ingestion.Connection", b =>
                 {
                     b.Property<long>("Id")
@@ -2768,6 +2852,27 @@ namespace ArturRios.Fortuna.Data.Migrations
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired()
                         .HasConstraintName("fk_data_export_user_profiles_user_id");
+
+                    b.Navigation("BackgroundJob");
+
+                    b.Navigation("User");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Exports.DataImport", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Jobs.BackgroundJob", "BackgroundJob")
+                        .WithOne()
+                        .HasForeignKey("ArturRios.Fortuna.Domain.Exports.DataImport", "BackgroundJobId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired()
+                        .HasConstraintName("fk_data_import_background_job_background_job_id");
+
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired()
+                        .HasConstraintName("fk_data_import_user_profiles_user_id");
 
                     b.Navigation("BackgroundJob");
 

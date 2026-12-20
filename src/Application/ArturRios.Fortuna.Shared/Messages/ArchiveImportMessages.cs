@@ -75,4 +75,35 @@ public static class ArchiveImportMessages
     public const string ImportAlreadyRestored = "This import has already been restored.";
     public const string RecordsRefused = "{0}: the records break a rule of this server.";
     public const string AccountNotCleared = "The account's current records could not be removed.";
+
+    // ----- The import's routes and job (UC-92). -----
+
+    /// <summary>
+    ///     The reason of an import whose archive's attachments would pass the plan's allowance (FR-BL-14, UC-92
+    ///     AF-03): the code of <c>BillingRefusal.AttachmentQuota</c>, used as the reason as <see cref="AccountNotEmpty" /> is.
+    /// </summary>
+    public const string AttachmentQuota = "attachment-quota";
+
+    public const string Accepted = "The personal data archive import was queued successfully.";
+    public const string RetrievedSuccessfully = "The personal data archive import was retrieved successfully.";
+    public const string NotFound = "The personal data archive import was not found.";
+    public const string Expired = "The personal data archive import has expired.";
+    public const string ModeInvalid = "The mode must be empty or replace.";
+    public const string ArchiveRequired = "An archive file is required.";
+    public const string FileTooLarge = "The archive exceeds the configured size limit.";
+
+    public const string AttachmentQuotaExceeded =
+        "The archive's attachments would take the plan's attachment storage past its allowance.";
+
+    public const string StorageUnavailable = "Personal data archive import storage is unavailable.";
+    public const string ArchiveMissing = "The uploaded archive is no longer stored; upload it again.";
+
+    public const string RestoreConflicted =
+        "The account changed while the archive was being restored, and retrying did not help; import it again.";
+
+    public const string ImportInterrupted =
+        "The import was interrupted too many times and was stopped; import the archive again.";
+
+    public const string RestoreFailed = "The archive could not be restored.";
+    public const string NoLongerRunning = "The personal data archive import is no longer running.";
 }

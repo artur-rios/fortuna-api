@@ -1,4 +1,5 @@
 using ArturRios.Fortuna.Shared.Attachments;
+using ArturRios.Fortuna.Shared.Exports;
 using ArturRios.Fortuna.Shared.Ingestion;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.WebApi.Filters;
@@ -19,12 +20,14 @@ public sealed class UploadLimitUnitTests
     private static readonly UploadLimits Limits = new(
         new AttachmentOptions(1_000, ["application/pdf"]),
         new ExcelImportOptions(2_000),
-        new PdfInvoiceImportOptions(3_000));
+        new PdfInvoiceImportOptions(3_000),
+        new ArchiveImportOptions(4_000));
 
     [UnitTheory]
     [InlineData(UploadKind.Attachment, 1_000)]
     [InlineData(UploadKind.ExcelImport, 2_000)]
     [InlineData(UploadKind.PdfInvoiceImport, 3_000)]
+    [InlineData(UploadKind.ArchiveImport, 4_000)]
     public void GivenUploadKind_WhenLimitsResolved_ThenConfiguredOptionIsUsed(
         UploadKind kind,
         long expected)
@@ -40,9 +43,23 @@ public sealed class UploadLimitUnitTests
 
         new UploadLimitFilter(UploadKind.ExcelImport, Limits).OnResourceExecuting(context);
 
-        var result = Assert.IsType<BadRequestObjectResult>(context.Result);
+        var result = Assert.IsAssignableFrom<ObjectResult>(context.Result);
+        Assert.Equal(StatusCodes.Status400BadRequest, result.StatusCode);
         var output = Assert.IsType<DataOutput<object?>>(result.Value);
         Assert.Equal([ExcelImportMessages.FileTooLarge], output.Errors);
+    }
+
+    [UnitFact]
+    public void GivenArchiveDeclaredLengthOverLimit_WhenFiltered_Then413WithDataOutputError()
+    {
+        var context = Context(contentLength: 4_000 + UploadLimits.MultipartOverheadBytes + 1);
+
+        new UploadLimitFilter(UploadKind.ArchiveImport, Limits).OnResourceExecuting(context);
+
+        var result = Assert.IsAssignableFrom<ObjectResult>(context.Result);
+        Assert.Equal(StatusCodes.Status413PayloadTooLarge, result.StatusCode);
+        var output = Assert.IsType<DataOutput<object?>>(result.Value);
+        Assert.Equal([ArchiveImportMessages.FileTooLarge], output.Errors);
     }
 
     [UnitFact]

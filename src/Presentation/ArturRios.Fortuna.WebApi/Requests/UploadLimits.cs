@@ -1,4 +1,5 @@
 using ArturRios.Fortuna.Shared.Attachments;
+using ArturRios.Fortuna.Shared.Exports;
 using ArturRios.Fortuna.Shared.Ingestion;
 using ArturRios.Fortuna.Shared.Messages;
 
@@ -8,7 +9,8 @@ public enum UploadKind
 {
     Attachment,
     ExcelImport,
-    PdfInvoiceImport
+    PdfInvoiceImport,
+    ArchiveImport
 }
 
 /// <summary>
@@ -18,7 +20,8 @@ public enum UploadKind
 public sealed class UploadLimits(
     AttachmentOptions attachments,
     ExcelImportOptions excelImports,
-    PdfInvoiceImportOptions pdfInvoiceImports)
+    PdfInvoiceImportOptions pdfInvoiceImports,
+    ArchiveImportOptions archiveImports)
 {
     /// <summary>
     ///     Room for the multipart boundaries, part headers and the other form fields around the
@@ -31,6 +34,7 @@ public sealed class UploadLimits(
         UploadKind.Attachment => attachments.MaximumBytes,
         UploadKind.ExcelImport => excelImports.MaximumFileBytes,
         UploadKind.PdfInvoiceImport => pdfInvoiceImports.MaximumFileBytes,
+        UploadKind.ArchiveImport => archiveImports.MaximumBytes,
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 
@@ -41,6 +45,14 @@ public sealed class UploadLimits(
         UploadKind.Attachment => AttachmentMessages.FileTooLarge(attachments.MaximumBytes),
         UploadKind.ExcelImport => ExcelImportMessages.FileTooLarge,
         UploadKind.PdfInvoiceImport => PdfInvoiceImportMessages.FileTooLarge,
+        UploadKind.ArchiveImport => ArchiveImportMessages.FileTooLarge,
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
+
+    /// <summary>
+    ///     The status of an upload over its limit: 413 for an archive import (UC-92 AF-04), 400 for the uploads that
+    ///     answered so before it.
+    /// </summary>
+    public static int TooLargeStatus(UploadKind kind) =>
+        kind == UploadKind.ArchiveImport ? StatusCodes.Status413PayloadTooLarge : StatusCodes.Status400BadRequest;
 }

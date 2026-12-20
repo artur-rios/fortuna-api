@@ -230,6 +230,8 @@ public static class FortunaDataServiceCollectionExtensions
         services.AddScoped<IPersonalDataArchiveBuilder, EfPersonalDataArchiveBuilder>();
         services.AddSingleton(ArchiveReadLimits.Default);
         services.AddScoped<IPersonalDataArchiveRestorer, EfPersonalDataArchiveRestorer>();
+        services.AddScoped<IDataImportStore, EfDataImportStore>();
+        services.AddSingleton<IPersonalDataArchiveInspector, PersonalDataArchiveInspector>();
         services.AddScoped<IImportJobRetryStore, EfImportJobRetryStore>();
         services.AddScoped<EfBackgroundJobStore>();
         services.AddScoped<IBackgroundJobStore>(provider =>
