@@ -101,7 +101,8 @@ public static class ArchiveImportMessages
     public const string ArchiveMissing = "The uploaded archive is no longer stored; upload it again.";
 
     public const string RestoreConflicted =
-        "The account changed while the archive was being restored, and retrying did not help; import it again.";
+        "The account changed while the archive was being restored, for example by a bank synchronization; " +
+        "try the import again in a few minutes.";
 
     public const string ImportInterrupted =
         "The import was interrupted too many times and was stopped; import the archive again.";
