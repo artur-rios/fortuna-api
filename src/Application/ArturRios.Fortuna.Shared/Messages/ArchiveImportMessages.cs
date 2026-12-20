@@ -48,5 +48,28 @@ public static class ArchiveImportMessages
         "attachments: the file {0} holds {1} bytes, but its record says {2}.";
 
     public const string AttachmentNotStored = "attachments: the file {0} could not be stored.";
-    public const string RecordsRefused = "{0}: the records could not be written ({1}).";
+
+    public const string AttachmentPathInvalid =
+        "attachments: the record {0} names the file {1}; a file listed in the manifest under attachments/{2}/ is required.";
+
+    public const string MissingAttachmentUnknown =
+        "manifest.json lists the missing attachment {0}, which no attachment record names.";
+
+    public const string PartUnlisted = "manifest.json does not list the part {0}.";
+    public const string PartCountMismatch = "{0}: the manifest counts {1} records, but {2} holds {3}.";
+    public const string EntryDuplicated = "The archive holds {0} more than once.";
+    public const string EntriesExceeded = "The archive holds more than {0} entries.";
+
+    public const string EntryCorrupt =
+        "{0} cannot be read: the file is corrupt, encrypted or compressed in a way this server does not read.";
+
+    public const string DataSizeExceeded = "{0}: the archive's data parts exceed the limit of {1} bytes.";
+    public const string ArchiveSizeExceeded = "{0}: the archive's content exceeds the limit of {1} bytes.";
+
+    public const string ArchiveCollides =
+        "Records in this archive already belong to another account on this server.";
+
+    public const string ImportAlreadyRestored = "This import has already been restored.";
+    public const string RecordsRefused = "{0}: the records break a rule of this server.";
+    public const string AccountNotCleared = "The account's current records could not be removed.";
 }

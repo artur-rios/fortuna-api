@@ -14,6 +14,7 @@ using ArturRios.Fortuna.Domain.Users;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Exports;
 using ArturRios.Fortuna.Shared.Messages;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Metadata;
@@ -26,15 +27,19 @@ namespace ArturRios.Fortuna.Data.Exports;
 ///     Restores a personal-data archive by reversing <see cref="EfPersonalDataArchiveBuilder" /> over the EF model
 ///     (docs/archive-format.md). The whole archive is read and checked before anything is written; the records are
 ///     then written in <see cref="ArchiveRestoreOrder" /> in one transaction, a replace-mode purge included, so a
-///     refused or failed restore leaves the account as it was. Attachment files written before a rollback are
-///     deleted again.
+///     refused or failed restore leaves the account as it was. Attachment files are stored under keys derived from
+///     the import: written before a rollback, they are deleted again, and a run of the same import after the process
+///     stopped clears them before it writes.
 /// </summary>
 public sealed partial class EfPersonalDataArchiveRestorer(
     AppDbContext context,
     IAttachmentStore objects,
     TimeProvider time,
-    ILogger<EfPersonalDataArchiveRestorer> logger) : IPersonalDataArchiveRestorer
+    ILogger<EfPersonalDataArchiveRestorer> logger,
+    ArchiveReadLimits? limits = null) : IPersonalDataArchiveRestorer
 {
+    private const int IdChunk = 1000;
+
     private const string NormalizedName = "NormalizedName";
     private const string NormalizedInstrument = "NormalizedInstrument";
 
@@ -50,11 +55,12 @@ public sealed partial class EfPersonalDataArchiveRestorer(
 
     public async Task<ArchiveRestoreResult> RestoreAsync(
         long userId,
+        Guid importId,
         Stream archive,
         ArchiveImportMode mode,
         CancellationToken cancellationToken)
     {
-        var opened = await ArchiveReader.OpenAsync(archive, cancellationToken);
+        var opened = await ArchiveReader.OpenAsync(archive, limits, cancellationToken);
         if (opened.Reader is null)
         {
             return ArchiveRestoreResult.Refused(opened.Reason!);
@@ -71,8 +77,12 @@ public sealed partial class EfPersonalDataArchiveRestorer(
             return ArchiveRestoreResult.Refused(refusal.Reason);
         }
 
-        return await WriteAsync(userId, reader, plan, mode, cancellationToken);
+        return await WriteAsync(userId, importId, reader, plan, mode, cancellationToken);
     }
+
+    /// <summary>The key a restored attachment's file is stored under: one per import and attachment.</summary>
+    internal static string StorageKey(Guid userPublicId, Guid importId, Guid attachmentPublicId) =>
+        $"attachments/{userPublicId:N}/import-{importId:N}-{attachmentPublicId:N}";
 
     // ----- Reading and checking: nothing is written until the whole archive has passed. -----
 
@@ -128,9 +138,16 @@ public sealed partial class EfPersonalDataArchiveRestorer(
             }
         }
 
-        foreach (var attachment in parts.Single(part => part.Part.EntityType == typeof(Attachment)).Records)
+        var attachments = parts.Single(part => part.Part.EntityType == typeof(Attachment)).Records;
+        foreach (var attachment in attachments)
         {
             CheckAttachmentFile(reader, attachment);
+        }
+
+        var attachmentIds = attachments.Select(item => (Guid)item.Key!).ToHashSet();
+        foreach (var missing in reader.MissingAttachments.Where(id => !attachmentIds.Contains(id)).Order())
+        {
+            throw Refusal(ArchiveImportMessages.MissingAttachmentUnknown, missing);
         }
 
         return new ArchivePlan(profile, parts);
@@ -465,7 +482,14 @@ public sealed partial class EfPersonalDataArchiveRestorer(
     private static void CheckAttachmentFile(ArchiveReader reader, PlannedRecord attachment)
     {
         var size = (long)attachment.Values.Single(item => item.Property.Name == nameof(Attachment.SizeInBytes)).Value!;
-        if (reader.MissingAttachments.Contains((Guid)attachment.Key!))
+        if (size <= 0)
+        {
+            throw Refusal(ArchiveImportMessages.FieldInvalid, attachment.Part.Name, attachment.Label, "sizeInBytes",
+                "a positive size is required");
+        }
+
+        var publicId = (Guid)attachment.Key!;
+        if (reader.MissingAttachments.Contains(publicId))
         {
             if (attachment.ArchivePath is not null)
             {
@@ -481,6 +505,17 @@ public sealed partial class EfPersonalDataArchiveRestorer(
             throw Refusal(ArchiveImportMessages.AttachmentFileUnlisted, attachment.Label);
         }
 
+        // The file sits at attachments/{publicId:N}/{safeFileName} and is one the manifest lists.
+        var folder = $"attachments/{publicId:N}/";
+        if (!attachment.ArchivePath.StartsWith(folder, StringComparison.Ordinal) ||
+            attachment.ArchivePath.Length == folder.Length ||
+            attachment.ArchivePath.IndexOf('/', folder.Length) >= 0 ||
+            !reader.Attachments.Contains(attachment.ArchivePath))
+        {
+            throw Refusal(ArchiveImportMessages.AttachmentPathInvalid, attachment.Label, attachment.ArchivePath,
+                publicId.ToString("N"));
+        }
+
         var entry = reader.FindEntry(attachment.ArchivePath) ??
             throw Refusal(ArchiveImportMessages.AttachmentFileMissing, attachment.ArchivePath);
         if (entry.Length != size)
@@ -493,6 +528,7 @@ public sealed partial class EfPersonalDataArchiveRestorer(
 
     private async Task<ArchiveRestoreResult> WriteAsync(
         long userId,
+        Guid importId,
         ArchiveReader reader,
         ArchivePlan plan,
         ArchiveImportMode mode,
@@ -500,7 +536,7 @@ public sealed partial class EfPersonalDataArchiveRestorer(
     {
         var written = new List<string>();
         var replacedObjects = Array.Empty<string>();
-        var currentPart = string.Empty;
+        string? currentPart = null;
         await using var transaction = await context.Database.BeginTransactionAsync(
             IsolationLevel.Serializable,
             cancellationToken);
@@ -510,6 +546,18 @@ public sealed partial class EfPersonalDataArchiveRestorer(
             if (user is null)
             {
                 return await AbandonAsync(ArchiveImportMessages.UserNotFound, written);
+            }
+
+            var attachmentKeys = plan.Parts.Single(part => part.Part.EntityType == typeof(Attachment)).Records
+                .ToDictionary(record => record, record => StorageKey(user.PublicId, importId, (Guid)record.Key!));
+
+            // A key a committed record holds means this import was restored already: its files are not this run's
+            // to clear or overwrite.
+            var keys = attachmentKeys.Values.ToArray();
+            if (await AnyChunkAsync(keys, chunk => context.Attachments.AnyAsync(
+                    item => chunk.Contains(item.StorageKey), cancellationToken)))
+            {
+                return await AbandonAsync(ArchiveImportMessages.ImportAlreadyRestored, written);
             }
 
             if (mode == ArchiveImportMode.Empty && await HoldsRecordsAsync(userId, cancellationToken))
@@ -522,6 +570,16 @@ public sealed partial class EfPersonalDataArchiveRestorer(
                 replacedObjects = await PurgeAsync(user, cancellationToken);
                 user = await context.UserProfiles.SingleAsync(item => item.Id == userId, cancellationToken);
             }
+
+            // Public identifiers are kept, and they are unique on the whole server: records another account holds
+            // under them refuse the restore before anything is written.
+            if (await CollidesAsync(plan, cancellationToken))
+            {
+                return await AbandonAsync(ArchiveImportMessages.ArchiveCollides, written);
+            }
+
+            // A run of this import that the process stopped may have stored files: they go before this run writes.
+            await DeleteObjectsAsync(keys, "stopped-import");
 
             var entities = new Dictionary<(Type Type, object Key), object>();
             var deferred = new List<(EntityEntry Entry, PlannedReference Reference)>();
@@ -547,7 +605,8 @@ public sealed partial class EfPersonalDataArchiveRestorer(
                     Populate(entry, record, user, entities, deferred);
                     if (entity is Attachment)
                     {
-                        await StoreAttachmentAsync(reader, entry, record, user, written, cancellationToken);
+                        await StoreAttachmentAsync(reader, entry, record, attachmentKeys[record], written,
+                            cancellationToken);
                     }
                 }
 
@@ -557,7 +616,11 @@ public sealed partial class EfPersonalDataArchiveRestorer(
 
             // References to records of a part written later (a statement's settlement transaction) are set once
             // every record has its key.
-            currentPart = string.Join(", ", deferred.Select(item => PartName(item.Entry.Metadata.ClrType)).Distinct());
+            if (deferred.Count > 0)
+            {
+                currentPart = string.Join(", ", deferred.Select(item => PartName(item.Entry.Metadata.ClrType)).Distinct());
+            }
+
             foreach (var (entry, reference) in deferred)
             {
                 entry.Property(reference.Property.Name).CurrentValue =
@@ -579,7 +642,7 @@ public sealed partial class EfPersonalDataArchiveRestorer(
 
             await transaction.CommitAsync(cancellationToken);
             context.ChangeTracker.Clear();
-            await DeleteObjectsAsync(replacedObjects, "replaced");
+            await DeleteObjectsAsync(replacedObjects.Except(written, StringComparer.Ordinal).ToArray(), "replaced");
 
             return ArchiveRestoreResult.Restored(counts);
         }
@@ -591,8 +654,13 @@ public sealed partial class EfPersonalDataArchiveRestorer(
         {
             logger.LogWarning(exception, "Restoring the archive part {Part} failed", currentPart);
 
+            // The user is told the rule broken, never a constraint name or the provider's text.
             return await AbandonAsync(
-                Format(ArchiveImportMessages.RecordsRefused, currentPart, Describe(exception)),
+                IsPublicIdConflict(exception)
+                    ? ArchiveImportMessages.ArchiveCollides
+                    : currentPart is null
+                        ? ArchiveImportMessages.AccountNotCleared
+                        : Format(ArchiveImportMessages.RecordsRefused, currentPart),
                 written);
         }
         catch
@@ -696,12 +764,11 @@ public sealed partial class EfPersonalDataArchiveRestorer(
         ArchiveReader reader,
         EntityEntry entry,
         PlannedRecord record,
-        UserProfile user,
+        string key,
         List<string> written,
         CancellationToken cancellationToken)
     {
         // A key of the API's own: the archive's storageKey names another store's object (archive-format.md).
-        var key = $"attachments/{user.PublicId:N}/{Guid.NewGuid():N}";
         entry.Property(nameof(Attachment.StorageKey)).CurrentValue = key;
         if (record.ArchivePath is null)
         {
@@ -709,29 +776,67 @@ public sealed partial class EfPersonalDataArchiveRestorer(
         }
 
         var size = (long)entry.Property(nameof(Attachment.SizeInBytes)).CurrentValue!;
-        using var content = new MemoryStream();
-        await using (var source = reader.FindEntry(record.ArchivePath)!.Open())
-        {
-            await source.CopyToAsync(content, cancellationToken);
-        }
-
-        // The entry's declared length was checked; the bytes it inflates to are checked too.
-        if (content.Length != size)
-        {
-            throw Refusal(ArchiveImportMessages.AttachmentSizeMismatch, record.ArchivePath, content.Length, size);
-        }
-
-        content.Position = 0;
         written.Add(key);
+
+        // Streamed to the store, never held whole; the stream counts the bytes against the read limits and checks
+        // the entry's length and checksum.
+        await using var content = reader.OpenEntry(record.ArchivePath, isData: false);
         try
         {
             await objects.WriteAsync(key, content, cancellationToken);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
+            if (content.Refusal is not null)
+            {
+                throw content.Refusal;
+            }
+
             logger.LogWarning(exception, "Storing the restored attachment {Path} failed", record.ArchivePath);
             throw Refusal(ArchiveImportMessages.AttachmentNotStored, record.ArchivePath);
         }
+
+        if (content.BytesRead != size)
+        {
+            throw Refusal(ArchiveImportMessages.AttachmentSizeMismatch, record.ArchivePath, content.BytesRead, size);
+        }
+    }
+
+    private async Task<bool> CollidesAsync(ArchivePlan plan, CancellationToken cancellationToken)
+    {
+        var check = typeof(EfPersonalDataArchiveRestorer).GetMethod(
+            nameof(AnyPublicIdAsync),
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        foreach (var part in plan.Parts.Where(part =>
+                     context.Model.FindEntityType(part.Part.EntityType)!.FindProperty("PublicId") is not null))
+        {
+            var ids = part.Records.Select(record => (Guid)record.Key!).ToArray();
+            var any = check.MakeGenericMethod(part.Part.EntityType);
+            if (await AnyChunkAsync(ids, chunk =>
+                    (Task<bool>)any.Invoke(this, [chunk, cancellationToken])!))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private Task<bool> AnyPublicIdAsync<TEntity>(Guid[] ids, CancellationToken cancellationToken)
+        where TEntity : class =>
+        context.Set<TEntity>().AnyAsync(item => ids.Contains(EF.Property<Guid>(item, "PublicId")), cancellationToken);
+
+    private static async Task<bool> AnyChunkAsync<T>(T[] values, Func<T[], Task<bool>> any)
+    {
+        foreach (var chunk in values.Chunk(IdChunk))
+        {
+            if (await any(chunk))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private async Task<bool> HoldsRecordsAsync(long userId, CancellationToken cancellationToken) =>
@@ -789,10 +894,17 @@ public sealed partial class EfPersonalDataArchiveRestorer(
 
     private object KeyOf(object entity) => context.Entry(entity).Property("Id").CurrentValue!;
 
-    private static string Describe(DbUpdateException exception) =>
-        exception.InnerException is PostgresException { ConstraintName: { } constraint }
-            ? constraint
-            : exception.InnerException?.Message ?? exception.Message;
+    // A unique public-id index refused the row: another account took the identifier meanwhile (a concurrent
+    // restore of the same archive). PostgreSQL names the index; SQLite names the column.
+    internal static bool IsPublicIdConflict(DbUpdateException exception) =>
+        exception.InnerException switch
+        {
+            PostgresException { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: { } constraint } =>
+                constraint.EndsWith("_public_id", StringComparison.Ordinal),
+            SqliteException { SqliteErrorCode: 19 } sqlite =>
+                sqlite.Message.Contains(".public_id", StringComparison.Ordinal),
+            _ => false
+        };
 
     // ----- The field map: the builder's naming, read the other way (archive-format.md, "Mapping per part"). -----
 

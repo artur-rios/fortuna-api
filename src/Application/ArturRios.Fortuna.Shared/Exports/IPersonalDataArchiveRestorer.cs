@@ -28,8 +28,14 @@ public sealed record ArchiveRestoreResult(
 /// <summary>Restores a personal-data archive (docs/archive-format.md) into a user's account, all or nothing.</summary>
 public interface IPersonalDataArchiveRestorer
 {
+    /// <summary>
+    ///     Restores <paramref name="archive" />. The attachment files are stored under keys derived from
+    ///     <paramref name="importId" />, so running the same import again (after the process stopped halfway) first
+    ///     clears whatever the stopped run had stored.
+    /// </summary>
     Task<ArchiveRestoreResult> RestoreAsync(
         long userId,
+        Guid importId,
         Stream archive,
         ArchiveImportMode mode,
         CancellationToken cancellationToken);

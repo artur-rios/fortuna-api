@@ -338,10 +338,246 @@ public sealed class PersonalDataArchiveRestorerTests : IAsyncLifetime
         Assert.Null((await context.Categories.SingleAsync(item => item.PublicId == root)).ParentId);
     }
 
-    private async Task<ArchiveRestoreResult> RestoreAsync(
+    [FunctionalFact]
+    public async Task GivenArchiveRestoredIntoAnotherAccount_WhenRestoredAgain_ThenRefusedAsBelongingElsewhere()
+    {
+        var fixture = await FixtureAsync();
+        var other = await AddUserAsync("Other Owner");
+        var first = await RestoreAsync(fixture, ArchiveImportMode.Empty, intoUser: other.Id);
+        Assert.True(first.Succeeded, first.Reason);
+        var otherKeys = objects.Keys.ToArray();
+
+        var result = await RestoreAsync(fixture, ArchiveImportMode.Empty);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(ArchiveImportMessages.ArchiveCollides, result.Reason);
+        await using var context = CreateContext();
+        Assert.False(await context.Categories.AnyAsync(item => item.UserId == userId));
+        Assert.False(await context.FinancialTransactions.AnyAsync(item => item.UserId == userId));
+        Assert.Equal(otherKeys.Order(), objects.Keys.Order());
+        Assert.Equal("Restoring Owner", (await context.UserProfiles.SingleAsync(item => item.Id == userId)).DisplayName);
+    }
+
+    [FunctionalFact]
+    public async Task GivenArchiveTakenByAnotherAccountInReplaceMode_WhenRestored_ThenRefusedAndTheAccountKept()
+    {
+        var fixture = await FixtureAsync();
+        await AddTagAsync("kept");
+        var other = await AddUserAsync("Other Owner");
+        Assert.True((await RestoreAsync(fixture, ArchiveImportMode.Empty, intoUser: other.Id)).Succeeded);
+
+        var result = await RestoreAsync(fixture, ArchiveImportMode.Replace);
+
+        Assert.Equal(ArchiveImportMessages.ArchiveCollides, result.Reason);
+        await using var context = CreateContext();
+        Assert.Equal("kept", (await context.Tags.SingleAsync(item => item.UserId == userId)).Name);
+    }
+
+    [FunctionalFact]
+    public async Task GivenConstraintTheArchiveBreaks_WhenRestored_ThenTheReasonNamesThePartAndNoIndex()
+    {
+        var archive = Mutate(await FixtureAsync(), "data/categories.json", records =>
+        {
+            Record(records, ArchiveFixtureSeed.Id(2, 2))["name"] = "Housing";
+            Record(records, ArchiveFixtureSeed.Id(2, 2))["normalizedName"] = "HOUSING";
+        });
+
+        var result = await RestoreAsync(archive, ArchiveImportMode.Empty);
+
+        Assert.Equal(string.Format(ArchiveImportMessages.RecordsRefused, "categories"), result.Reason);
+        Assert.DoesNotContain("ix_", result.Reason, StringComparison.Ordinal);
+        await AssertNothingWrittenAsync();
+    }
+
+    [FunctionalFact]
+    public async Task GivenAttachmentOfSizeZero_WhenRestored_ThenRefused()
+    {
+        var archive = Mutate(await FixtureAsync(), "data/attachments.json",
+            records => Record(records, ArchiveFixtureSeed.Id(19, 1))["sizeInBytes"] = 0);
+
+        var result = await RestoreAsync(archive, ArchiveImportMode.Empty);
+
+        Assert.Equal(
+            string.Format(ArchiveImportMessages.FieldInvalid, "attachments", ArchiveFixtureSeed.Id(19, 1), "sizeInBytes",
+                "a positive size is required"),
+            result.Reason);
+        await AssertNothingWrittenAsync();
+    }
+
+    [FunctionalFact]
+    public async Task GivenMissingListedAttachmentOfNegativeSize_WhenRestored_ThenRefused()
+    {
+        var lease = ArchiveFixtureSeed.Id(19, 3);
+        var archive = WithLeaseMissing(await FixtureAsync());
+        archive = Mutate(archive, "data/attachments.json", records => Record(records, lease)["sizeInBytes"] = -5);
+
+        var result = await RestoreAsync(archive, ArchiveImportMode.Empty);
+
+        Assert.Equal(
+            string.Format(ArchiveImportMessages.FieldInvalid, "attachments", lease, "sizeInBytes",
+                "a positive size is required"),
+            result.Reason);
+        await AssertNothingWrittenAsync();
+    }
+
+    [FunctionalFact]
+    public async Task GivenArchivePathOfAnotherAttachment_WhenRestored_ThenRefused()
+    {
+        var second = ArchiveFixtureSeed.Id(19, 2);
+        var firstPath = $"attachments/{ArchiveFixtureSeed.Id(19, 1):N}/receipt.pdf";
+        var archive = Mutate(await FixtureAsync(), "data/attachments.json",
+            records => Record(records, second)["archivePath"] = firstPath);
+
+        var result = await RestoreAsync(archive, ArchiveImportMode.Empty);
+
+        Assert.Equal(
+            string.Format(ArchiveImportMessages.AttachmentPathInvalid, second, firstPath, second.ToString("N")),
+            result.Reason);
+        await AssertNothingWrittenAsync();
+    }
+
+    [FunctionalFact]
+    public async Task GivenMissingAttachmentNoRecordNames_WhenRestored_ThenRefused()
+    {
+        var stray = Guid.Parse("00000019-0000-4000-8000-000000000077");
+        var archive = Rewrite(await FixtureAsync(), files =>
+        {
+            var manifest = JsonNode.Parse(files["manifest.json"])!.AsObject();
+            manifest["missingAttachments"] = new JsonArray(stray.ToString());
+            files["manifest.json"] = Encoding.UTF8.GetBytes(manifest.ToJsonString());
+        });
+
+        var result = await RestoreAsync(archive, ArchiveImportMode.Empty);
+
+        Assert.Equal(string.Format(ArchiveImportMessages.MissingAttachmentUnknown, stray), result.Reason);
+        await AssertNothingWrittenAsync();
+    }
+
+    [FunctionalFact]
+    public async Task GivenFilesAStoppedRunOfTheImportLeft_WhenTheImportRunsAgain_ThenExactlyTheArchivesFilesExist()
+    {
+        var importId = Guid.NewGuid();
+        var receipt = EfPersonalDataArchiveRestorer.StorageKey(userPublicId, importId, ArchiveFixtureSeed.Id(19, 1));
+        var lease = EfPersonalDataArchiveRestorer.StorageKey(userPublicId, importId, ArchiveFixtureSeed.Id(19, 3));
+        await objects.WriteAsync(receipt, new MemoryStream("half a receipt"u8.ToArray()), CancellationToken.None);
+        await objects.WriteAsync(lease, new MemoryStream("stale"u8.ToArray()), CancellationToken.None);
+
+        var result = await RestoreAsync(await FixtureAsync(), ArchiveImportMode.Empty, importId: importId);
+
+        Assert.True(result.Succeeded, result.Reason);
+        await using var context = CreateContext();
+        var keys = await context.Attachments.Select(item => item.StorageKey).ToListAsync();
+        Assert.Equal(keys.Order(), objects.Keys.Order());
+        Assert.Contains(receipt, keys);
+        Assert.Equal("receipt one", await ReadObjectAsync(receipt));
+        Assert.Equal("lease", await ReadObjectAsync(lease));
+    }
+
+    [FunctionalFact]
+    public async Task GivenImportAlreadyRestored_WhenRunAgainInReplaceMode_ThenRefusedAndItsFilesKept()
+    {
+        var importId = Guid.NewGuid();
+        var fixture = await FixtureAsync();
+        Assert.True((await RestoreAsync(fixture, ArchiveImportMode.Empty, importId: importId)).Succeeded);
+        var keys = objects.Keys.Order().ToArray();
+
+        var result = await RestoreAsync(fixture, ArchiveImportMode.Replace, importId: importId);
+
+        Assert.Equal(ArchiveImportMessages.ImportAlreadyRestored, result.Reason);
+        Assert.Equal(keys, objects.Keys.Order());
+        Assert.Empty(ArchiveComparer.Compare(fixture, await ArchiveAsync()));
+    }
+
+    [FunctionalFact]
+    public async Task GivenReplaceThatFails_WhenRestored_ThenTheOldRowsAndFilesStay()
+    {
+        var fixture = await FixtureAsync();
+        Assert.True((await RestoreAsync(fixture, ArchiveImportMode.Empty)).Succeeded);
+        var keys = objects.Keys.Order().ToArray();
+        var before = await ArchiveAsync();
+
+        var result = await RestoreAsync(fixture, ArchiveImportMode.Replace, new FailingOnSecondWriteStore(objects));
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(keys, objects.Keys.Order());
+        Assert.Empty(ArchiveComparer.Compare(before, await ArchiveAsync()));
+        Assert.Equal("receipt one", await ReadObjectAsync(
+            (await ReadAttachmentAsync(ArchiveFixtureSeed.Id(19, 1))).StorageKey));
+    }
+
+    [FunctionalFact]
+    public async Task GivenOnlySoftDeletedRecords_WhenRestoredInEmptyMode_ThenRefusedAccountNotEmpty()
+    {
+        await using (var context = CreateContext())
+        {
+            var user = await context.UserProfiles.SingleAsync(item => item.Id == userId);
+            var tag = new Tag(user, "gone", Now.AddDays(-2));
+            tag.SoftDelete(Now.AddDays(-1));
+            context.Add(tag);
+            await context.SaveChangesAsync();
+        }
+
+        var result = await RestoreAsync(await FixtureAsync(), ArchiveImportMode.Empty);
+
+        Assert.Equal(ArchiveImportMessages.AccountNotEmpty, result.Reason);
+    }
+
+    [FunctionalFact]
+    public async Task GivenCancellationMidway_WhenRestored_ThenItThrowsAndNothingRemains()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var store = new CancellingOnSecondWriteStore(objects, cancellation);
+
+        var fixture = await FixtureAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            RestoreAsync(fixture, ArchiveImportMode.Empty, store, cancellationToken: cancellation.Token));
+
+        await AssertNothingWrittenAsync();
+    }
+
+    private async Task<Domain.Attachments.Attachment> ReadAttachmentAsync(Guid publicId)
+    {
+        await using var context = CreateContext();
+
+        return await context.Attachments.SingleAsync(item => item.PublicId == publicId);
+    }
+
+    private static byte[] WithLeaseMissing(byte[] archive)
+    {
+        var lease = ArchiveFixtureSeed.Id(19, 3);
+        var path = $"attachments/{lease:N}/lease.txt";
+        archive = Rewrite(archive, files =>
+        {
+            files.Remove(path);
+            var manifest = JsonNode.Parse(files["manifest.json"])!.AsObject();
+            manifest["attachments"] = new JsonArray(manifest["attachments"]!.AsArray()
+                .Where(item => item!.GetValue<string>() != path)
+                .Select(item => item!.DeepClone())
+                .ToArray());
+            manifest["missingAttachments"] = new JsonArray(lease.ToString());
+            files["manifest.json"] = Encoding.UTF8.GetBytes(manifest.ToJsonString());
+        });
+
+        return Mutate(archive, "data/attachments.json", records => Record(records, lease)["archivePath"] = null);
+    }
+
+    private Task<ArchiveRestoreResult> RestoreAsync(
         byte[] archive,
         ArchiveImportMode mode,
-        IAttachmentStore? store = null)
+        IAttachmentStore? store = null,
+        Guid? importId = null,
+        long? intoUser = null,
+        CancellationToken cancellationToken = default) =>
+        RestoreIntoAsync(intoUser ?? userId, archive, mode, store, importId ?? Guid.NewGuid(), cancellationToken);
+
+    private async Task<ArchiveRestoreResult> RestoreIntoAsync(
+        long user,
+        byte[] archive,
+        ArchiveImportMode mode,
+        IAttachmentStore? store,
+        Guid importId,
+        CancellationToken cancellationToken)
     {
         await using var context = CreateContext();
         var restorer = new EfPersonalDataArchiveRestorer(
@@ -350,7 +586,18 @@ public sealed class PersonalDataArchiveRestorerTests : IAsyncLifetime
             new FixedTimeProvider(Now),
             NullLogger<EfPersonalDataArchiveRestorer>.Instance);
 
-        return await restorer.RestoreAsync(userId, new MemoryStream(archive), mode, CancellationToken.None);
+        return await restorer.RestoreAsync(user, importId, new MemoryStream(archive), mode, cancellationToken);
+    }
+
+    private async Task<(long Id, Guid PublicId)> AddUserAsync(string name)
+    {
+        await using var context = CreateContext();
+        var usd = await context.Currencies.SingleAsync(item => item.Code == "USD");
+        var user = new UserProfile(Guid.NewGuid(), name, usd, Now.AddDays(-1));
+        context.Add(user);
+        await context.SaveChangesAsync();
+
+        return (user.Id, user.PublicId);
     }
 
     private async Task<byte[]> ArchiveAsync()
@@ -429,6 +676,12 @@ public sealed class PersonalDataArchiveRestorerTests : IAsyncLifetime
             var document = JsonNode.Parse(files[path])!.AsObject();
             change(document["records"]!.AsArray());
             files[path] = Encoding.UTF8.GetBytes(document.ToJsonString());
+
+            // The manifest counts the records of each part: keep it in step.
+            var manifest = JsonNode.Parse(files["manifest.json"])!.AsObject();
+            manifest["parts"]!.AsArray().OfType<JsonObject>()
+                .Single(part => part["path"]!.GetValue<string>() == path)["count"] = document["records"]!.AsArray().Count;
+            files["manifest.json"] = Encoding.UTF8.GetBytes(manifest.ToJsonString());
         });
 
     private static byte[] Rewrite(byte[] archive, Action<Dictionary<string, byte[]>> change)
@@ -470,6 +723,35 @@ public sealed class PersonalDataArchiveRestorerTests : IAsyncLifetime
     private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    /// <summary>A store that accepts the first file and is cancelled on the second, as a stopping host would.</summary>
+    private sealed class CancellingOnSecondWriteStore(
+        RecordingAttachmentStore inner,
+        CancellationTokenSource cancellation) : IAttachmentStore
+    {
+        private int writes;
+
+        public async Task WriteAsync(string key, Stream content, CancellationToken cancellationToken)
+        {
+            if (++writes == 2)
+            {
+                await cancellation.CancelAsync();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            await inner.WriteAsync(key, content, cancellationToken);
+        }
+
+        public Task<AttachmentReadResult> OpenReadAsync(string key, CancellationToken cancellationToken) =>
+            inner.OpenReadAsync(key, cancellationToken);
+
+        public Task DeleteAsync(string key, CancellationToken cancellationToken) =>
+            inner.DeleteAsync(key, cancellationToken);
+
+        public Task<bool> IsHealthyAsync(CancellationToken cancellationToken) => Task.FromResult(true);
+
+        public Task<bool> IsReachableAsync(CancellationToken cancellationToken) => Task.FromResult(true);
     }
 
     /// <summary>A store that accepts the first file and fails on the second, as a full volume would.</summary>
@@ -526,7 +808,8 @@ public sealed class SqlitePersonalDataArchiveRestorerTests
                     objects,
                     TimeProvider.System,
                     NullLogger<EfPersonalDataArchiveRestorer>.Instance)
-                .RestoreAsync(user.Id, new MemoryStream(fixture), ArchiveImportMode.Empty, CancellationToken.None);
+                .RestoreAsync(user.Id, Guid.NewGuid(), new MemoryStream(fixture), ArchiveImportMode.Empty,
+                    CancellationToken.None);
         }
 
         Assert.True(result.Succeeded, result.Reason);
@@ -539,4 +822,36 @@ public sealed class SqlitePersonalDataArchiveRestorerTests
         var differences = ArchiveComparer.Compare(fixture, built.Archive!.Content);
         Assert.True(differences.Count == 0, string.Join(Environment.NewLine, differences));
     }
+}
+
+/// <summary>
+///     A unique violation raised after the pre-check (a concurrent restore of the same archive) is told apart: on a
+///     public-id index it is the same collision; on any other rule it is not.
+/// </summary>
+public sealed class ArchiveRestoreConflictTests
+{
+    [UnitFact]
+    public void GivenUniqueViolationOnAPublicIdIndex_WhenClassified_ThenItIsACollision()
+    {
+        Assert.True(EfPersonalDataArchiveRestorer.IsPublicIdConflict(Postgres("23505", "ix_tag_public_id")));
+        Assert.True(EfPersonalDataArchiveRestorer.IsPublicIdConflict(
+            Sqlite("SQLite Error 19: 'UNIQUE constraint failed: tag.public_id'.")));
+    }
+
+    [UnitFact]
+    public void GivenOtherViolations_WhenClassified_ThenTheyAreNotCollisions()
+    {
+        Assert.False(EfPersonalDataArchiveRestorer.IsPublicIdConflict(
+            Postgres("23505", "ix_category_user_id_normalized_name")));
+        Assert.False(EfPersonalDataArchiveRestorer.IsPublicIdConflict(Postgres("23514", "ck_tag_public_id")));
+        Assert.False(EfPersonalDataArchiveRestorer.IsPublicIdConflict(
+            Sqlite("SQLite Error 19: 'UNIQUE constraint failed: category.user_id, category.normalized_name'.")));
+        Assert.False(EfPersonalDataArchiveRestorer.IsPublicIdConflict(new DbUpdateException("other")));
+    }
+
+    private static DbUpdateException Postgres(string state, string constraint) =>
+        new("failed", new Npgsql.PostgresException("failed", "ERROR", "ERROR", state, constraintName: constraint));
+
+    private static DbUpdateException Sqlite(string message) =>
+        new("failed", new Microsoft.Data.Sqlite.SqliteException(message, 19));
 }
