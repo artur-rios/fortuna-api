@@ -12,7 +12,14 @@ public enum ReplayClaimOutcome
 public sealed record StoredReplay(int Status, IReadOnlyDictionary<string, string> Headers, byte[] Body);
 
 /// <summary>The outcome of a claim, with the stored answer when it is <see cref="ReplayClaimOutcome.Answered" />.</summary>
-public sealed record ReplayClaim(ReplayClaimOutcome Outcome, StoredReplay? Answer);
+public sealed record ReplayClaim(ReplayClaimOutcome Outcome, StoredReplay? Answer)
+{
+    /// <summary>
+    ///     When a <see cref="ReplayClaimOutcome.Claimed" /> claim was made, as stored: it names this delivery's claim, so
+    ///     renewing or releasing it never touches a claim another delivery took over.
+    /// </summary>
+    public DateTimeOffset ClaimedAt { get; init; }
+}
 
 /// <summary>
 ///     What a replay applied, read from the account's journal and stored mappings under its replay id: the versions of
@@ -36,6 +43,9 @@ public static class ReplayReceipts
 {
     /// <summary>How long a claim without an answer holds; an older one was left by a delivery that died, and is taken over.</summary>
     public static readonly TimeSpan ClaimTimeout = TimeSpan.FromMinutes(2);
+
+    /// <summary>How often a running delivery renews its claim.</summary>
+    public static readonly TimeSpan ClaimRenewal = TimeSpan.FromSeconds(30);
 
     /// <summary>
     ///     Whether an answer with <paramref name="status" /> is kept as the replay's receipt: a success, or a refusal the
@@ -64,9 +74,27 @@ public interface IReplayReceiptStore
 
     /// <summary>
     ///     What the replay applied in the account (the crash rule): the journal rows carrying its replay id, its stored
-    ///     superseded mappings, and the current version of every mapping's server record the rows do not name.
+    ///     superseded mappings, and the current version of every mapping's server record the rows do not name. When it
+    ///     applied anything, each of <paramref name="assignedIds" /> named by none of those is added as its record is now
+    ///     (a later write moved its journal row to itself): at its current version, or removed; an id with no row stays
+    ///     out (the replay never made it).
     /// </summary>
-    Task<SyncVersions> AppliedAsync(Guid accountId, string replayId, CancellationToken cancellationToken);
+    Task<SyncVersions> AppliedAsync(
+        Guid accountId,
+        string replayId,
+        IReadOnlyCollection<Guid> assignedIds,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    ///     Renews this delivery's claim made (or last renewed) at <paramref name="claimedAt" />: the new claim time, or
+    ///     null when the claim is no longer this delivery's (completed, released or taken over).
+    /// </summary>
+    Task<DateTimeOffset?> RenewAsync(
+        Guid accountId,
+        string replayId,
+        DateTimeOffset claimedAt,
+        DateTimeOffset now,
+        CancellationToken cancellationToken);
 
     /// <summary>Keeps <paramref name="answer" /> as the replay's receipt; a receipt already completed keeps its answer.</summary>
     Task CompleteAsync(
@@ -76,6 +104,9 @@ public interface IReplayReceiptStore
         DateTimeOffset now,
         CancellationToken cancellationToken);
 
-    /// <summary>Removes the replay's claim, unless it was completed: a later delivery runs the write.</summary>
-    Task ReleaseAsync(Guid accountId, string replayId, CancellationToken cancellationToken);
+    /// <summary>
+    ///     Removes this delivery's claim, made (or last renewed) at <paramref name="claimedAt" />, unless it was completed
+    ///     or another delivery took it over: a later delivery runs the write.
+    /// </summary>
+    Task ReleaseAsync(Guid accountId, string replayId, DateTimeOffset claimedAt, CancellationToken cancellationToken);
 }

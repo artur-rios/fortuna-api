@@ -235,6 +235,134 @@ public sealed class ReplayReceiptTests : IAsyncLifetime
         Assert.Empty(SyncHeadersTests.Versions(repeat).Versions);
     }
 
+    [FunctionalTheory]
+    [InlineData("changed")]
+    [InlineData("removed")]
+    public async Task GivenRecordTheReplayMadeWrittenSince_WhenItsReceiptIsLost_ThenTheCrashRuleStillNamesIt(string since)
+    {
+        // R30: the replay made a transaction and a counterparty; a later write without a replay id moved the
+        // transaction's journal row to itself. The crash rule's answer still names the transaction, as it is now, so
+        // the device's settle keeps (or removes) it rather than dropping an assigned id it never heard about.
+        await using var factory = Start();
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var setup = await AccountSetupAsync(client);
+        var transaction = Guid.NewGuid();
+        var counterparty = Guid.NewGuid();
+        var ids = new Dictionary<string, Guid>
+        {
+            [SyncRoles.Id] = transaction,
+            [SyncRoles.Counterparty("ACME")] = counterparty
+        };
+        var replay = Guid.NewGuid();
+        using (var first = await SendAsync(client, HttpMethod.Post, "/api/transactions",
+                   Expense(setup, counterparty: "Acme"), replay, ids))
+        {
+            Assert.Equal(HttpStatusCode.Created, first.StatusCode);
+        }
+
+        if (since == "changed")
+        {
+            using var changed = await client.PutAsJsonAsync($"/api/transactions/{transaction}", new
+            {
+                OccurredOn = OnTheTenth,
+                Amount = 75m,
+                Direction = TransactionDirection.Expense,
+                CategoryId = setup.Category,
+                Description = "Changed elsewhere",
+                Counterparty = "Acme"
+            });
+            Assert.True(changed.IsSuccessStatusCode, await changed.Content.ReadAsStringAsync());
+        }
+        else
+        {
+            (await client.DeleteAsync($"/api/transactions/{transaction}")).EnsureSuccessStatusCode();
+            (await client.DeleteAsync($"/api/transactions/{transaction}/hard")).EnsureSuccessStatusCode();
+        }
+
+        await LoseReceiptsAsync();
+
+        using var repeat = await SendAsync(client, HttpMethod.Post, "/api/transactions",
+            Expense(setup, counterparty: "Acme"), replay, ids);
+
+        Assert.Equal(HttpStatusCode.OK, repeat.StatusCode);
+        Assert.Equal("true", Header(repeat, SyncHeaders.Replayed));
+        var (versions, purged) = SyncHeadersTests.Versions(repeat);
+        Assert.Equal(await VersionAsync(counterparty), versions[counterparty]);
+        if (since == "changed")
+        {
+            Assert.Equal(await VersionAsync(transaction), versions[transaction]);
+            Assert.DoesNotContain(transaction, purged);
+        }
+        else
+        {
+            Assert.Contains(transaction, purged);
+            Assert.False(versions.ContainsKey(transaction));
+        }
+    }
+
+    [FunctionalFact]
+    public async Task GivenDeliveryStillRunning_WhenItsClaimAges_ThenItIsRenewed()
+    {
+        // Only a dead delivery's claim goes stale: a running one renews its claim while it works.
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var factory = Start(services =>
+        {
+            Renewing(services, TimeSpan.FromMilliseconds(100));
+            SyncHeadersTests.CounterpartyStoreProxy.Decorate(services, async (_, _) =>
+            {
+                entered.TrySetResult();
+                await release.Task;
+            });
+        });
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var replay = Guid.NewGuid();
+
+        var running = SendAsync(client, HttpMethod.Post, "/api/counterparties", new { Name = "Acme" }, replay);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        var claimed = await ClaimedAtAsync(replay);
+        var renewed = claimed;
+        for (var wait = 0; wait < 100 && renewed == claimed; wait++)
+        {
+            await Task.Delay(50);
+            renewed = await ClaimedAtAsync(replay);
+        }
+
+        release.SetResult();
+        using var first = await running;
+
+        Assert.True(renewed > claimed, $"The claim made at {claimed:O} was never renewed.");
+        Assert.Equal(HttpStatusCode.Created, first.StatusCode);
+    }
+
+    [FunctionalFact]
+    public async Task GivenClaimTakenOver_WhenTheFirstDeliveryFails_ThenItsReleaseLeavesTheNewerClaim()
+    {
+        // A delivery whose claim another took over (it ran past the timeout) must not release the newer claim.
+        var takenOver = DateTimeOffset.UtcNow.AddMinutes(1);
+        string? replayId = null;
+        await using var factory = Start(services => SyncHeadersTests.CounterpartyStoreProxy.Decorate(services,
+            async (_, _) =>
+            {
+                await using var context = CreateContext();
+                await context.Database.ExecuteSqlRawAsync(
+                    "UPDATE fortuna.replay_receipt SET created_at = {0} WHERE replay_id = {1}", takenOver, replayId!);
+
+                throw new InvalidOperationException("The store failed.");
+            }));
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var replay = Guid.NewGuid();
+        replayId = replay.ToString("D");
+
+        using var failed = await SendAsync(client, HttpMethod.Post, "/api/counterparties", new { Name = "Acme" }, replay);
+
+        Assert.Equal(HttpStatusCode.InternalServerError, failed.StatusCode);
+        await using var after = CreateContext();
+        var claim = await after.ReplayReceipts.SingleAsync();
+        Assert.Null(claim.Status);
+        Assert.Equal(takenOver.UtcTicks / 10, claim.CreatedAt.UtcTicks / 10);
+    }
+
     [FunctionalFact]
     public async Task GivenSupersedingWriteCrashedBetweenCommitAndReceipt_WhenRepeated_ThenCrashRuleAnswersTheMapping()
     {
@@ -813,6 +941,25 @@ public sealed class ReplayReceiptTests : IAsyncLifetime
         EndsOn = new DateOnly(2026, 1, 12),
         Description = "Gym"
     };
+
+    /// <summary>Has a running delivery renew its claim every <paramref name="interval" />.</summary>
+    private static void Renewing(IServiceCollection services, TimeSpan interval)
+    {
+        services.RemoveAll<SyncOptions>();
+        services.AddSingleton(new SyncOptions(true, SyncOptions.DefaultTombstoneDays, SyncOptions.DefaultReceiptDays)
+        {
+            ReceiptClaimRenewal = interval
+        });
+    }
+
+    /// <summary>When the replay's claim was last made or renewed.</summary>
+    private async Task<DateTimeOffset> ClaimedAtAsync(Guid replayId)
+    {
+        await using var context = CreateContext();
+
+        return await context.ReplayReceipts.Where(item => item.ReplayId == replayId.ToString("D"))
+            .Select(item => item.CreatedAt).SingleAsync();
+    }
 
     /// <summary>Removes every receipt, as a crash between the write's commit and its receipt leaves none answered.</summary>
     private async Task LoseReceiptsAsync()

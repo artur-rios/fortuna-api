@@ -69,34 +69,31 @@ public sealed class SyncReplayMiddleware(RequestDelegate next, ILogger<SyncRepla
                 return;
         }
 
+        await using var held = new HeldClaim(
+            receipts, account, replayId, claim.ClaimedAt, sync.ReceiptClaimRenewal, time, logger);
         try
         {
-            var applied = await receipts.AppliedAsync(account, replayId, context.RequestAborted);
+            var applied = await receipts.AppliedAsync(
+                account, replayId, request.AssignedIds.All.Values.ToArray(), context.RequestAborted);
             if (applied.Applied)
             {
-                await AnswerAppliedAsync(context, request, applied, receipts, sync, time);
+                await AnswerAppliedAsync(context, request, applied, held, sync);
 
                 return;
             }
 
-            await RunAsync(context, request, receipts, sync, time);
+            await RunAsync(context, request, held, sync);
         }
         catch
         {
-            await ReleaseAsync(receipts, account, replayId);
+            await held.ReleaseAsync();
             throw;
         }
     }
 
     // The write runs with its answer held back: kept, or the claim released, before a byte of it is sent.
-    private async Task RunAsync(
-        HttpContext context,
-        SyncRequest request,
-        IReplayReceiptStore receipts,
-        SyncOptions sync,
-        TimeProvider time)
+    private async Task RunAsync(HttpContext context, SyncRequest request, HeldClaim claim, SyncOptions sync)
     {
-        var (account, replayId) = (request.AccountId!.Value, request.ReplayId!);
         var prior = context.Features.GetRequiredFeature<IHttpResponseBodyFeature>();
         var held = new HeldBody(prior.Stream, sync.ReceiptBodyLimit);
         var holding = new StreamResponseBodyFeature(held, prior);
@@ -114,7 +111,7 @@ public sealed class SyncReplayMiddleware(RequestDelegate next, ILogger<SyncRepla
         if (held.Sent)
         {
             // Too long to keep: it went out as it was written. A repeat finds what it applied (the crash rule).
-            await ReleaseAsync(receipts, account, replayId);
+            await claim.ReleaseAsync();
 
             return;
         }
@@ -124,13 +121,12 @@ public sealed class SyncReplayMiddleware(RequestDelegate next, ILogger<SyncRepla
         SyncHeaders.Apply(response, request, sync);
         if (ReplayReceipts.IsKept(response.StatusCode))
         {
-            await receipts.CompleteAsync(
-                account, replayId, new StoredReplay(response.StatusCode, Kept(response), held.Content.ToArray()),
-                time.GetUtcNow(), CancellationToken.None);
+            await claim.CompleteAsync(
+                new StoredReplay(response.StatusCode, Kept(response), held.Content.ToArray()));
         }
         else
         {
-            await receipts.ReleaseAsync(account, replayId, CancellationToken.None);
+            await claim.ReleaseAsync();
         }
 
         if (!held.Content.IsEmpty)
@@ -144,9 +140,8 @@ public sealed class SyncReplayMiddleware(RequestDelegate next, ILogger<SyncRepla
         HttpContext context,
         SyncRequest request,
         SyncVersions applied,
-        IReplayReceiptStore receipts,
-        SyncOptions sync,
-        TimeProvider time)
+        HeldClaim claim,
+        SyncOptions sync)
     {
         request.BeginAttempt();
         foreach (var (id, version) in applied.Versions)
@@ -175,9 +170,7 @@ public sealed class SyncReplayMiddleware(RequestDelegate next, ILogger<SyncRepla
         var json = context.RequestServices.GetRequiredService<IOptions<JsonOptions>>().Value.SerializerOptions;
         var body = JsonSerializer.SerializeToUtf8Bytes(
             DataOutput<object?>.New.WithMessage(SyncMessages.ReplayApplied), json);
-        await receipts.CompleteAsync(
-            request.AccountId!.Value, request.ReplayId!, new StoredReplay(response.StatusCode, Kept(response), body),
-            time.GetUtcNow(), CancellationToken.None);
+        await claim.CompleteAsync(new StoredReplay(response.StatusCode, Kept(response), body));
 
         request.Replayed = true;
         response.Headers[SyncHeaders.Replayed] = "true";
@@ -218,17 +211,104 @@ public sealed class SyncReplayMiddleware(RequestDelegate next, ILogger<SyncRepla
             .Where(name => response.Headers.ContainsKey(name))
             .ToDictionary(name => name, name => response.Headers[name].ToString(), StringComparer.OrdinalIgnoreCase);
 
-    // A failed release leaves a claim that times out; it must not hide the failure that led to it.
-    private async Task ReleaseAsync(IReplayReceiptStore receipts, Guid account, string replayId)
+    /// <summary>
+    ///     This delivery's claim while it runs: renewed every <c>renewal</c> so only a dead delivery's claim goes stale,
+    ///     then completed with the answer or released. Renewing and releasing name the claim by its time, so a claim
+    ///     another delivery took over is never touched; once taken over (or gone) it is no longer renewed.
+    /// </summary>
+    private sealed class HeldClaim : IAsyncDisposable
     {
-        try
+        private readonly IReplayReceiptStore receipts;
+        private readonly Guid account;
+        private readonly string replayId;
+        private readonly TimeProvider time;
+        private readonly ILogger logger;
+        private readonly CancellationTokenSource stop = new();
+        private readonly Task renewing;
+        private DateTimeOffset claimedAt;
+        private bool stopped;
+
+        public HeldClaim(
+            IReplayReceiptStore receipts,
+            Guid account,
+            string replayId,
+            DateTimeOffset claimedAt,
+            TimeSpan renewal,
+            TimeProvider time,
+            ILogger logger)
         {
-            await receipts.ReleaseAsync(account, replayId, CancellationToken.None);
+            this.receipts = receipts;
+            this.account = account;
+            this.replayId = replayId;
+            this.claimedAt = claimedAt;
+            this.time = time;
+            this.logger = logger;
+            renewing = RenewAsync(renewal);
         }
-        catch (Exception exception)
+
+        public async Task CompleteAsync(StoredReplay answer)
         {
-            logger.LogWarning(exception, "The claim of replay {ReplayId} was not released; it times out instead",
-                replayId);
+            await StopAsync();
+            await receipts.CompleteAsync(account, replayId, answer, time.GetUtcNow(), CancellationToken.None);
+        }
+
+        // A failed release leaves a claim that times out; it must not hide the failure that led to it.
+        public async Task ReleaseAsync()
+        {
+            await StopAsync();
+            try
+            {
+                await receipts.ReleaseAsync(account, replayId, claimedAt, CancellationToken.None);
+            }
+            catch (Exception exception)
+            {
+                logger.LogWarning(exception, "The claim of replay {ReplayId} was not released; it times out instead",
+                    replayId);
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await StopAsync();
+            stop.Dispose();
+        }
+
+        private async Task StopAsync()
+        {
+            if (stopped)
+            {
+                return;
+            }
+
+            stopped = true;
+            await stop.CancelAsync();
+            await renewing;
+        }
+
+        private async Task RenewAsync(TimeSpan renewal)
+        {
+            try
+            {
+                using var timer = new PeriodicTimer(renewal, time);
+                while (await timer.WaitForNextTickAsync(stop.Token))
+                {
+                    // Not cancelled midway: a renewal that reached the database is known here, so a release names it.
+                    if (await receipts.RenewAsync(account, replayId, claimedAt, time.GetUtcNow(), CancellationToken.None)
+                        is not { } renewed)
+                    {
+                        return;
+                    }
+
+                    claimedAt = renewed;
+                }
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested)
+            {
+            }
+            catch (Exception exception)
+            {
+                logger.LogWarning(exception, "The claim of replay {ReplayId} was not renewed", replayId);
+            }
         }
     }
 

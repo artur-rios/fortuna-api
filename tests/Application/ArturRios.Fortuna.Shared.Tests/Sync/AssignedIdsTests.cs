@@ -85,6 +85,32 @@ public sealed class AssignedIdsTests
     }
 
     [UnitFact]
+    public void GivenNoMappings_WhenRestoredOnTheSharedEmptySet_ThenNothingHappens()
+    {
+        AssignedIds.None.Restore(new Dictionary<Guid, Guid>());
+
+        Assert.Empty(AssignedIds.None.Superseded);
+    }
+
+    [UnitFact]
+    public void GivenMappings_WhenRestoredOnTheSharedEmptySet_ThenRefused()
+    {
+        Assert.Throws<InvalidOperationException>(() =>
+            AssignedIds.None.Restore(new Dictionary<Guid, Guid> { [First] = Second }));
+        Assert.Empty(AssignedIds.None.Superseded);
+    }
+
+    [UnitFact]
+    public void GivenMappings_WhenRestored_ThenSuperseded()
+    {
+        var ids = AssignedIds.CreateEmpty();
+
+        ids.Restore(new Dictionary<Guid, Guid> { [First] = Second });
+
+        Assert.Equal(new Dictionary<Guid, Guid> { [First] = Second }, ids.Superseded);
+    }
+
+    [UnitFact]
     public void GivenSupersededToItself_WhenRead_ThenNotListed()
     {
         Assert.True(AssignedIds.TryParse($$"""{"counterparty:ACME":"{{First:D}}"}""", out var ids));

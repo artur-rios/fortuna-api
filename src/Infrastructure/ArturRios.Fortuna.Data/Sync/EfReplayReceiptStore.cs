@@ -28,6 +28,8 @@ public sealed class EfReplayReceiptStore(AppDbContext context, SyncJournalWriter
     {
         await using var isolated = context.CreateIsolatedContext();
         var userId = await UserOfAsync(isolated, accountId, cancellationToken);
+        // As stored (PostgreSQL keeps microseconds), so the claim time names this claim in later statements.
+        now = Stored(now);
         for (var attempt = 0; attempt < ClaimAttempts; attempt++)
         {
             // One statement: a new claim, or a stale one taken over. Two deliveries taking over one claim queue on its
@@ -47,7 +49,7 @@ public sealed class EfReplayReceiptStore(AppDbContext context, SyncJournalWriter
                 cancellationToken);
             if (claimed > 0)
             {
-                return new ReplayClaim(ReplayClaimOutcome.Claimed, null);
+                return new ReplayClaim(ReplayClaimOutcome.Claimed, null) { ClaimedAt = now };
             }
 
             var receipt = await isolated.ReplayReceipts.AsNoTracking()
@@ -68,7 +70,11 @@ public sealed class EfReplayReceiptStore(AppDbContext context, SyncJournalWriter
         return new ReplayClaim(ReplayClaimOutcome.InProgress, null);
     }
 
-    public async Task<SyncVersions> AppliedAsync(Guid accountId, string replayId, CancellationToken cancellationToken)
+    public async Task<SyncVersions> AppliedAsync(
+        Guid accountId,
+        string replayId,
+        IReadOnlyCollection<Guid> assignedIds,
+        CancellationToken cancellationToken)
     {
         await using var isolated = context.CreateIsolatedContext();
         var userId = await UserOfAsync(isolated, accountId, cancellationToken);
@@ -81,10 +87,49 @@ public sealed class EfReplayReceiptStore(AppDbContext context, SyncJournalWriter
             .Where(item => item.UserId == userId && item.ReplayId == replayId)
             .ToDictionaryAsync(item => item.DeviceId, item => item.ServerId, cancellationToken);
 
-        var versions = new Dictionary<Guid, long>();
-        foreach (var row in rows.Where(row => row.Kind == SyncChangeKind.Upsert))
+        if (rows.Count == 0 && superseded.Count == 0)
         {
-            versions[row.PublicId] = row.Sequence;
+            return new SyncVersions(new Dictionary<Guid, long>(), [], superseded);
+        }
+
+        var versions = new Dictionary<Guid, long>();
+        var purged = new List<Guid>();
+        foreach (var row in rows)
+        {
+            if (row.Kind == SyncChangeKind.Upsert)
+            {
+                versions[row.PublicId] = row.Sequence;
+            }
+            else
+            {
+                purged.Add(row.PublicId);
+            }
+        }
+
+        // A record the replay made under an assigned id whose row a later write took (changed or removed it since): it
+        // is named as it is now, or the device's settle would drop an id the server still holds (FR-SY-14).
+        var moved = assignedIds
+            .Where(id => !versions.ContainsKey(id) && !purged.Contains(id) && !superseded.ContainsKey(id))
+            .Distinct()
+            .ToArray();
+        if (moved.Length > 0)
+        {
+            var current = await isolated.SyncChanges.AsNoTracking()
+                .Where(item => item.UserId == userId && moved.Contains(item.PublicId))
+                .OrderBy(item => item.Sequence)
+                .Select(item => new { item.PublicId, item.Sequence, item.Kind })
+                .ToListAsync(cancellationToken);
+            foreach (var row in current)
+            {
+                if (row.Kind == SyncChangeKind.Upsert)
+                {
+                    versions[row.PublicId] = row.Sequence;
+                }
+                else
+                {
+                    purged.Add(row.PublicId);
+                }
+            }
         }
 
         // A superseding record the replay did not change is named at its current version, read as every write reads it.
@@ -93,10 +138,7 @@ public sealed class EfReplayReceiptStore(AppDbContext context, SyncJournalWriter
             versions[server] = await journal.CurrentVersionAsync(isolated, userId, server, cancellationToken);
         }
 
-        return new SyncVersions(
-            versions,
-            rows.Where(row => row.Kind == SyncChangeKind.Purge).Select(row => row.PublicId).ToArray(),
-            superseded)
+        return new SyncVersions(versions, purged, superseded)
         {
             Range = rows.Count == 0 ? null : new SyncRange(rows[0].Sequence - 1, rows[^1].Sequence)
         };
@@ -132,20 +174,57 @@ public sealed class EfReplayReceiptStore(AppDbContext context, SyncJournalWriter
             cancellationToken);
     }
 
-    public async Task ReleaseAsync(Guid accountId, string replayId, CancellationToken cancellationToken)
+    public async Task<DateTimeOffset?> RenewAsync(
+        Guid accountId,
+        string replayId,
+        DateTimeOffset claimedAt,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
     {
         await using var isolated = context.CreateIsolatedContext();
         var userId = await UserOfAsync(isolated, accountId, cancellationToken);
-        await ExecuteAsync(
+        now = Stored(now);
+        var renewed = await ExecuteAsync(
             isolated,
-            $"DELETE FROM {Receipts} WHERE user_id = @user AND replay_id = @replay AND status IS NULL",
+            $"UPDATE {Receipts} SET created_at = @now " +
+            "WHERE user_id = @user AND replay_id = @replay AND status IS NULL AND created_at = @claimed",
             command =>
             {
                 Parameter(command, "user", userId, DbType.Int64);
                 Parameter(command, "replay", replayId, DbType.String);
+                Parameter(command, "claimed", claimedAt, DbType.DateTimeOffset);
+                Parameter(command, "now", now, DbType.DateTimeOffset);
+            },
+            cancellationToken);
+
+        return renewed > 0 ? now : null;
+    }
+
+    public async Task ReleaseAsync(
+        Guid accountId,
+        string replayId,
+        DateTimeOffset claimedAt,
+        CancellationToken cancellationToken)
+    {
+        await using var isolated = context.CreateIsolatedContext();
+        var userId = await UserOfAsync(isolated, accountId, cancellationToken);
+        // Only this delivery's claim: one another delivery took over (a newer claim time) stays.
+        await ExecuteAsync(
+            isolated,
+            $"DELETE FROM {Receipts} " +
+            "WHERE user_id = @user AND replay_id = @replay AND status IS NULL AND created_at = @claimed",
+            command =>
+            {
+                Parameter(command, "user", userId, DbType.Int64);
+                Parameter(command, "replay", replayId, DbType.String);
+                Parameter(command, "claimed", claimedAt, DbType.DateTimeOffset);
             },
             cancellationToken);
     }
+
+    // A time as PostgreSQL keeps it: UTC, to the microsecond.
+    private static DateTimeOffset Stored(DateTimeOffset time) =>
+        new(time.UtcTicks - time.UtcTicks % (TimeSpan.TicksPerMillisecond / 1000), TimeSpan.Zero);
 
     private static async Task<long> UserOfAsync(AppDbContext context, Guid accountId, CancellationToken cancellationToken) =>
         await context.UserProfiles.AsNoTracking()

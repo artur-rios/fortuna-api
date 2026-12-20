@@ -104,6 +104,11 @@ public sealed class AssignedIds
     /// </summary>
     public void Restore(IReadOnlyDictionary<Guid, Guid> mappings)
     {
+        if (mappings.Count == 0)
+        {
+            return;
+        }
+
         if (ReferenceEquals(this, None))
         {
             throw new InvalidOperationException("The shared empty set never holds a request's mappings.");

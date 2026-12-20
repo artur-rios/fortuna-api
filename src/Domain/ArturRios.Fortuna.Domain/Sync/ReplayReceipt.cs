@@ -2,7 +2,10 @@ using ArturRios.Fortuna.Domain.Guards;
 
 namespace ArturRios.Fortuna.Domain.Sync;
 
-/// <summary>The answer to a replayed request, kept so a second delivery gets the first one's answer.</summary>
+/// <summary>
+///     The answer to a replayed request, kept so a second delivery gets the first one's answer. A claim is completed by
+///     the receipt store's single upsert (<c>EfReplayReceiptStore.CompleteAsync</c>), never through this entity.
+/// </summary>
 public sealed class ReplayReceipt
 {
     private ReplayReceipt()
@@ -32,12 +35,4 @@ public sealed class ReplayReceipt
     public byte[]? Body { get; private set; }
     public DateTimeOffset CreatedAt { get; private set; }
     public DateTimeOffset? CompletedAt { get; private set; }
-
-    public void Complete(int status, string? headersJson, byte[]? body, DateTimeOffset completedAt)
-    {
-        Status = status;
-        HeadersJson = headersJson;
-        Body = body;
-        CompletedAt = completedAt;
-    }
 }

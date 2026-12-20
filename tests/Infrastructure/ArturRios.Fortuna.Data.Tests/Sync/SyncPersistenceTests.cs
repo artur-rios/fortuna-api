@@ -60,8 +60,13 @@ public sealed class SyncPersistenceTests
         {
             userId = (await StoreTestData.SeedAsync(context)).User.Id;
             var receipt = new ReplayReceipt(userId, Guid.NewGuid().ToString("D"), Now);
-            receipt.Complete(201, "{\"a\":1}", [1, 2, 3], Now.AddSeconds(1));
             context.AddRange(receipt, new SyncSuperseded(userId, receipt.ReplayId, deviceId, serverId, Now));
+            // Completed as the receipt store's upsert writes it: the entity has no way to complete itself.
+            var completed = context.Entry(receipt);
+            completed.Property(item => item.Status).CurrentValue = 201;
+            completed.Property(item => item.HeadersJson).CurrentValue = "{\"a\":1}";
+            completed.Property(item => item.Body).CurrentValue = [1, 2, 3];
+            completed.Property(item => item.CompletedAt).CurrentValue = Now.AddSeconds(1);
             await context.SaveChangesAsync();
         }
 

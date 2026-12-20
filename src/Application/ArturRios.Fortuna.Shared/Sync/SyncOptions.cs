@@ -29,4 +29,10 @@ public sealed record SyncOptions(bool Enabled, int TombstoneDays, int ReceiptDay
     ///     not kept (a repeat is then answered by the crash rule). Not a setting: tests lower it.
     /// </summary>
     public int ReceiptBodyLimit { get; init; } = DefaultReceiptBodyLimit;
+
+    /// <summary>
+    ///     How often a running replay renews its claim, well inside <see cref="ReplayReceipts.ClaimTimeout" />, so only a
+    ///     dead delivery's claim goes stale. Not a setting: tests lower it.
+    /// </summary>
+    public TimeSpan ReceiptClaimRenewal { get; init; } = ReplayReceipts.ClaimRenewal;
 }

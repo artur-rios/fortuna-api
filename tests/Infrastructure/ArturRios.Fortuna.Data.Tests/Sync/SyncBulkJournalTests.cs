@@ -516,9 +516,7 @@ public sealed class SyncBulkJournalTests
         await using var context = journal.CreatePlainContext();
         foreach (var owner in new[] { userId, other })
         {
-            var receipt = new ReplayReceipt(owner, $"replay-{owner}", Now);
-            receipt.Complete(201, "{}", [1], Now);
-            context.ReplayReceipts.Add(receipt);
+            context.ReplayReceipts.Add(new ReplayReceipt(owner, $"replay-{owner}", Now));
             context.SyncSuperseded.Add(
                 new SyncSuperseded(owner, $"replay-{owner}", Guid.NewGuid(), Guid.NewGuid(), Now));
         }
