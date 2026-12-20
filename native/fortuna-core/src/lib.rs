@@ -20,6 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod aggregation;
 mod archive_format;
+mod archive_import;
 mod classification;
 mod connection;
 mod export;
@@ -62,6 +63,8 @@ pub const FORTUNA_STATUS_UNAUTHORIZED: c_int = 401;
 pub const FORTUNA_STATUS_NOT_FOUND: c_int = 404;
 /// Initialization was requested while the core was already initialized.
 pub const FORTUNA_STATUS_CONFLICT: c_int = 409;
+/// The upload is larger than the core accepts (a personal-data archive over 512 MiB).
+pub const FORTUNA_STATUS_PAYLOAD_TOO_LARGE: c_int = 413;
 /// Persistence or another unexpected native-core operation failed.
 pub const FORTUNA_STATUS_INTERNAL_ERROR: c_int = 500;
 /// The route is exported for ABI stability but the native core does not implement it; the
@@ -1310,7 +1313,7 @@ mod tests {
         let operations = body["data"]["operations"].as_array().unwrap();
         let not_implemented = body["data"]["notImplemented"].as_array().unwrap();
         // Every eligible route is exported and implemented: none is reported as not implemented.
-        assert_eq!(116, operations.len());
+        assert_eq!(118, operations.len());
         assert!(not_implemented.is_empty());
         assert!(operations.iter().any(|operation| {
             operation["method"] == "POST"
@@ -1342,6 +1345,18 @@ mod tests {
         assert!(operations.iter().any(|operation| {
             operation["method"] == "POST" && operation["path"] == "/api/me/data-export"
         }));
+        assert!(operations.iter().any(|operation| {
+            operation["method"] == "POST"
+                && operation["path"] == "/api/me/data-import"
+                && operation["symbol"] == "fortuna_api_me_data_import_post"
+                && operation["longRunning"] == true
+        }));
+        assert!(operations.iter().any(|operation| {
+            operation["method"] == "GET"
+                && operation["path"] == "/api/me/data-import/{jobId}"
+                && operation["symbol"] == "fortuna_api_me_data_import_by_job_id_get"
+                && operation["longRunning"] == false
+        }));
         assert!(!operations.iter().any(|operation| {
             operation["method"] == "DELETE" && operation["path"] == "/api/users/{id}"
         }));
@@ -1361,7 +1376,7 @@ mod tests {
         let _guard = test_guard();
         stop();
         assert_eq!(
-            116,
+            118,
             NATIVE_OPERATION_FUNCTIONS.len() + NOT_IMPLEMENTED_OPERATION_FUNCTIONS.len()
         );
         for (functions, status) in [
@@ -1423,7 +1438,7 @@ mod tests {
                 )
                 .chain(HAND_WRITTEN_EXPORTS)
                 .collect();
-            assert_eq!(123, symbols.len());
+            assert_eq!(125, symbols.len());
             for symbol in symbols {
                 assert_dispatched(symbol);
             }
@@ -1445,7 +1460,7 @@ mod tests {
                         .map(|(symbol, _)| symbol)
                 })
                 .collect();
-            assert_eq!(123, symbols.len());
+            assert_eq!(125, symbols.len());
             for symbol in symbols {
                 assert_dispatched(symbol);
             }
@@ -11029,5 +11044,690 @@ mod tests {
         assert!(rows.iter().all(|row| row["fileName"] == "a.pdf"));
         stop();
         let _ = std::fs::remove_file(path);
+    }
+
+    /// The personal-data archive import (UC-92, FR-EX-16…22): `cargo test data_import` runs these.
+    mod data_import {
+        use super::*;
+        use std::collections::BTreeMap;
+        use std::io::Write;
+
+        use rust_decimal::Decimal;
+        use std::str::FromStr;
+        use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
+
+        const API_FIXTURE: &str = "tests/fixtures/archives/api-v1.zip";
+        /// The parts a restore never reads (`docs/archive-format.md`).
+        const NEVER_RESTORED: [&str; 6] = [
+            "local-account",
+            "connections",
+            "connection-resources",
+            "processing-consents",
+            "audit-entries",
+            "export-history",
+        ];
+
+        fn fixture() -> Vec<u8> {
+            std::fs::read(API_FIXTURE).unwrap()
+        }
+
+        fn entries(content: &[u8]) -> BTreeMap<String, Vec<u8>> {
+            let mut zip = ZipArchive::new(Cursor::new(content)).unwrap();
+            (0..zip.len())
+                .map(|index| {
+                    let mut entry = zip.by_index(index).unwrap();
+                    let mut bytes = Vec::new();
+                    entry.read_to_end(&mut bytes).unwrap();
+                    (entry.name().unwrap().into_owned(), bytes)
+                })
+                .collect()
+        }
+
+        fn zip_of(entries: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, bytes) in entries {
+                zip.start_file(name.as_str(), SimpleFileOptions::default())
+                    .unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        }
+
+        fn json_of(entries: &BTreeMap<String, Vec<u8>>, name: &str) -> Value {
+            serde_json::from_slice(
+                entries
+                    .get(name)
+                    .unwrap_or_else(|| panic!("{name} missing")),
+            )
+            .unwrap()
+        }
+
+        /// The API's fixture with `change` applied to the records of `part`.
+        fn fixture_with(part: &str, change: impl FnOnce(&mut Vec<Value>)) -> Vec<u8> {
+            let mut files = entries(&fixture());
+            let name = format!("data/{part}.json");
+            let mut document = json_of(&files, &name);
+            change(document["records"].as_array_mut().unwrap());
+            files.insert(name, serde_json::to_vec_pretty(&document).unwrap());
+            zip_of(&files)
+        }
+
+        fn import(token: &str, mode: &str, content: &[u8]) -> Response {
+            call(
+                fortuna_api_me_data_import_post,
+                &serde_json::json!({"token": token,
+                    "body": {"mode": mode, "content": STANDARD.encode(content)}})
+                .to_string(),
+            )
+        }
+
+        fn read_import(token: &str, job: &str) -> Response {
+            call(
+                fortuna_api_me_data_import_by_job_id_get,
+                &serde_json::json!({"token": token, "route": {"jobId": job}}).to_string(),
+            )
+        }
+
+        /// Imports `content` and waits for the import to finish: its job's answer.
+        fn imported(token: &str, mode: &str, content: &[u8]) -> Value {
+            let queued = import(token, mode, content);
+            assert_eq!(FORTUNA_STATUS_ACCEPTED, queued.status, "{}", queued.body);
+            let job = body_of(&queued)["data"]["jobId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(mode, body_of(&queued)["data"]["mode"]);
+            (0..500)
+                .find_map(|_| {
+                    let response = read_import(token, &job);
+                    assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+                    let body = body_of(&response);
+                    if matches!(body["data"]["status"].as_i64(), Some(3 | 4)) {
+                        Some(body["data"].clone())
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        None
+                    }
+                })
+                .expect("the import did not finish")
+        }
+
+        /// The owner's archive, as the core writes it now.
+        fn archive(token: &str) -> Vec<u8> {
+            let queued = call(
+                fortuna_api_me_data_export_post,
+                &serde_json::json!({"token": token}).to_string(),
+            );
+            assert_eq!(FORTUNA_STATUS_ACCEPTED, queued.status, "{}", queued.body);
+            let job = body_of(&queued)["data"]["jobId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let completed = (0..500)
+                .find_map(|_| {
+                    let response = call(
+                        fortuna_api_me_data_export_by_job_id_get,
+                        &serde_json::json!({"token": token, "route": {"jobId": job}}).to_string(),
+                    );
+                    let body = body_of(&response);
+                    match body["data"]["status"].as_i64() {
+                        Some(3) => Some(body),
+                        Some(4) => panic!("the archive failed: {body}"),
+                        _ => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            None
+                        }
+                    }
+                })
+                .expect("the archive did not complete");
+            STANDARD
+                .decode(completed["data"]["contentBase64"].as_str().unwrap())
+                .unwrap()
+        }
+
+        /// `ArchiveComparer`'s rules (`docs/archive-format.md`, "Comparing archives"): the
+        /// account two archives hold, part by part and file by file.
+        fn account_of(content: &[u8]) -> BTreeMap<String, Value> {
+            let files = entries(content);
+            let manifest = json_of(&files, "manifest.json");
+            let mut account = BTreeMap::new();
+            let mut parts: Vec<Value> = manifest["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|part| !NEVER_RESTORED.contains(&part["name"].as_str().unwrap()))
+                .cloned()
+                .collect();
+            parts.sort_by_key(|part| part["name"].as_str().unwrap().to_owned());
+            let sorted = |name: &str| {
+                let mut values: Vec<String> = manifest[name]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("manifest.json has no {name}"))
+                    .iter()
+                    .map(|value| value.as_str().unwrap().to_owned())
+                    .collect();
+                values.sort();
+                serde_json::json!(values)
+            };
+            account.insert(
+                "manifest.json".to_owned(),
+                serde_json::json!({
+                    "schemaVersion": manifest["schemaVersion"],
+                    "archiveType": manifest["archiveType"],
+                    "parts": parts,
+                    "attachments": sorted("attachments"),
+                    "missingAttachments": sorted("missingAttachments"),
+                }),
+            );
+            for part in &parts {
+                let name = part["name"].as_str().unwrap();
+                let schema = part["schema"].as_str().unwrap();
+                account.insert(schema.to_owned(), json_of(&files, schema));
+                let mut records: Vec<Value> =
+                    json_of(&files, part["path"].as_str().unwrap())["records"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|record| canonical_record(name, record))
+                        .collect();
+                records.sort_by_key(|record| {
+                    record
+                        .get("publicId")
+                        .or_else(|| record.get("id"))
+                        .map(Value::to_string)
+                        .unwrap_or_default()
+                });
+                account.insert(name.to_owned(), serde_json::json!(records));
+            }
+            for path in manifest["attachments"].as_array().unwrap() {
+                let path = path.as_str().unwrap();
+                account.insert(
+                    path.to_owned(),
+                    serde_json::json!(STANDARD.encode(&files[path])),
+                );
+            }
+            account
+        }
+
+        fn canonical_record(part: &str, record: &Value) -> Value {
+            let mut object = record.as_object().unwrap().clone();
+            object.remove("userId");
+            object.remove("storageKey");
+            if part == "profile" {
+                object.retain(|name, _| name == "displayName" || name == "displayCurrencyCode");
+            }
+            // Connections are never restored: a null connection matches any.
+            if part == "import-jobs" {
+                object.remove("connectionId");
+            }
+            Value::Object(
+                object
+                    .into_iter()
+                    .map(|(name, value)| (name, canonical_value(value)))
+                    .collect(),
+            )
+        }
+
+        fn canonical_value(value: Value) -> Value {
+            match value {
+                Value::String(text) => {
+                    let money = !text.is_empty()
+                        && text.trim_start_matches('-').split('.').count() <= 2
+                        && text.trim_start_matches('-').split('.').all(|part| {
+                            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                        });
+                    if money {
+                        let number = Decimal::from_str(&text).unwrap().normalize();
+                        return Value::String(format!("money:{number}"));
+                    }
+                    if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(&text) {
+                        return Value::String(format!(
+                            "instant:{}",
+                            instant.with_timezone(&Utc).to_rfc3339()
+                        ));
+                    }
+                    Value::String(text)
+                }
+                Value::Array(items) => {
+                    Value::Array(items.into_iter().map(canonical_value).collect())
+                }
+                other => other,
+            }
+        }
+
+        fn assert_same_account(expected: &[u8], actual: &[u8]) {
+            let (expected, actual) = (account_of(expected), account_of(actual));
+            assert_eq!(
+                expected.keys().collect::<Vec<_>>(),
+                actual.keys().collect::<Vec<_>>()
+            );
+            for (name, value) in &expected {
+                assert_eq!(value, &actual[name], "{name} differs");
+            }
+        }
+
+        fn counts_of(path: &Path) -> (i64, i64) {
+            let connection = Connection::open(path).unwrap();
+            let count = |sql: &str| connection.query_row(sql, [], |row| row.get(0)).unwrap();
+            (
+                count("SELECT count(*) FROM native_offline_record"),
+                count("SELECT count(*) FROM native_operation_job WHERE kind LIKE '/api/imports/%'"),
+            )
+        }
+
+        #[test]
+        fn given_api_fixture_when_imported_into_empty_core_then_archiving_again_matches_fixture() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+
+            let job = imported(&token, "empty", &fixture());
+
+            assert_eq!(3, job["status"], "{job}");
+            assert_eq!("empty", job["mode"]);
+            assert_eq!(Value::Null, job["reason"]);
+            assert_eq!(18, job["counts"]["transactions"], "{job}");
+            assert_eq!(3, job["counts"]["attachments"], "{job}");
+            assert_eq!(1, job["counts"]["profile"], "{job}");
+            assert!(job["expiresAt"].is_string(), "{job}");
+            assert_same_account(&fixture(), &archive(&token));
+            // The import is audited once, as one operation.
+            let audit = call(
+                fortuna_api_audit_entries_get,
+                &serde_json::json!({"token": token}).to_string(),
+            );
+            let imports = body_of(&audit)["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["entityType"] == "DataImport")
+                .count();
+            assert_eq!(1, imports, "{}", audit.body);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_core_with_records_when_imported_empty_then_409_account_not_empty() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            create_account(&token, "10");
+
+            let refused = import(&token, "empty", &fixture());
+
+            assert_eq!(FORTUNA_STATUS_CONFLICT, refused.status, "{}", refused.body);
+            assert_eq!(
+                serde_json::json!(["account-not-empty"]),
+                body_of(&refused)["errors"]
+            );
+            assert_eq!((1, 0), counts_of(&path));
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_replace_twice_when_imported_then_same_records() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let replaced = create_account(&token, "10");
+
+            assert_eq!(3, imported(&token, "replace", &fixture())["status"]);
+            let first = archive(&token);
+            assert_eq!(3, imported(&token, "replace", &fixture())["status"]);
+            let second = archive(&token);
+
+            assert_same_account(&first, &second);
+            assert_same_account(&fixture(), &second);
+            let gone = call(fortuna_api_accounts_by_id_get, &routed(&token, &replaced));
+            assert_eq!(FORTUNA_STATUS_NOT_FOUND, gone.status, "{}", gone.body);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_two_receipts_same_name_when_imported_then_both_kept() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+
+            assert_eq!(3, imported(&token, "empty", &fixture())["status"]);
+
+            let listed = call(
+                fortuna_api_transactions_by_id_attachments_get,
+                &routed(&token, "00000011-0000-4000-8000-000000000001"),
+            );
+            assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+            let mut ids: Vec<String> = body_of(&listed)["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .inspect(|attachment| assert_eq!("receipt.pdf", attachment["fileName"]))
+                .map(|attachment| attachment["id"].as_str().unwrap().to_owned())
+                .collect();
+            ids.sort();
+            assert_eq!(
+                vec![
+                    "00000019-0000-4000-8000-000000000001",
+                    "00000019-0000-4000-8000-000000000002"
+                ],
+                ids
+            );
+            let files = entries(&fixture());
+            for id in ids {
+                let read = call(fortuna_api_attachments_by_id_get, &routed(&token, &id));
+                assert_eq!(FORTUNA_STATUS_OK, read.status, "{}", read.body);
+                let path = format!("attachments/{}/receipt.pdf", id.replace('-', ""));
+                assert_eq!(
+                    STANDARD.encode(&files[&path]),
+                    body_of(&read)["data"]["content"],
+                    "{id}"
+                );
+            }
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_dangling_reference_when_imported_then_failed_and_core_unchanged() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let kept = create_account(&token, "10");
+            let before = archive(&token);
+            let dangling = fixture_with("transactions", |records| {
+                records[0]["categoryId"] =
+                    Value::String("0000000f-0000-4000-8000-00000000dead".to_owned());
+            });
+
+            let job = imported(&token, "replace", &dangling);
+
+            assert_eq!(4, job["status"], "{job}");
+            assert_eq!(Value::Null, job["counts"]);
+            let reason = job["reason"].as_str().unwrap();
+            assert!(reason.contains("transactions"), "{reason}");
+            assert!(reason.contains("categoryId"), "{reason}");
+            assert!(!reason.contains("dead"), "{reason}");
+            let still = call(fortuna_api_accounts_by_id_get, &routed(&token, &kept));
+            assert_eq!(FORTUNA_STATUS_OK, still.status, "{}", still.body);
+            assert_same_account(&before, &archive(&token));
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_archive_over_limit_when_imported_then_refused_with_reason() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let content = fixture();
+            archive_import::set_import_archive_limit_for_test(content.len() - 1);
+
+            let refused = import(&token, "empty", &content);
+            archive_import::set_import_archive_limit_for_test(
+                archive_import::MAX_IMPORT_ARCHIVE_BYTES,
+            );
+
+            assert_eq!(
+                FORTUNA_STATUS_PAYLOAD_TOO_LARGE, refused.status,
+                "{}",
+                refused.body
+            );
+            let reason = body_of(&refused)["errors"][0].as_str().unwrap().to_owned();
+            assert!(reason.contains("size limit"), "{reason}");
+            assert_eq!(Value::Null, body_of(&refused)["data"]);
+            assert_eq!((0, 0), counts_of(&path));
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_import_job_when_read_by_another_token_then_404() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let job = imported(&token, "empty", &fixture());
+            let job_id = job["jobId"].as_str().unwrap().to_owned();
+            let now = "2026-09-09T12:34:56.1234567Z";
+            let other = Uuid::new_v4();
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO native_user_profile(public_id, display_name, created_at, updated_at)
+                     VALUES (?1, 'Other User', ?2, ?2)",
+                    params![other.to_string(), now],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO native_local_account(public_id, user_id, name, secret_hash, created_at, updated_at)
+                     VALUES (?1, ?2, 'Other User', ?3, ?4, ?4)",
+                    params![Uuid::new_v4().to_string(), other.to_string(),
+                        hash_secret("another-horse-battery").unwrap(), now],
+                )
+                .unwrap();
+            drop(connection);
+            let other_token = token_from(&call(
+                fortuna_api_local_accounts_authenticate_post,
+                r#"{"name":"Other User","secret":"another-horse-battery"}"#,
+            ));
+
+            let foreign = read_import(&other_token, &job_id);
+            let unknown = read_import(&token, &Uuid::new_v4().to_string());
+
+            assert_eq!(FORTUNA_STATUS_NOT_FOUND, foreign.status, "{}", foreign.body);
+            assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status, "{}", unknown.body);
+            assert_eq!(
+                serde_json::json!(["The personal data archive import was not found."]),
+                body_of(&foreign)["errors"]
+            );
+            assert_eq!(FORTUNA_STATUS_OK, read_import(&token, &job_id).status);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_statement_totals_apart_from_charges_when_imported_then_kept_and_charges_still_count()
+         {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let statement = "00000007-0000-4000-8000-000000000002";
+            let content = fixture_with("credit-card-statements", |records| {
+                let record = records
+                    .iter_mut()
+                    .find(|record| record["publicId"] == statement)
+                    .unwrap();
+                record["purchaseTotal"] = Value::String("25.5".to_owned());
+                record["amountDue"] = Value::String("30.5".to_owned());
+            });
+
+            assert_eq!(3, imported(&token, "empty", &content)["status"]);
+            assert_same_account(&content, &archive(&token));
+            let card = statement_of(&token, statement)["creditCardId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let charged = charge(
+                &token,
+                &card,
+                "00000002-0000-4000-8000-000000000001",
+                1,
+                "10",
+                "2026-08-20",
+            );
+            let assigned = call(
+                fortuna_api_transactions_by_id_get,
+                &routed(&token, &charged),
+            );
+            assert_eq!(
+                statement,
+                body_of(&assigned)["data"]["statementId"],
+                "{}",
+                assigned.body
+            );
+
+            let files = entries(&archive(&token));
+            let record = json_of(&files, "data/credit-card-statements.json")["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|record| record["publicId"] == statement)
+                .unwrap()
+                .clone();
+            assert_eq!("35.5", record["purchaseTotal"], "{record}");
+            assert_eq!("40.5", record["amountDue"], "{record}");
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_upper_case_attachment_id_when_imported_then_canonical_and_its_file_kept() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let content = fixture_with("attachments", |records| {
+                for record in records.iter_mut() {
+                    let id = record["publicId"].as_str().unwrap().to_uppercase();
+                    record["publicId"] = Value::String(id);
+                }
+            });
+
+            assert_eq!(3, imported(&token, "empty", &content)["status"]);
+
+            let files = entries(&archive(&token));
+            let manifest = json_of(&files, "manifest.json");
+            assert_eq!(serde_json::json!([]), manifest["missingAttachments"]);
+            assert_eq!(3, manifest["attachments"].as_array().unwrap().len());
+            let read = call(
+                fortuna_api_attachments_by_id_get,
+                &routed(&token, "00000019-0000-4000-8000-000000000003"),
+            );
+            assert_eq!(FORTUNA_STATUS_OK, read.status, "{}", read.body);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_running_and_pluggy_jobs_when_imported_and_restarted_then_restored_as_given() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let content = fixture_with("import-jobs", |records| {
+                records[0]["status"] = Value::String("Running".to_owned());
+            });
+            assert_eq!(3, imported(&token, "empty", &content)["status"]);
+
+            stop();
+            assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+            let token = token_from(&call(
+                fortuna_api_local_accounts_authenticate_post,
+                r#"{"name":"Local User","secret":"correct-horse-battery-staple"}"#,
+            ));
+
+            let files = entries(&archive(&token));
+            let jobs = json_of(&files, "data/import-jobs.json")["records"].clone();
+            let job = |id: &str| {
+                jobs.as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|job| job["publicId"] == id)
+                    .unwrap()
+                    .clone()
+            };
+            let excel = job("00000018-0000-4000-8000-000000000001");
+            assert_eq!("Running", excel["status"], "{excel}");
+            assert_eq!(Value::Null, excel["failureReason"], "{excel}");
+            let pluggy = job("00000018-0000-4000-8000-000000000002");
+            assert_eq!("Pluggy", pluggy["sourceType"], "{pluggy}");
+            assert_eq!(
+                "00000017-0000-4000-8000-000000000001",
+                pluggy["connectionId"]
+            );
+            assert_eq!(1, pluggy["importedCount"], "{pluggy}");
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_bad_mode_or_no_archive_when_imported_then_400() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+
+            let mode = import(&token, "merge", &fixture());
+            let missing = call(
+                fortuna_api_me_data_import_post,
+                &serde_json::json!({"token": token, "body": {"mode": "empty"}}).to_string(),
+            );
+
+            assert_eq!(FORTUNA_STATUS_BAD_REQUEST, mode.status, "{}", mode.body);
+            assert_eq!(
+                serde_json::json!(["The mode must be empty or replace."]),
+                body_of(&mode)["errors"]
+            );
+            assert_eq!(
+                FORTUNA_STATUS_BAD_REQUEST, missing.status,
+                "{}",
+                missing.body
+            );
+            assert_eq!(
+                serde_json::json!(["An archive file is required."]),
+                body_of(&missing)["errors"]
+            );
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_not_a_zip_when_imported_then_failed_naming_it() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+
+            let job = imported(&token, "empty", b"not a zip at all");
+
+            assert_eq!(4, job["status"], "{job}");
+            assert_eq!("The archive is not a ZIP file.", job["reason"]);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[cfg(single_connection)]
+        #[test]
+        fn given_single_connection_mode_when_an_archive_is_imported_then_it_is_complete_when_first_polled()
+         {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+
+            let queued = import(&token, "empty", &fixture());
+            assert_eq!(FORTUNA_STATUS_ACCEPTED, queued.status, "{}", queued.body);
+            let job = body_of(&queued)["data"]["jobId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let polled = read_import(&token, &job);
+
+            // The job ran inline, on the one connection, before the request returned.
+            assert_eq!(3, body_of(&polled)["data"]["status"], "{}", polled.body);
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

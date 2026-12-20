@@ -17,7 +17,6 @@ use crate::operation::DEFAULT_CURRENCY;
 
 /// The parts a restore writes (FR-EX-19), the profile first and then dependencies first, the
 /// order a restore writes them in (`docs/archive-format.md`, "Order of writing").
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const RESTORED_PARTS: [&str; 19] = [
     "profile",
     "categories",
@@ -39,6 +38,13 @@ pub(crate) const RESTORED_PARTS: [&str; 19] = [
     "goals",
     "attachments",
 ];
+
+/// What a statement's archived `purchaseTotal` and `amountDue` differ by from the figures the
+/// core derives from its charges, kept aside at a restore (a PDF invoice's own totals, say). The
+/// builder adds them to the derived figures, so the archive's totals round-trip and a charge
+/// added in the core still moves them.
+pub(crate) const PURCHASE_TOTAL_OFFSET: &str = "purchaseTotalOffset";
+pub(crate) const AMOUNT_DUE_OFFSET: &str = "amountDueOffset";
 
 /// The API's column scale for money, `numeric(19, 4)`, and for rates, `numeric(19, 8)`.
 const MONEY_SCALE: u32 = 4;
@@ -244,7 +250,6 @@ struct Part {
     resource: &'static str,
     fields: &'static [Field],
     /// Fields the schema declares and no writer writes; a reader ignores them.
-    #[cfg_attr(not(test), allow(dead_code))]
     schema_only: &'static [&'static str],
 }
 
@@ -709,12 +714,23 @@ pub(crate) fn to_archive_record(
 /// The core's resource, record and kept-aside fields of the archive `record` of `part`. The
 /// record's fields are checked as its schema declares them; the owner's id, schema-only fields
 /// and the attachment's `archivePath` (whose file the reader takes from the archive) are not
-/// part of the result. The core's archive import reads through it; until that route exists only
-/// the tests do, which is why the read path allows dead code outside them.
-#[cfg_attr(not(test), allow(dead_code))]
+/// part of the result. Identifiers are stored in their canonical form (lower case, with dashes),
+/// so a reference always meets the record it names. The reader maps through
+/// `from_archive_record_at`, which can name a record by its position.
+#[cfg(test)]
 pub(crate) fn from_archive_record(
     part: &str,
     record: &Value,
+) -> Result<(String, Value, Option<Value>), ArchiveError> {
+    from_archive_record_at(part, record, None)
+}
+
+/// `from_archive_record` for the record at `position` (from 1) of its part, which a refusal
+/// names when the record has no identifier it can name.
+pub(crate) fn from_archive_record_at(
+    part: &str,
+    record: &Value,
+    position: Option<usize>,
 ) -> Result<(String, Value, Option<Value>), ArchiveError> {
     if part == "profile" {
         return profile_from_record(record);
@@ -724,10 +740,7 @@ pub(crate) fn from_archive_record(
     let object = record
         .as_object()
         .ok_or_else(|| ArchiveError::new(format!("{part}: a record is not an object")))?;
-    let label = object
-        .get("publicId")
-        .or_else(|| object.get("id"))
-        .map_or_else(|| "?".to_owned(), |id| id.to_string().replace('"', ""));
+    let label = archive_label(record, position);
     let refused = |name: &str, reason: &str| {
         ArchiveError::new(format!("{part}: record {label}: {name} {reason}"))
     };
@@ -757,6 +770,10 @@ pub(crate) fn from_archive_record(
                 body.insert("number".to_owned(), core);
             }
             Rule::Core(path) => insert_path(&mut body, path, core),
+            // Kept verbatim, but an identifier in its canonical form, as every other one is.
+            Rule::Aside(_) if matches!(field.kind, Kind::Uuid) => {
+                extra.insert(field.name.to_owned(), core);
+            }
             Rule::Aside(_) => {
                 extra.insert(field.name.to_owned(), value.clone());
             }
@@ -814,9 +831,32 @@ fn profile_record(profile: &Value) -> Result<Value, ArchiveError> {
     Ok(Value::Object(record))
 }
 
+/// The profile part's fields (`docs/archive-format.md`, `profile`).
+const PROFILE_FIELDS: [&str; 9] = [
+    "createdAt",
+    "deletionCascadeId",
+    "displayCurrencyCode",
+    "displayName",
+    "email",
+    "externalSubject",
+    "isDeleted",
+    "publicId",
+    "updatedAt",
+];
+
 /// What a restore takes of the profile: its display name and currency only.
-#[cfg_attr(not(test), allow(dead_code))]
 fn profile_from_record(record: &Value) -> Result<(String, Value, Option<Value>), ArchiveError> {
+    let object = record
+        .as_object()
+        .ok_or_else(|| ArchiveError::new("profile: a record is not an object"))?;
+    if let Some(unknown) = object
+        .keys()
+        .find(|name| !PROFILE_FIELDS.contains(&name.as_str()))
+    {
+        return Err(ArchiveError::new(format!(
+            "profile: {unknown} is not a field of the part"
+        )));
+    }
     let text = |name: &str| {
         record
             .get(name)
@@ -936,7 +976,6 @@ fn computed_value(
 }
 
 /// The core's value of the archive's `value` of `field`, checked as the schema declares it.
-#[cfg_attr(not(test), allow(dead_code))]
 fn archive_value(field: &Field, value: &Value) -> Result<Value, &'static str> {
     if value.is_null() {
         return if field.nullable {
@@ -948,8 +987,8 @@ fn archive_value(field: &Field, value: &Value) -> Result<Value, &'static str> {
     let text = value.as_str();
     match field.kind {
         Kind::Uuid => text
-            .filter(|text| text.len() == 36 && Uuid::parse_str(text).is_ok())
-            .map(|_| value.clone())
+            .and_then(canonical_uuid)
+            .map(Value::String)
             .ok_or("is not a uuid"),
         Kind::Text => text.map(|_| value.clone()).ok_or("is not a string"),
         Kind::Date => text
@@ -971,17 +1010,14 @@ fn archive_value(field: &Field, value: &Value) -> Result<Value, &'static str> {
             .and_then(|text| names.iter().find(|(name, _)| *name == text))
             .map(|(_, number)| Value::from(*number))
             .ok_or("is not one of the enum's names"),
-        Kind::UuidList => {
-            let ids = value.as_array().ok_or("is not a list of uuids")?;
-            if ids.iter().all(|id| {
-                id.as_str()
-                    .is_some_and(|id| id.len() == 36 && Uuid::parse_str(id).is_ok())
-            }) {
-                Ok(value.clone())
-            } else {
-                Err("is not a list of uuids")
-            }
-        }
+        Kind::UuidList => value
+            .as_array()
+            .ok_or("is not a list of uuids")?
+            .iter()
+            .map(|id| id.as_str().and_then(canonical_uuid).map(Value::String))
+            .collect::<Option<Vec<Value>>>()
+            .map(Value::Array)
+            .ok_or("is not a list of uuids"),
         Kind::Json => serde_json::to_string(value)
             .map(Value::String)
             .map_err(|_| "is not JSON"),
@@ -1010,7 +1046,6 @@ fn money_text(value: &Value, scale: u32) -> Option<Value> {
     Some(Value::String(decimal.to_string()))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn is_decimal_text(text: &str) -> bool {
     let unsigned = text.strip_prefix('-').unwrap_or(text);
     let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, "0"));
@@ -1052,7 +1087,6 @@ fn lookup<'a>(body: &'a Value, path: &str) -> Option<&'a Value> {
         .try_fold(body, |value, name| value.get(name))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn insert_path(body: &mut Map<String, Value>, path: &str, value: Value) {
     match path.split_once('.') {
         None => {
@@ -1067,6 +1101,31 @@ fn insert_path(body: &mut Map<String, Value>, path: &str, value: Value) {
             }
         }
     }
+}
+
+/// An archive uuid in its canonical form, lower case with dashes; the archive writes it so, and
+/// a reader accepts any case of it.
+pub(crate) fn canonical_uuid(text: &str) -> Option<String> {
+    (text.len() == 36)
+        .then(|| Uuid::parse_str(text).ok())
+        .flatten()
+        .map(|id| id.hyphenated().to_string())
+}
+
+/// An archive record's name for a refusal: its `publicId` when it is a uuid, its `id` when it is
+/// an integer, else its position in the part. Never the raw value, which may be anything.
+pub(crate) fn archive_label(record: &Value, position: Option<usize>) -> String {
+    if let Some(id) = record
+        .get("publicId")
+        .and_then(Value::as_str)
+        .and_then(canonical_uuid)
+    {
+        return id;
+    }
+    if let Some(number) = record.get("id").filter(|id| id.is_i64() || id.is_u64()) {
+        return number.to_string();
+    }
+    position.map_or_else(|| "?".to_owned(), |position| format!("#{position}"))
 }
 
 /// The record's id for a refusal: its uuid or number only, so the reason holds no record data.
@@ -1705,5 +1764,74 @@ mod tests {
         record["goalIds"] = json!([]);
         assert!(from_archive_record("financial-accounts", &record).is_ok());
         assert!(from_archive_record("audit-entries", &record).is_err());
+    }
+
+    #[test]
+    fn given_record_with_a_raw_id_when_read_then_the_reason_never_echoes_it() {
+        let mut record = to_archive_record(
+            "tags",
+            &parse(
+                r#"{"id":"c0000003-0000-4000-8000-000000000001","name":"Food","isDeleted":false,
+                "createdAt":"2026-07-28T12:00:00Z","updatedAt":"2026-07-28T12:00:00Z"}"#,
+            ),
+            None,
+        )
+        .unwrap();
+        record["publicId"] = json!("correct-horse-battery-staple");
+
+        let error = from_archive_record("tags", &record)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("tags"), "{error}");
+        assert!(error.contains("publicId"), "{error}");
+        assert!(!error.contains("correct-horse"), "{error}");
+
+        // An imported record's id that is not an integer is not echoed either.
+        let imported = json!({"amount": null, "externalId": null,
+            "importJobId": "00000018-0000-4000-8000-000000000001", "occurredOn": null,
+            "outcome": "Imported", "rawPayload": {}, "rejectionReason": null,
+            "id": "correct-horse-battery-staple"});
+        let error = from_archive_record("imported-records", &imported)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("id"), "{error}");
+        assert!(!error.contains("correct-horse"), "{error}");
+    }
+
+    #[test]
+    fn given_upper_case_uuids_when_read_then_stored_lower_case_with_dashes() {
+        let record = json!({"contentType": "application/pdf",
+            "createdAt": "2026-07-28T12:00:00+00:00", "deletionCascadeId": null,
+            "fileName": "receipt.pdf", "isDeleted": false,
+            "publicId": "00000019-0000-4000-8000-00000000000A", "sizeInBytes": 3,
+            "storageKey": "attachments/seed/one",
+            "transactionId": "00000011-0000-4000-8000-00000000000B",
+            "updatedAt": "2026-07-28T12:00:00+00:00",
+            "archivePath": "attachments/0000001900004000800000000000000A/receipt.pdf"});
+
+        let (_, body, _) = from_archive_record("attachments", &record).unwrap();
+
+        assert_eq!("00000019-0000-4000-8000-00000000000a", body["id"]);
+        assert_eq!(
+            "00000011-0000-4000-8000-00000000000b",
+            body["transactionId"]
+        );
+    }
+
+    #[test]
+    fn given_profile_with_an_unknown_field_when_read_then_refused_naming_it() {
+        let record = json!({"createdAt": "2026-06-12T12:00:00+00:00",
+            "deletionCascadeId": null, "displayCurrencyCode": "BRL",
+            "displayName": "Owner", "email": null, "externalSubject": null,
+            "isDeleted": false, "publicId": "00000001-0000-4000-8000-000000000001",
+            "updatedAt": "2026-06-12T12:00:00+00:00", "nickname": "x"});
+
+        let error = from_archive_record("profile", &record)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("profile"), "{error}");
+        assert!(error.contains("nickname"), "{error}");
     }
 }

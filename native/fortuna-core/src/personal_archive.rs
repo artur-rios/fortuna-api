@@ -339,13 +339,26 @@ fn derive(snapshot: &mut PersonalDataSnapshot) -> HashMap<String, Vec<u8>> {
             .as_str()
             .unwrap_or_default()
             .to_lowercase();
+        // A restored statement whose archived totals differ from its charges keeps the
+        // difference aside (`archive_format::PURCHASE_TOTAL_OFFSET`): the totals round-trip, and
+        // a charge added in the core still counts.
+        let offset = |name: &str| {
+            record
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get(name))
+                .and_then(value_decimal)
+                .unwrap_or(Decimal::ZERO)
+        };
         let purchases =
-            crate::statement::purchase_total(charges.get(&id).map_or(&[][..], Vec::as_slice));
+            crate::statement::purchase_total(charges.get(&id).map_or(&[][..], Vec::as_slice))
+                + offset(archive_format::PURCHASE_TOTAL_OFFSET);
         let figure = |name: &str| value_decimal(&record.body[name]).unwrap_or(Decimal::ZERO);
         let amount_due = figure("previousBalance") - figure("paymentsReceived")
             + purchases
             + figure("foreignTaxTotal")
-            + figure("otherEntries");
+            + figure("otherEntries")
+            + offset(archive_format::AMOUNT_DUE_OFFSET);
         if let Some(object) = record.body.as_object_mut() {
             object.insert(
                 "purchaseTotal".to_owned(),
@@ -387,7 +400,13 @@ fn derive(snapshot: &mut PersonalDataSnapshot) -> HashMap<String, Vec<u8>> {
             .get("content")
             .and_then(Value::as_str)
             .and_then(|encoded| STANDARD.decode(encoded).ok());
-        let id = object.get("id").and_then(Value::as_str).map(str::to_owned);
+        // Keyed by the canonical id, the form the record's `publicId` is written in, whatever
+        // form the core stored.
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .map(|id| id.hyphenated().to_string());
         match (content, id) {
             (Some(content), Some(id)) => {
                 object.insert("sizeInBytes".to_owned(), Value::from(content.len()));
@@ -1665,6 +1684,27 @@ mod tests {
                 assert!(paths.contains(&record["archivePath"].as_str().unwrap()));
             }
         }
+    }
+
+    #[test]
+    fn given_attachment_stored_under_an_upper_case_id_when_archived_then_its_file_is_kept() {
+        let upper = id(19, 9).to_uppercase();
+        let (path, store, owner, export) = small_store(vec![seed(
+            "attachments",
+            json!({"id": upper, "transactionId": id(11, 1), "fileName": "scan.pdf",
+                "contentType": "application/pdf", "sizeInBytes": 3, "content": "JVBE",
+                "isDeleted": false, "createdAt": at(7, 28), "updatedAt": at(7, 28)}),
+        )]);
+
+        let archive = archive_of(&store, owner, export);
+
+        let manifest = json_of(&archive, "manifest.json");
+        assert_eq!(json!([]), manifest["missingAttachments"], "{manifest}");
+        let file = format!("attachments/{}/scan.pdf", id(19, 9).replace('-', ""));
+        assert_eq!(json!([file]), manifest["attachments"], "{manifest}");
+        assert_eq!(b"%PD".as_slice(), archive[&file].as_slice());
+        drop(store);
+        remove_database(&path);
     }
 
     fn id_of_missing() -> String {

@@ -1739,11 +1739,14 @@ pub(crate) fn job_output(job: &Value, imported: &[Value]) -> Value {
     })
 }
 
+/// The job's `TransactionSourceType`. Manual and Pluggy jobs are only ever restored from a
+/// personal-data archive, never run.
 fn source_type(job: &Value) -> i64 {
-    if job["kind"].as_str() == Some(EXCEL) {
-        SOURCE_EXCEL
-    } else {
-        SOURCE_PDF
+    match job["kind"].as_str() {
+        Some(EXCEL) => SOURCE_EXCEL,
+        Some("/api/imports/manual") => 1,
+        Some("/api/imports/pluggy") => 2,
+        _ => SOURCE_PDF,
     }
 }
 

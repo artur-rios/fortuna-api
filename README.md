@@ -149,7 +149,7 @@ the domain model; changing providers requires no application-code change.
 
 The desktop client can instead embed the native core without starting the HTTP host or opening a
 listening socket. It ships `fortuna_core.dll` on Windows or `libfortuna_core.so` on Linux together
-with the generated C header. It has 116 generated offline route exports. Capability discovery
+with the generated C header. It has 118 generated offline route exports. Capability discovery
 lists the ones the native core implements, the ones it exports but does not implement yet (file
 imports, data-set exports, reports, projections, transfers, installment plans, statements and a few
 computed views, which answer `501`), and the network-dependent routes that remain HTTP-only. The

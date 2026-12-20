@@ -198,7 +198,7 @@ Core resource: statements (child of credit-cards).
 
 | Archive field | Type | Core field | Notes |
 |---|---|---|---|
-| `amountDue` | decimal string | *derived* | `previousBalance - paymentsReceived + purchaseTotal + foreignTaxTotal + otherEntries`, computed by the core for every statement, restored ones included |
+| `amountDue` | decimal string | *derived* | `previousBalance - paymentsReceived + purchaseTotal + foreignTaxTotal + otherEntries`, computed by the core for every statement, restored ones included, plus the offset a restore kept (rule 6) |
 | `closingDate` | date | `closingDate` |  |
 | `createdAt` | date-time | `createdAt` | written as given; restore does not stamp it |
 | `creditCardId` | uuid | `creditCardId` |  |
@@ -212,7 +212,7 @@ Core resource: statements (child of credit-cards).
 | `periodStart` | date | `periodStart` |  |
 | `previousBalance` | decimal string | `previousBalance` |  |
 | `publicId` | uuid | `id` | identity kept: restore stores the archive id as the record id |
-| `purchaseTotal` | decimal string | *derived* | the live charges with this `statementId`, expenses less earnings, computed by the core for every statement, restored ones included, as the API refreshes it |
+| `purchaseTotal` | decimal string | *derived* | the live charges with this `statementId`, expenses less earnings, computed by the core for every statement, restored ones included, as the API refreshes it, plus the offset a restore kept (rule 6) |
 | `settlementTransactionId` | uuid, nullable | `settlementTransactionId` |  |
 | `status` | enum name | `status` | enum, see Encodings |
 | `updatedAt` | date-time | `updatedAt` | written as given; restore does not stamp it (soft-deleted records keep their `updatedAt`) |
@@ -584,9 +584,11 @@ Core fields not in the archive (*derived, not archived*):
 6. **Totals and counts.** A statement's `purchaseTotal` and `amountDue` are *derived*: the core
    computes them from the statement's live charges every time it writes the archive, for
    restored statements too, so a restored open statement that gains charges in the core never
-   carries frozen totals. An archive whose totals agree with its charges (any archive the API
-   wrote from consistent data) round-trips unchanged; one whose totals disagree is corrected on
-   the core's next export. The counts of an import job are *kept aside*: the core stores and
+   carries frozen totals. Where an archive's totals differ from what its charges give (a PDF
+   invoice's own figures, say), the restore keeps the difference aside as an offset
+   (`purchaseTotalOffset`, `amountDueOffset`) and the core adds it to the totals it computes:
+   every archive round-trips unchanged, and a charge added in the core still moves the totals
+   by its amount. The counts of an import job are *kept aside*: the core stores and
    writes back the archive's values, and counts the job's records only for jobs it created. The
    API restorer writes the archive's values for both.
 7. **Never re-run.** An import job in an archive (`Pending`, `Running`, `Pluggy`, `Manual`

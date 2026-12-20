@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::operation::{
-    OperationRequest, currency_minor_units, currency_supported, query_value, with_reference_names,
+    DEFAULT_CURRENCY, OperationRequest, currency_minor_units, currency_supported, query_value,
+    with_reference_names,
 };
 use super::transfer;
 use super::{
@@ -83,7 +84,7 @@ pub(crate) fn search_transactions(
             .ok()
             .flatten()
             .and_then(|profile| profile["displayCurrency"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| "BRL".to_owned())
+            .unwrap_or_else(|| DEFAULT_CURRENCY.to_owned())
             .trim()
             .to_ascii_uppercase(),
     };

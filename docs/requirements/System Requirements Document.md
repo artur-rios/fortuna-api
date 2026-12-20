@@ -874,7 +874,7 @@ request is `{"token":"...","route":{...},"query":{...},"body":{...}}`; `body` is
 HTTP JSON body. Anonymous local-account operations may pass that body directly. Every response uses
 the matching HTTP numeric status and camel-case output envelope.
 
-There are 116 generated offline route exports. `fortuna_capabilities` returns the method, path,
+There are 118 generated offline route exports. `fortuna_capabilities` returns the method, path,
 area, symbol and long-running flag of each one the native core implements (`operations`), the same
 fields plus a reason for each one it exports but does not implement (`notImplemented`), and the
 unavailable route families (`unavailable`). An export that is not implemented always answers `501`
