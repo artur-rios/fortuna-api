@@ -77,6 +77,12 @@ public static class ConfigurationMessages
     public static string AddressesInvalid(string key) =>
         $"Environment variable '{key}' must be a comma-separated list of IP addresses.";
 
+    public const string SyncRequiresPostgreSql =
+        "FORTUNA_SYNC_ENABLED=true requires FORTUNA_DATA_DATABASETYPE=PostgreSql: the change journal relies on its row locks.";
+
+    public const string SyncRequiresHeimdallSignIn =
+        "FORTUNA_SYNC_ENABLED=true requires FORTUNA_LOCAL_AUTH_ENABLED to be off: local copies sign in through Heimdall.";
+
     public static string MetricsPortCollides(string metricsKey, int port) =>
         $"{metricsKey} ({port}) must differ from the API port; otherwise every API request is answered 404.";
 }

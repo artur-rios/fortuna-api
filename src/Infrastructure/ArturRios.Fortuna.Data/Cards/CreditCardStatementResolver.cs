@@ -1,7 +1,9 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.EntityMaps;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Cards;
 using ArturRios.Fortuna.Domain.Transactions;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Cards;
@@ -11,6 +13,8 @@ internal sealed record StatementAssignment(CreditCardStatement Statement, bool I
 // Statement assignment and totals for card charges. Callers must run inside a database
 // transaction: a missing statement is created and saved immediately so a concurrent creation of
 // the same billing cycle surfaces as a unique violation that is resolved by re-reading.
+// A statement created takes the id the request assigned to statement:{card}:{closing}; one found
+// for its card and cycle is that role's natural key, so the assigned id is superseded by it.
 internal static class CreditCardStatementResolver
 {
     private const int CreationAttempts = 3;
@@ -22,10 +26,11 @@ internal static class CreditCardStatementResolver
         CreditCard card,
         DateOnly occurredOn,
         DateTimeOffset changedAt,
+        AssignedIds ids,
         CancellationToken cancellationToken)
     {
         var cycle = BillingCycle.Containing(occurredOn, card.ClosingDay, card.DueDay);
-        var statement = await GetOrCreateAsync(context, card, cycle, changedAt, cancellationToken);
+        var statement = await GetOrCreateAsync(context, card, cycle, changedAt, ids, cancellationToken);
         if (statement.Status != CreditCardStatementStatus.Settled)
         {
             return new StatementAssignment(statement, false);
@@ -34,7 +39,7 @@ internal static class CreditCardStatementResolver
         while (true)
         {
             cycle = cycle.Next(card.ClosingDay, card.DueDay);
-            statement = await GetOrCreateAsync(context, card, cycle, changedAt, cancellationToken);
+            statement = await GetOrCreateAsync(context, card, cycle, changedAt, ids, cancellationToken);
             if (statement.Status == CreditCardStatementStatus.Open)
             {
                 return new StatementAssignment(statement, true);
@@ -47,6 +52,7 @@ internal static class CreditCardStatementResolver
         FinancialTransaction transaction,
         CreditCard card,
         DateTimeOffset changedAt,
+        AssignedIds ids,
         CancellationToken cancellationToken)
     {
         var assignment = await ResolveAsync(
@@ -54,6 +60,7 @@ internal static class CreditCardStatementResolver
             card,
             transaction.OccurredOn,
             changedAt,
+            ids,
             cancellationToken);
         transaction.AssignToStatement(assignment.Statement, assignment.IsLateArriving, changedAt);
     }
@@ -106,17 +113,22 @@ internal static class CreditCardStatementResolver
         CreditCard card,
         BillingCycle cycle,
         DateTimeOffset changedAt,
+        AssignedIds ids,
         CancellationToken cancellationToken)
     {
+        var role = SyncRoles.Statement(card.PublicId, cycle.ClosingDate);
         for (var attempt = 1; ; attempt++)
         {
             var existing = await FindAsync(context, card, cycle, cancellationToken);
             if (existing is not null)
             {
+                ids.Supersede(role, existing.PublicId);
+
                 return existing;
             }
 
             var statement = new CreditCardStatement(card, cycle, changedAt);
+            AssignedIdentifiers.ApplyNaturalKey(statement, ids, role);
             context.CreditCardStatements.Add(statement);
             try
             {

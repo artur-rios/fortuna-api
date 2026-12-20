@@ -2,6 +2,7 @@ using ArturRios.Fortuna.Command.Input;
 using ArturRios.Fortuna.Command.Output;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Mediator.Command.Interfaces;
 using ArturRios.Output;
@@ -78,6 +79,24 @@ public sealed class AttachDocumentCommandHandler(
                     timeProvider.GetUtcNow()),
                 cancellationToken);
         }
+        catch (Exception exception) when (SyncDeadlock.IsDeadlock(exception))
+        {
+            // The request runs the command once more (a new key is written then): this attempt's object goes.
+            await TryDeleteAsync(key);
+            throw;
+        }
+        catch (Exception exception) when (SyncVersionMismatchException.IsIn(exception))
+        {
+            // The transaction moved past the version the request expected (412 changed-since): nothing is kept.
+            await TryDeleteAsync(key);
+            throw;
+        }
+        catch (Exception exception) when (AssignedIdTakenException.IsIn(exception))
+        {
+            // The assigned id names another record (409 id-taken): nothing is kept.
+            await TryDeleteAsync(key);
+            throw;
+        }
         catch (Exception exception)
         {
             logger.LogWarning(exception, "Attachment metadata persistence failed");
@@ -91,6 +110,12 @@ public sealed class AttachDocumentCommandHandler(
             await TryDeleteAsync(key);
 
             return output.WithError(AttachmentMessages.TransactionNotFound);
+        }
+
+        if (result.Existing)
+        {
+            // A repeated upload: the attachment already has its object, so the one just written goes.
+            await TryDeleteAsync(key);
         }
 
         var attachment = result.Attachment;

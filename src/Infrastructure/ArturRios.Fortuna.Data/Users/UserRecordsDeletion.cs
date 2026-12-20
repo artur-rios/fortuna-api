@@ -1,10 +1,16 @@
 using ArturRios.Fortuna.Data.Configuration;
+using ArturRios.Fortuna.Data.Exports;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Users;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace ArturRios.Fortuna.Data.Users;
 
-/// <summary>The keys of every record a user owns, read before they are deleted.</summary>
+/// <summary>
+///     The keys of every record a user owns, read before they are deleted. <see cref="SyncedPublicIds" /> holds the
+///     public id of every synced record among them (the profile aside) by resource, read only while sync is on.
+/// </summary>
 internal sealed record UserOwnedRecords(
     long UserId,
     long[] AccountIds,
@@ -17,14 +23,26 @@ internal sealed record UserOwnedRecords(
     int ExportCount,
     int DataImportCount,
     bool KeepImports,
-    string[] ObjectKeys);
+    string[] ObjectKeys,
+    IReadOnlyDictionary<string, IReadOnlyCollection<Guid>> SyncedPublicIds);
+
+/// <summary>What the deletion of a user's records leaves in the sync journal.</summary>
+internal enum SyncJournalMode
+{
+    /// <summary>A tombstone of every deleted record: the account stays and its local copies remove them.</summary>
+    Tombstones,
+
+    /// <summary>Nothing: the account is being erased, and its journal, counter and receipts go with it.</summary>
+    Forget
+}
 
 /// <summary>
 ///     The dependency-ordered deletion of every record a user owns, shared by account erasure
 ///     (<see cref="EfUserErasureStore" />), the deletion of an ended subscription's data (<c>EfUserDataPurge</c>) and
 ///     a <c>replace</c>-mode archive import. It leaves the profile, its audit subject, its sign-in credentials and its
-///     billing state, which each caller keeps or removes itself. Bulk deletes bypass the change tracker, and stored
-///     objects are the caller's to delete once its transaction commits.
+///     billing state, which each caller keeps or removes itself. Bulk deletes bypass the change tracker, so the
+///     deletion journals them itself (<see cref="SyncJournalMode" />), and stored objects are the caller's to delete
+///     once its transaction commits.
 /// </summary>
 internal static class UserRecordsDeletion
 {
@@ -108,6 +126,9 @@ internal static class UserRecordsDeletion
             .Concat(dataImports.Select(item => item.StorageKey))
             .Distinct(StringComparer.Ordinal)
             .ToArray();
+        var syncedPublicIds = context.SyncJournal is { Enabled: true }
+            ? await SyncedPublicIdsAsync(context, user.Id, cardIds, investmentIds, transactionIds, cancellationToken)
+            : new Dictionary<string, IReadOnlyCollection<Guid>>();
 
         return new UserOwnedRecords(
             user.Id,
@@ -121,14 +142,28 @@ internal static class UserRecordsDeletion
             exports.Length,
             dataImports.Length,
             keepImports,
-            objectKeys);
+            objectKeys,
+            syncedPublicIds);
     }
 
+    /// <summary>
+    ///     Deletes what <see cref="CollectAsync" /> read, then journals it as <paramref name="mode" /> says. With sync
+    ///     on, the account's counter is locked first (a no-op when the transaction's start took it), so no row is
+    ///     deleted before the counter is held.
+    /// </summary>
     public static async Task DeleteRecordsAsync(
         AppDbContext context,
         UserOwnedRecords records,
+        SyncJournalMode mode,
         CancellationToken cancellationToken)
     {
+        if (context.SyncJournal is { Enabled: true } journal)
+        {
+            var transaction = context.Database.CurrentTransaction?.GetDbTransaction() ??
+                              throw new InvalidOperationException("A user's records are deleted in a transaction.");
+            await journal.LockAccountAsync(context, transaction, records.UserId, cancellationToken);
+        }
+
         var (userId, accountIds, cardIds, investmentIds, transactionIds, importJobIds, backgroundJobIds) =
             (records.UserId, records.AccountIds, records.CardIds, records.InvestmentIds, records.TransactionIds,
                 records.ImportJobIds, records.BackgroundJobIds);
@@ -214,5 +249,77 @@ internal static class UserRecordsDeletion
         await context.Connections.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
         await context.ProcessingConsents.Where(item => item.UserId == userId)
             .ExecuteDeleteAsync(cancellationToken);
+
+        if (mode == SyncJournalMode.Tombstones)
+        {
+            await SyncJournal.TombstoneAsync(context, userId, records.SyncedPublicIds, cancellationToken);
+        }
+        else
+        {
+            await SyncJournal.ForgetAccountAsync(context, userId, cancellationToken);
+        }
+    }
+
+    // The records DeleteRecordsAsync removes, by resource: those it deletes by owner, by card, by investment and by
+    // transaction, and the transfers of its transfer predicate.
+    private static async Task<IReadOnlyDictionary<string, IReadOnlyCollection<Guid>>> SyncedPublicIdsAsync(
+        AppDbContext context,
+        long userId,
+        long[] cardIds,
+        long[] investmentIds,
+        long[] transactionIds,
+        CancellationToken cancellationToken)
+    {
+        var ids = new Dictionary<string, IReadOnlyCollection<Guid>>(StringComparer.Ordinal);
+
+        async Task Read(PersonalDataArchivePart part, IQueryable<Guid> query) =>
+            ids[part.Name] = await query.ToArrayAsync(cancellationToken);
+
+        var movementIds = context.InvestmentMovements
+            .Where(item => investmentIds.Contains(item.InvestmentId))
+            .Select(item => item.Id);
+        await Read(PersonalDataArchiveCoverage.FinancialAccounts,
+            context.FinancialAccounts.Where(item => item.UserId == userId).Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.CreditCards,
+            context.CreditCards.Where(item => item.UserId == userId).Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.CreditCardStatements,
+            context.CreditCardStatements.Where(item => cardIds.Contains(item.CreditCardId))
+                .Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.InstallmentPlans,
+            context.InstallmentPlans.Where(item => cardIds.Contains(item.CreditCardId)).Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.Investments,
+            context.Investments.Where(item => item.UserId == userId).Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.InvestmentMovements,
+            context.InvestmentMovements.Where(item => investmentIds.Contains(item.InvestmentId))
+                .Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.InvestmentValuations,
+            context.InvestmentValuations.Where(item => investmentIds.Contains(item.InvestmentId))
+                .Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.Transactions,
+            context.FinancialTransactions.Where(item => item.UserId == userId).Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.Transfers,
+            context.Transfers.Where(item =>
+                    transactionIds.Contains(item.OutboundTransactionId) ||
+                    (item.InboundTransactionId.HasValue && transactionIds.Contains(item.InboundTransactionId.Value)) ||
+                    (item.InboundInvestmentMovementId.HasValue &&
+                     movementIds.Contains(item.InboundInvestmentMovementId.Value)))
+                .Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.Attachments,
+            context.Attachments.Where(item => transactionIds.Contains(item.TransactionId))
+                .Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.RecurringTransactions,
+            context.RecurringTransactions.Where(item => item.UserId == userId).Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.Categories,
+            context.Categories.Where(item => item.UserId == userId).Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.Tags,
+            context.Tags.Where(item => item.UserId == userId).Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.Counterparties,
+            context.Counterparties.Where(item => item.UserId == userId).Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.Budgets,
+            context.Budgets.Where(item => item.UserId == userId).Select(item => item.PublicId));
+        await Read(PersonalDataArchiveCoverage.Goals,
+            context.Goals.Where(item => item.UserId == userId).Select(item => item.PublicId));
+
+        return ids;
     }
 }

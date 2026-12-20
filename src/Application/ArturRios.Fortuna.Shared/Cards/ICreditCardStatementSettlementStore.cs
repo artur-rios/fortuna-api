@@ -7,13 +7,18 @@ public interface ICreditCardStatementSettlementStore
         CancellationToken cancellationToken);
 }
 
+/// <summary>
+///     A statement's payment from an account. <paramref name="TransferRole" /> is the role the paying transfer takes
+///     its assigned id under: <c>transfer</c> on the settle route, <c>id</c> when a transfer route pays the statement.
+/// </summary>
 public sealed record CreditCardStatementSettlement(
     Guid UserId,
     Guid StatementId,
     Guid FinancialAccountId,
     decimal Amount,
     DateOnly PaymentDate,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt,
+    string TransferRole = "transfer");
 
 public enum CreditCardStatementSettlementOutcome
 {
@@ -47,4 +52,8 @@ public sealed record CreditCardStatementSettlementSnapshot(
     decimal CreditAmount,
     decimal? AppliedRate,
     DateOnly? RateDate,
-    DateOnly PaymentDate);
+    DateOnly PaymentDate)
+{
+    /// <summary>When the paying transfer was recorded: a payment sent again answers its first application's time.</summary>
+    public DateTimeOffset? CreatedAt { get; init; }
+}

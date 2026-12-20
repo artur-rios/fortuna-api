@@ -2,6 +2,7 @@ using ArturRios.Fortuna.WebApi.Configuration;
 using ArturRios.Fortuna.WebApi.Observability;
 using ArturRios.Fortuna.WebApi.Output;
 using ArturRios.Fortuna.WebApi.Security;
+using ArturRios.Fortuna.WebApi.Sync;
 using ArturRios.Util.WebApi.Middleware;
 using Serilog;
 using Serilog.Events;
@@ -51,6 +52,8 @@ public static class FortunaPipelineExtensions
         app.UseMiddleware<AuthenticatedActorMiddleware>();
         app.UseMiddleware<UserProfileProvisioningMiddleware>();
         app.UseMiddleware<SubscriptionGateMiddleware>();
+        // A write's sync headers, and its account, before anything it runs writes.
+        app.UseSyncProtocol();
         app.UseAuthorization();
         app.MapControllers();
 

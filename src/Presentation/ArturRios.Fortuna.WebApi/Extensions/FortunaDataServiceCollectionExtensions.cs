@@ -14,6 +14,7 @@ using ArturRios.Fortuna.Data.Planning;
 using ArturRios.Fortuna.Data.Projections;
 using ArturRios.Fortuna.Data.Reporting;
 using ArturRios.Fortuna.Data.Seeding;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Transactions;
 using ArturRios.Fortuna.Data.Users;
 using ArturRios.Fortuna.Shared.Accounts;
@@ -31,6 +32,7 @@ using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Planning;
 using ArturRios.Fortuna.Shared.Projections;
 using ArturRios.Fortuna.Shared.Reporting;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Transactions;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Fortuna.WebApi.Configuration;
@@ -52,6 +54,14 @@ public static class FortunaDataServiceCollectionExtensions
         services.AddSingleton(new DatabaseDiagnosticsOptions(
             SensitiveDataLogging: false,
             DetailedErrors: !environment.IsProduction()));
+        // One writer for the process: it holds the per-transaction lock memory every context of a request shares.
+        services.AddSingleton<SyncJournalWriter>();
+        services.AddScoped<ISyncVersionReader, EfSyncVersionReader>();
+        services.AddScoped<ISyncFeedReader, EfSyncFeedReader>();
+        services.AddScoped<ISyncSupersededStore, EfSyncSupersededStore>();
+        services.AddScoped<ISyncCleanupStore, EfSyncCleanupStore>();
+        services.AddScoped<IReplayReceiptStore, EfReplayReceiptStore>();
+        services.AddScoped<IAssignedIdChecker, EfAssignedIdChecker>();
         services.AddDbContext<AppDbContext>((_, database) => DatabaseProvider.Configure(
             database,
             options.DataDatabaseType,

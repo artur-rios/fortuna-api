@@ -8,6 +8,9 @@ public sealed class ServerQueryOutput : QueryOutput
 {
     public bool PaymentsEnabled { get; set; }
 
+    /// <summary>Whether the server keeps the change journal the apps' local copies synchronize through.</summary>
+    public bool LocalCopies { get; set; }
+
     public IReadOnlyList<PlanOffer> Plans { get; set; } = [];
 }
 

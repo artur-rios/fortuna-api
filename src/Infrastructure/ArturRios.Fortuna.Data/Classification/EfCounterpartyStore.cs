@@ -1,13 +1,16 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.EntityMaps;
+using ArturRios.Fortuna.Data.Exports;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Shared.Classification;
 using ArturRios.Fortuna.Shared.Pagination;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Classification;
 
-public sealed class EfCounterpartyStore(AppDbContext context)
+public sealed class EfCounterpartyStore(AppDbContext context, ISyncRequestAccessor? syncRequests = null)
     : ICounterpartyStore,
         ICounterpartyReader,
         ICounterpartyUpdater,
@@ -22,12 +25,27 @@ public sealed class EfCounterpartyStore(AppDbContext context)
         var user = await context.UserProfiles.SingleAsync(
             item => item.PublicId == creation.UserId,
             cancellationToken);
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<Counterparty>(context, ids, user.Id, cancellationToken) is
+            { } repeated)
+        {
+            // A repeat of the create (FR-SY-12): the record as it is, answered as the create first answered it.
+            return new CounterpartyCreationResult(
+                Snapshot(repeated),
+                Reused: false,
+                CounterpartyMutationOutcome.Succeeded);
+        }
+
         var existing = await FindLiveByNameAsync(
             user.Id,
             creation.Name,
             cancellationToken);
         if (existing is not null)
         {
+            // The name's counterparty is the server's own (a natural key): the assigned id is superseded to it.
+            await AssignedIdentifiers.SupersedeAsync(
+                context, ids, SyncRoles.Id, user.Id, existing.PublicId, cancellationToken);
+
             return new CounterpartyCreationResult(
                 Snapshot(existing),
                 Reused: true,
@@ -35,6 +53,7 @@ public sealed class EfCounterpartyStore(AppDbContext context)
         }
 
         var counterparty = new Counterparty(user, creation.Name, creation.CreatedAt);
+        AssignedIdentifiers.Apply(counterparty, ids, SyncRoles.Id);
         context.Counterparties.Add(counterparty);
         try
         {
@@ -44,6 +63,11 @@ public sealed class EfCounterpartyStore(AppDbContext context)
         {
             context.Entry(counterparty).State = EntityState.Detached;
             existing = await FindLiveByNameAsync(user.Id, creation.Name, cancellationToken);
+            if (existing is not null)
+            {
+                await AssignedIdentifiers.SupersedeAsync(
+                    context, ids, SyncRoles.Id, user.Id, existing.PublicId, cancellationToken);
+            }
 
             return new CounterpartyCreationResult(
                 existing is null ? null : Snapshot(existing),
@@ -168,22 +192,32 @@ public sealed class EfCounterpartyStore(AppDbContext context)
         }
 
         await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
-        var reassignedCount = await context.FinancialTransactions
+
+        // The updates bypass the change tracker: the moved records are read first, in this transaction, and journaled.
+        var movedTransactions = context.FinancialTransactions
             .Where(item =>
                 item.UserId == source.UserId &&
-                item.CounterpartyId == source.Id)
+                item.CounterpartyId == source.Id);
+        var movedRules = context.RecurringTransactions
+            .Where(item =>
+                item.UserId == source.UserId &&
+                item.CounterpartyId == source.Id);
+        var transactionIds = await movedTransactions.Select(item => item.PublicId).ToArrayAsync(cancellationToken);
+        var ruleIds = await movedRules.Select(item => item.PublicId).ToArrayAsync(cancellationToken);
+        var reassignedCount = await movedTransactions
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.CounterpartyId, target.Id)
                 .SetProperty(item => item.UpdatedAt, merge.ChangedAt),
                 cancellationToken);
-        await context.RecurringTransactions
-            .Where(item =>
-                item.UserId == source.UserId &&
-                item.CounterpartyId == source.Id)
+        await movedRules
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(item => item.CounterpartyId, target.Id)
                 .SetProperty(item => item.UpdatedAt, merge.ChangedAt),
                 cancellationToken);
+        await SyncJournal.RecordUpsertsAsync(
+            context, source.UserId, PersonalDataArchiveCoverage.Transactions.Name, transactionIds, cancellationToken);
+        await SyncJournal.RecordUpsertsAsync(
+            context, source.UserId, PersonalDataArchiveCoverage.RecurringTransactions.Name, ruleIds, cancellationToken);
         source.SoftDelete(merge.ChangedAt);
         await context.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);

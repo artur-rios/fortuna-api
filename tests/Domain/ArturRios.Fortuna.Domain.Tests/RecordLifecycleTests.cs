@@ -123,5 +123,26 @@ public sealed class RecordLifecycleTests
         Assert.Empty(check.LiveReferences);
     }
 
+    [UnitFact]
+    public void GivenNewRecord_WhenPublicIdAssigned_ThenItIsUsed()
+    {
+        var assigned = Guid.Parse("6f0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d");
+        var record = new TestRecord(DateTimeOffset.UtcNow);
+
+        record.AssignPublicId(assigned);
+
+        Assert.Equal(assigned, record.PublicId);
+    }
+
+    [UnitFact]
+    public void GivenEmptyGuid_WhenAssigned_ThenRefused()
+    {
+        var record = new TestRecord(DateTimeOffset.UtcNow);
+        var generated = record.PublicId;
+
+        Assert.Throws<ArgumentException>(() => record.AssignPublicId(Guid.Empty));
+        Assert.Equal(generated, record.PublicId);
+    }
+
     private sealed class TestRecord(DateTimeOffset createdAt) : RecordLifecycleEntity(createdAt);
 }

@@ -1,17 +1,20 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.EntityMaps;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Transactions;
 using ArturRios.Fortuna.Domain.Accounts;
 using ArturRios.Fortuna.Domain.Lifecycle;
 using ArturRios.Fortuna.Shared.Accounts;
 using ArturRios.Fortuna.Shared.Attachments;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Accounts;
 
 public sealed class EfFinancialAccountStore(
     AppDbContext context,
-    IAttachmentLifecycleStore attachments)
+    IAttachmentLifecycleStore attachments,
+    ISyncRequestAccessor? syncRequests = null)
     : IFinancialAccountStore, IFinancialAccountReader, IFinancialAccountUpdater,
         IFinancialAccountLifecycleStore
 {
@@ -55,6 +58,14 @@ public sealed class EfFinancialAccountStore(
                 FinancialAccountCreationOutcome.ProfileNotFound);
         }
 
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<FinancialAccount>(context, ids, user.Id, cancellationToken) is
+            { } existing)
+        {
+            // A repeat of the create (FR-SY-12): the record as it is.
+            return new FinancialAccountCreationResult(Snapshot(existing), DuplicateName: false);
+        }
+
         var currency = await context.Currencies.SingleOrDefaultAsync(
             item => item.Code == creation.CurrencyCode,
             cancellationToken);
@@ -74,6 +85,7 @@ public sealed class EfFinancialAccountStore(
             currency,
             creation.OpeningBalance,
             creation.CreatedAt);
+        AssignedIdentifiers.Apply(account, ids, SyncRoles.Id);
         context.FinancialAccounts.Add(account);
 
         try

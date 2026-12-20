@@ -15,6 +15,7 @@ using ArturRios.Fortuna.Domain.Users;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Exports;
 using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
@@ -907,7 +908,7 @@ public sealed partial class EfPersonalDataArchiveRestorer(
         await EfBillingConnectionStore.RevokeLiveConnectionsAsync(context, user.Id, time.GetUtcNow(), cancellationToken);
         await context.SaveChangesAsync(cancellationToken);
         var records = await UserRecordsDeletion.CollectAsync(context, user, cancellationToken, keepImports: true);
-        await UserRecordsDeletion.DeleteRecordsAsync(context, records, cancellationToken);
+        await UserRecordsDeletion.DeleteRecordsAsync(context, records, SyncJournalMode.Tombstones, cancellationToken);
 
         // Bulk deletes bypassed the change tracker: what it still holds of the deleted rows is stale.
         context.ChangeTracker.Clear();
@@ -944,19 +945,14 @@ public sealed partial class EfPersonalDataArchiveRestorer(
 
     // A serialization failure or a deadlock says nothing about the archive: the restore is abandoned and the error
     // rethrown, so the caller can run it again.
-    internal static bool IsTransient(DbUpdateException exception) =>
-        exception.InnerException is PostgresException
-        {
-            SqlState: PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected
-        };
+    internal static bool IsTransient(DbUpdateException exception) => SyncDeadlock.IsConcurrencyAbort(exception);
 
     // A lost connection says nothing about the archive either: the error is rethrown for the caller to run it again.
     internal static bool IsConnectionFailure(Exception exception)
     {
         for (var current = exception.InnerException; current is not null; current = current.InnerException)
         {
-            if (current is DbException { IsTransient: true } failure &&
-                failure.SqlState is not (PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected))
+            if (current is DbException { IsTransient: true } failure && !SyncDeadlock.IsConcurrencyAbort(failure))
             {
                 return true;
             }

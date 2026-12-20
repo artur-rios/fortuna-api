@@ -385,6 +385,12 @@ public sealed class OpenApiErrorResponseTests
             expected.Add(429);
         }
 
+        // The local copy routes exist only while the server offers local copies.
+        if (attributes.OfType<SyncEnabledAttribute>().Any())
+        {
+            expected.Add(404);
+        }
+
         // The subscription gate's 402 is on every route of the API that is not one of its open paths; [BillingGate]
         // declares the refusals its own gates add (402, 409, 413).
         if (SubscriptionGateMiddleware.IsGated(new PathString(key[(key.IndexOf(' ') + 1)..])))
@@ -402,6 +408,17 @@ public sealed class OpenApiErrorResponseTests
         expected.UnionWith(attributes.OfType<ProducesResponseTypeAttribute>()
             .Select(declared => declared.StatusCode)
             .Where(status => status >= 400));
+
+        // The write routes the core also answers carry the sync protocol (ruling R2): a taken assigned id (409), a
+        // replay still being applied (503) and, on a record's own route, a stale If-Match (412); the 400 is there already.
+        if (Sync.CoreWriteRoutes.Replayable().Contains(key))
+        {
+            expected.UnionWith([409, 503]);
+            if (key.Contains("{id}", StringComparison.Ordinal))
+            {
+                expected.Add(412);
+            }
+        }
 
         return expected;
     }

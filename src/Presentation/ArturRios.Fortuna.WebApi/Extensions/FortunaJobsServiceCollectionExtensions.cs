@@ -1,6 +1,7 @@
 using ArturRios.Fortuna.Command.Handlers;
 using ArturRios.Fortuna.Shared.Currencies;
 using ArturRios.Fortuna.Shared.Jobs;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Transactions;
 using ArturRios.Fortuna.WebApi.Configuration;
 using ArturRios.Fortuna.WebApi.Services;
@@ -30,6 +31,8 @@ public static class FortunaJobsServiceCollectionExtensions
         services.AddHostedService<PeriodicJobReconciliationService>();
         services.AddHostedService<ExchangeRateSyncHostedService>();
         services.AddHostedService<BillingRunHostedService>();
+        services.AddHostedService<SyncCleanupHostedService>();
+        services.AddScoped<SyncCleanup>();
         services.AddScoped<IBackgroundJobHandler, ExchangeRateSyncJobHandler>();
 
         return services;

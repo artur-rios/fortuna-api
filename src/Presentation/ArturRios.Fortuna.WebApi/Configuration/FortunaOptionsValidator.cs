@@ -125,6 +125,18 @@ public sealed class FortunaOptionsValidator : AbstractValidator<FortunaOptions>
             Required(options => options.Billing.HermesApiKey, "FORTUNA_HERMES_API_KEY");
         });
 
+        // Local copies need the journal's row locks (PostgreSQL) and Heimdall's accounts.
+        When(options => options.Sync.Enabled, () =>
+        {
+            RuleFor(options => options.DataDatabaseType)
+                .Must(type => string.Equals(type, DatabaseProvider.PostgreSql, StringComparison.OrdinalIgnoreCase))
+                .WithMessage(ConfigurationMessages.SyncRequiresPostgreSql);
+
+            RuleFor(options => options.LocalAuthEnabled)
+                .Must(enabled => !enabled)
+                .WithMessage(ConfigurationMessages.SyncRequiresHeimdallSignIn);
+        });
+
         RuleFor(options => options.MetricsPort)
             .Must((options, port) => port <= 0 || options.ApiPorts.Count == 0 || options.ApiPorts.Any(api => api != port))
             .WithMessage(options => ConfigurationMessages.MetricsPortCollides("FORTUNA_METRICS_PORT", options.MetricsPort));

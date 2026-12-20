@@ -63,6 +63,41 @@ public sealed class UserDataPurgeTests
     [FunctionalTheory]
     [InlineData(BillingTestDatabase.Sqlite)]
     [InlineData(BillingTestDatabase.PostgreSql)]
+    public async Task GivenDeadlockOnFirstAttempt_WhenPurged_ThenRetriedInTheUsersScopeAndPurged(string provider)
+    {
+        await using var database = await BillingTestDatabase.CreateAsync(provider);
+        var objects = new MemoryObjectStore();
+        Seeded seeded;
+        bool purged;
+        var deadlocks = 0;
+        var scopes = new List<long?>();
+        await using (var context = database.CreateContext())
+        {
+            seeded = await SeedAsync(context, objects, ended: Now.AddDays(-31));
+            context.ChangeTracker.Clear();
+            context.SavingChanges += (_, _) =>
+            {
+                scopes.Add(ArturRios.Fortuna.Shared.Sync.SyncAccountScope.Current?.UserId);
+                if (deadlocks++ == 0)
+                {
+                    throw new DbUpdateException("deadlock", new DeadlockException());
+                }
+            };
+
+            purged = await Purge(context, objects).PurgeEndedAsync(seeded.UserId, Now, CancellationToken.None);
+        }
+
+        Assert.True(purged);
+        Assert.True(deadlocks > 1);
+        Assert.All(scopes, scope => Assert.Equal(seeded.UserId, scope));
+        await using var assertion = database.CreateContext();
+        Assert.Equal(0, await OwnedRecordCountAsync(assertion, seeded.UserId));
+        Assert.Equal(Now, (await assertion.Subscriptions.SingleAsync(item => item.UserId == seeded.UserId)).DataDeletedAt);
+    }
+
+    [FunctionalTheory]
+    [InlineData(BillingTestDatabase.Sqlite)]
+    [InlineData(BillingTestDatabase.PostgreSql)]
     public async Task GivenResubscribedBeforeDeletion_WhenPurged_ThenNothingDeleted(string provider)
     {
         await using var database = await BillingTestDatabase.CreateAsync(provider);
@@ -412,5 +447,10 @@ public sealed class UserDataPurgeTests
         public Task<bool> IsReachableAsync(CancellationToken cancellationToken) => Task.FromResult(true);
 
         public Task<bool> IsHealthyAsync(CancellationToken cancellationToken) => Task.FromResult(true);
+    }
+
+    private sealed class DeadlockException() : System.Data.Common.DbException("deadlock detected")
+    {
+        public override string SqlState => "40P01";
     }
 }

@@ -26,7 +26,7 @@ exactly; nothing here is restated in their tasks. A change to this file changes 
 | `Fortuna-Assigned-Ids` | request | JSON object, role → GUID (`"d"` format, lowercase). Roles below. |
 | `Fortuna-Replay-Id` | request | GUID. Present on every replayed request and every Redo. |
 | `If-Match` | request | The base version as a quoted entity tag: `"42"`. On every update, delete, restore and purge a device replays. The server refuses when the record's current version is **greater than** the base (versions only grow within an account), so a record the device knows only from its starting archive uses the archive's `syncSequence` as its base, and a record never journaled has version 0. |
-| `Fortuna-Versions` | response, every 2xx write | JSON `{"versions":{"<id>":<version>,…},"purged":["<id>",…]}`: every synced record the request changed, plus the current version of every server record named in `Fortuna-Superseded` (changed or not). |
+| `Fortuna-Versions` | response, every 2xx write | JSON `{"versions":{"<id>":<version>,…},"purged":["<id>",…],"observed":["<id>",…]}`: every synced record the request changed, plus the current version of every server record named in `Fortuna-Superseded` (changed or not), plus the current version of a create answered as already applied (a repeat whose assigned `id` names the record it made before, FR-SY-12). `observed` lists the ids whose version is reported although this request did not write them: a superseded server record it did not change, the records of a repeat, and in a crash-rule answer a record a later write took from the replay (R35). An id the request wrote is never in `observed`. The client reads the bodies of the observed ids through `GET /api/sync/records?ids=` and applies them with the settlement; it never takes a version without its body. When those are more than 1,000 records (a bulk write: a category reassignment, a counterparty merge), `{"range":{"after":"<cursor>","through":B}}` instead, so the header stays small. `after` is a feed cursor (§3): the account, the account's sequence before the request's first journal row, and the exchange rates' sequence when the answer was written. `B` is a number, the request's last sequence. The request held the account's counter, so its changes are the account's feed rows after the cursor with `sequence` ≤ B. The client pages `GET /api/sync/changes?after=<cursor>` and stops at the first change whose `sequence` is greater than B, ignoring `rates`: each `upsert` becomes a version (`id` → `version`), each `purge` an id in `purged`. It settles the entry with those lists, so the core only ever receives the list form. The range holds only what the request changed: the server ids in `Fortuna-Superseded` and every assigned id the range doesn't name are not in it, so with the range form the client also reads `GET /api/sync/records?ids=` for those ids and puts each `upsert`'s version into `versions`, applying its body as for `observed`. The server names a range only when the request's journal rows are one unbroken run (a request that commits more than once, such as a materialization, releases the account's counter between its commits, so another writer's rows could fall inside); in a crash-rule answer, only when the rows still carrying the replay id are contiguous and no record moved to a later write. Otherwise it answers the list form, however long (R36). `Fortuna-Superseded` is never capped, and a receipt replays the header as it was sent. |
 | `Fortuna-Superseded` | response, when not empty | JSON object, device id → server id. Each mapping is stored in the write's own transaction (with the replay id, kept as long as receipts), so an answer given by the crash rule carries it too. |
 | `Fortuna-Replayed` | response | `true` when the answer came from a receipt or from the crash rule (FR-SY on receipts). |
 
@@ -40,7 +40,13 @@ copy at `native/fortuna-core/tests/fixtures/sync-roles.json` lists, per write ro
 e.g. the next cycle's statement the core opens when one is closed) and `serverOnly` (the server creates it with its own
 id, e.g. a tag created by name). The server's test asserts it produces exactly `roles` + `serverOnly` and honours
 `roles`; the core's test asserts it produces exactly `roles` + `deviceOnly`. A test on each side fails when the two
-files differ.
+files differ. A settle that leaves a balance carries it into the next cycle's statement, the one the device opened when
+the last one closed: the device sends that statement's id under its `statement:{cardId}:{closingDate}` role, and the
+server's carry takes it, or supersedes it with the server's statement for that cycle (R28). The file is `{"schemaVersion": 1, "cases": [...]}`; a case has a `name`, `given` steps (requests that
+make what the case needs, each answer kept under its `as`), a `request` (`method`, `path`, `route`, `query`, `body`)
+and the three lists. In a path, body or role, `{name}` is the `data.id` of the given step whose `as` is `name`, and
+`{name.a.b}` any other path of that step's answer (`{charge.data.statementId}`); the lists are sorted ordinally after
+substitution. `serverOnly` lists only records the request itself creates, never what a `given` step made.
 
 Refusals: the code is in the envelope's `data.code` and the human message in `errors[0]`, as `BillingRefusal` already
 does and the app's `Failure.code` reads. This holds for every code in this contract, the core's included:
@@ -51,20 +57,23 @@ does and the app's `Failure.code` reads. This holds for every code in this contr
 | 409 | `id-taken` | an assigned id used by another account, or by another resource in this account |
 | 412 | `changed-since` | the record's current version is greater than `If-Match` |
 | 410 | `cursor-expired` | the cursor precedes a removed tombstone |
-| 400 | `invalid-cursor` | malformed cursor, another account's cursor, `limit` < 1 or > 1,000, more than 500 ids |
+| 400 | `invalid-cursor` | malformed cursor, another account's cursor, `limit` < 1 or > 1,000, no id or more than 200 ids (repeats counted), an id that is not a GUID |
 | 404 | — | `/api/sync/*` while `FORTUNA_SYNC_ENABLED` is off |
 
 ## 3. Server routes (server-only; the core build excludes `/api/sync`)
 
 - `GET /api/server` gains `localCopies: boolean`.
-- `GET /api/sync/changes?after={cursor}&limit={n}` (no `after`: from the start; `limit` default 500) →
+- `GET /api/sync/changes?after={cursor}&limit={n}` (no `after`: from the start; `limit` default 500). R18's "never
+  `410`" holds for the first page of a read from the start only: that page answers an ordinary cursor, and a later page
+  read from it answers `410 cursor-expired` like any other when tombstones were removed in between →
   `{ "changes": [Change], "rates": [Rate], "cursor": string, "hasMore": boolean }`.
   - `Change = { "sequence": number, "resource": string, "id": string, "kind": "upsert"|"purge", "version": number,
     "record": object|null }` (`record` null for a purge; `version` is the sequence).
   - `Rate = { "baseCurrency": string, "quoteCurrency": string, "rateDate": "yyyy-MM-dd", "source":
     "published"|"manual", "rate": string }` (`rate` as an exact decimal string). Rates are upserts keyed by the
     first four fields.
-- `GET /api/sync/records?ids={id},{id}…` (at most 500) → `{ "records": [Change] }`, one per id asked; an id the
+- `GET /api/sync/records?ids={id},{id}…` (at most 200, so the request line stays under Kestrel's default 8 KB) →
+  `{ "records": [Change] }`, one per id asked, in the order asked, a repeated id answered each time; an id the
   account doesn't have comes back as `kind: "purge"` with `version` 0 and `resource` null.
 - The personal-data archive built by `POST /api/me/data-export` on an instance with local copies has
   `"syncCursor": string` and `"syncSequence": number` in its manifest: the account's cursor and its account sequence,

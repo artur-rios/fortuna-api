@@ -1,6 +1,8 @@
 using ArturRios.Fortuna.Domain.Jobs;
 using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Output;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace ArturRios.Fortuna.Shared.Jobs;
@@ -9,13 +11,33 @@ public sealed class BackgroundJobProcessor(
     IBackgroundJobStore store,
     IEnumerable<IBackgroundJobHandler> handlers,
     TimeProvider timeProvider,
-    ILogger<BackgroundJobProcessor> logger)
+    ILogger<BackgroundJobProcessor> logger,
+    IServiceScopeFactory? scopes = null)
 {
     private readonly IReadOnlyDictionary<string, IBackgroundJobHandler> handlers = handlers.ToDictionary(
         handler => handler.JobType,
         StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    ///     Runs the job. A deadlock aborts only its transaction: the job (left running) runs once more in a new scope, so
+    ///     with a fresh context; a second deadlock propagates to the host, which counts it as a failed attempt.
+    /// </summary>
     public async Task ProcessAsync(Guid jobId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await ProcessOnceAsync(jobId, cancellationToken);
+        }
+        catch (Exception exception) when (scopes is not null && SyncDeadlock.IsDeadlock(exception))
+        {
+            logger.LogWarning(exception, "A database deadlock aborted background job {JobId}; it runs once more", jobId);
+            await using var scope = scopes.CreateAsyncScope();
+            await scope.ServiceProvider.GetRequiredService<BackgroundJobProcessor>()
+                .ProcessOnceAsync(jobId, cancellationToken);
+        }
+    }
+
+    private async Task ProcessOnceAsync(Guid jobId, CancellationToken cancellationToken)
     {
         var job = await store.FindAsync(jobId, cancellationToken);
         if (job is null || job.State is BackgroundJobState.Succeeded or BackgroundJobState.Failed)
@@ -51,6 +73,11 @@ public sealed class BackgroundJobProcessor(
             job = await TryFindAsync(jobId) ?? job;
             job.Requeue();
             await TrySaveRequeueAsync(job);
+            throw;
+        }
+        catch (Exception exception) when (SyncDeadlock.IsDeadlock(exception))
+        {
+            // The job stays running, which the next attempt resumes.
             throw;
         }
         catch (Exception exception)

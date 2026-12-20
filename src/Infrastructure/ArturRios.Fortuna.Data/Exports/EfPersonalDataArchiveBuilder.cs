@@ -1,9 +1,7 @@
-using System.Collections;
-using System.Globalization;
 using System.IO.Compression;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using ArturRios.Fortuna.Data.Configuration;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Accounts;
 using ArturRios.Fortuna.Domain.Attachments;
 using ArturRios.Fortuna.Domain.Auditing;
@@ -18,33 +16,24 @@ using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Domain.Users;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Exports;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Metadata;
 
 namespace ArturRios.Fortuna.Data.Exports;
 
-/// <summary>Builds the complete, versioned portability archive from owner-scoped projections.</summary>
+/// <summary>
+///     Builds the complete, versioned portability archive from owner-scoped projections. With local copies on
+///     (<c>sync</c>), the manifest also carries the account's feed cursor and account sequence, read before
+///     anything is loaded, so a copy started from the archive takes in through the feed every change made after them.
+/// </summary>
 public sealed class EfPersonalDataArchiveBuilder(
     AppDbContext context,
-    IAttachmentStore objects) : IPersonalDataArchiveBuilder
+    IAttachmentStore objects,
+    SyncOptions? sync = null) : IPersonalDataArchiveBuilder
 {
     private const int SchemaVersion = 1;
 
-    // Secrets that never leave the system, even in the owner's own archive.
-    private static readonly HashSet<(Type Type, string Property)> OmittedFields =
-    [
-        (typeof(Connection), nameof(Connection.AccessTokenCipher)),
-        (typeof(LocalAccount), nameof(LocalAccount.SecretHash)),
-        (typeof(LocalAccount), nameof(LocalAccount.Salt))
-    ];
-
-    // Records identified by their numeric key in the API rather than by a public identifier.
-    private static readonly HashSet<Type> NumericallyIdentified = [typeof(ImportedRecord)];
-
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
-    {
-        WriteIndented = true
-    };
+    private readonly ArchiveRecordWriter writer = new(context.Model);
 
     public async Task<PersonalDataArchiveResult> BuildAsync(
         Guid userId,
@@ -61,6 +50,9 @@ public sealed class EfPersonalDataArchiveBuilder(
             return PersonalDataArchiveResult.Failed(PersonalDataArchiveOutcome.UserNotFound);
         }
 
+        var current = sync is { Enabled: true }
+            ? await EfSyncFeedReader.ReadCurrentAsync(context, internalUserId.Value, userId, cancellationToken)
+            : ((SyncCursor Cursor, long Sequence)?)null;
         var subjectReference = await context.AuditSubjects
             .Where(item => item.UserId == internalUserId.Value)
             .Select(item => (Guid?)item.SubjectReference)
@@ -108,12 +100,12 @@ public sealed class EfPersonalDataArchiveBuilder(
             foreach (var part in parts)
             {
                 var records = part.Records
-                    .Select(item => PortableRecord(
+                    .Select(item => writer.Write(
                         part.Descriptor.EntityType,
                         item,
-                        publicIds,
+                        (type, id) => publicIds.TryGetValue((type, id), out var publicId) ? publicId : null,
                         currencies,
-                        attachmentPaths))
+                        item is Attachment attachment ? attachmentPaths.GetValueOrDefault(attachment.Id) : null))
                     .ToArray();
                 recordCount += records.Length;
                 var dataPath = $"data/{part.Descriptor.Name}.json";
@@ -137,16 +129,23 @@ public sealed class EfPersonalDataArchiveBuilder(
                 });
             }
 
-            await WriteJsonAsync(archive, "manifest.json", new
+            var manifest = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
-                schemaVersion = SchemaVersion,
-                archiveType = "fortuna-personal-data",
-                generatedAt,
-                expiresAt,
-                parts = manifestParts,
-                attachments = attachmentPaths.Values.Order(StringComparer.Ordinal).ToArray(),
-                missingAttachments = missingAttachments.Order().ToArray()
-            }, cancellationToken);
+                ["schemaVersion"] = SchemaVersion,
+                ["archiveType"] = "fortuna-personal-data",
+                ["generatedAt"] = generatedAt,
+                ["expiresAt"] = expiresAt,
+                ["parts"] = manifestParts,
+                ["attachments"] = attachmentPaths.Values.Order(StringComparer.Ordinal).ToArray(),
+                ["missingAttachments"] = missingAttachments.Order().ToArray()
+            };
+            if (current is { } feed)
+            {
+                manifest["syncCursor"] = feed.Cursor.Encode();
+                manifest["syncSequence"] = feed.Sequence;
+            }
+
+            await WriteJsonAsync(archive, "manifest.json", manifest, cancellationToken);
         }
 
         return PersonalDataArchiveResult.Built(new PersonalDataArchive(
@@ -267,120 +266,6 @@ public sealed class EfPersonalDataArchiveBuilder(
                 .Where(item => item.UserId == userId), cancellationToken))
     ];
 
-    private Dictionary<string, object?> PortableRecord(
-        Type type,
-        object record,
-        IReadOnlyDictionary<(Type Type, long Id), Guid> publicIds,
-        IReadOnlyDictionary<long, string> currencies,
-        IReadOnlyDictionary<long, string> attachmentPaths)
-    {
-        var entityType = context.Model.FindEntityType(type) ??
-            throw new InvalidOperationException($"{type.Name} is not mapped.");
-        var output = new Dictionary<string, object?>(StringComparer.Ordinal);
-        foreach (var property in entityType.GetProperties().OrderBy(item => item.Name, StringComparer.Ordinal))
-        {
-            if (property.PropertyInfo is null || property.Name == "Id")
-            {
-                continue;
-            }
-
-            var value = property.PropertyInfo.GetValue(record);
-            if (type == typeof(ImportedRecord) &&
-                property.Name == nameof(ImportedRecord.RawPayload))
-            {
-                output[JsonName(property.Name)] = SanitizeImportedPayload((string)value!);
-                continue;
-            }
-            if (OmittedFields.Contains((type, property.Name)))
-            {
-                continue;
-            }
-
-            if (property.ClrType == typeof(byte[]))
-            {
-                throw new InvalidOperationException(
-                    $"Binary field {type.Name}.{property.Name} requires an explicit portability policy.");
-            }
-
-            var foreignKey = property.GetContainingForeignKeys()
-                .SingleOrDefault(key => key.Properties.Count == 1 && key.Properties[0] == property);
-            if (foreignKey is not null && IsLong(property.ClrType))
-            {
-                AddPortableReference(output, property, foreignKey, value, publicIds, currencies);
-                continue;
-            }
-
-            if (IsLong(property.ClrType) && property.Name != nameof(Attachment.SizeInBytes))
-            {
-                continue;
-            }
-
-            output[JsonName(property.Name)] = PortableValue(value, property.ClrType);
-        }
-
-        foreach (var navigation in entityType.GetSkipNavigations()
-                     .Where(item => item.PropertyInfo is not null)
-                     .OrderBy(item => item.Name, StringComparer.Ordinal))
-        {
-            var identifiers = ((IEnumerable?)navigation.PropertyInfo!.GetValue(record))?
-                .Cast<object>()
-                .Select(item => PublicId(item))
-                .Where(item => item.HasValue)
-                .Select(item => item!.Value)
-                .Order()
-                .ToArray() ?? [];
-            output[$"{JsonName(navigation.Name)}Ids"] = identifiers;
-        }
-
-        if (record is Attachment attachment)
-        {
-            output["archivePath"] = attachmentPaths.GetValueOrDefault(attachment.Id);
-        }
-
-        if (NumericallyIdentified.Contains(type))
-        {
-            output["id"] = entityType.FindProperty("Id")!.PropertyInfo!.GetValue(record);
-        }
-
-        return output;
-    }
-
-    private static void AddPortableReference(
-        IDictionary<string, object?> output,
-        IProperty property,
-        IForeignKey foreignKey,
-        object? value,
-        IReadOnlyDictionary<(Type Type, long Id), Guid> publicIds,
-        IReadOnlyDictionary<long, string> currencies)
-    {
-        var name = JsonName(property.Name);
-        var id = value is null ? (long?)null : Convert.ToInt64(value, CultureInfo.InvariantCulture);
-        if (foreignKey.PrincipalEntityType.ClrType == typeof(Currency))
-        {
-            var currencyName = name.EndsWith("Id", StringComparison.Ordinal)
-                ? $"{name[..^2]}Code"
-                : $"{name}Code";
-            output[currencyName] = id.HasValue && currencies.TryGetValue(id.Value, out var code)
-                ? code
-                : null;
-
-            return;
-        }
-
-        if (NumericallyIdentified.Contains(foreignKey.PrincipalEntityType.ClrType))
-        {
-            output[name] = id;
-
-            return;
-        }
-
-        output[name] = id.HasValue && publicIds.TryGetValue(
-            (foreignKey.PrincipalEntityType.ClrType, id.Value),
-            out var publicId)
-            ? publicId
-            : null;
-    }
-
     private object Schema(Type type)
     {
         var entityType = context.Model.FindEntityType(type) ??
@@ -389,7 +274,7 @@ public sealed class EfPersonalDataArchiveBuilder(
         foreach (var property in entityType.GetProperties().OrderBy(item => item.Name, StringComparer.Ordinal))
         {
             if (property.PropertyInfo is null || property.Name == "Id" ||
-                OmittedFields.Contains((type, property.Name)))
+                ArchiveRecordWriter.OmittedFields.Contains((type, property.Name)))
             {
                 continue;
             }
@@ -397,22 +282,22 @@ public sealed class EfPersonalDataArchiveBuilder(
             if (type == typeof(ImportedRecord) &&
                 property.Name == nameof(ImportedRecord.RawPayload))
             {
-                properties[JsonName(property.Name)] = new Dictionary<string, object?>();
+                properties[ArchiveRecordWriter.JsonName(property.Name)] = new Dictionary<string, object?>();
                 continue;
             }
 
             var foreignKey = property.GetContainingForeignKeys()
                 .SingleOrDefault(key => key.Properties.Count == 1 && key.Properties[0] == property);
-            if (foreignKey is not null && IsLong(property.ClrType))
+            if (foreignKey is not null && ArchiveRecordWriter.IsLong(property.ClrType))
             {
-                var name = JsonName(property.Name);
+                var name = ArchiveRecordWriter.JsonName(property.Name);
                 if (foreignKey.PrincipalEntityType.ClrType == typeof(Currency))
                 {
                     name = name.EndsWith("Id", StringComparison.Ordinal)
                         ? $"{name[..^2]}Code"
                         : $"{name}Code";
                 }
-                properties[name] = NumericallyIdentified.Contains(foreignKey.PrincipalEntityType.ClrType)
+                properties[name] = ArchiveRecordWriter.NumericallyIdentified.Contains(foreignKey.PrincipalEntityType.ClrType)
                     ? ValueSchema(property.ClrType, property.IsNullable)
                     : StringSchema(
                         foreignKey.PrincipalEntityType.ClrType == typeof(Currency) ? null : "uuid",
@@ -420,18 +305,18 @@ public sealed class EfPersonalDataArchiveBuilder(
                 continue;
             }
 
-            if (IsLong(property.ClrType) && property.Name != nameof(Attachment.SizeInBytes))
+            if (ArchiveRecordWriter.IsLong(property.ClrType) && property.Name != nameof(Attachment.SizeInBytes))
             {
                 continue;
             }
 
-            properties[JsonName(property.Name)] = ValueSchema(property.ClrType, property.IsNullable);
+            properties[ArchiveRecordWriter.JsonName(property.Name)] = ValueSchema(property.ClrType, property.IsNullable);
         }
 
         foreach (var navigation in entityType.GetSkipNavigations()
                      .OrderBy(item => item.Name, StringComparer.Ordinal))
         {
-            properties[$"{JsonName(navigation.Name)}Ids"] = new
+            properties[$"{ArchiveRecordWriter.JsonName(navigation.Name)}Ids"] = new
             {
                 type = "array",
                 items = StringSchema("uuid", false)
@@ -442,7 +327,7 @@ public sealed class EfPersonalDataArchiveBuilder(
             properties["archivePath"] = StringSchema(null, true);
         }
 
-        if (NumericallyIdentified.Contains(type))
+        if (ArchiveRecordWriter.NumericallyIdentified.Contains(type))
         {
             properties["id"] = ValueSchema(typeof(long), false);
         }
@@ -529,75 +414,6 @@ public sealed class EfPersonalDataArchiveBuilder(
         return schema;
     }
 
-    private static object? PortableValue(object? value, Type declaredType)
-    {
-        if (value is null)
-        {
-            return null;
-        }
-        var type = Nullable.GetUnderlyingType(declaredType) ?? declaredType;
-        if (type == typeof(decimal))
-        {
-            return ((decimal)value).ToString(CultureInfo.InvariantCulture);
-        }
-        if (type.IsEnum)
-        {
-            return Enum.GetName(type, value);
-        }
-
-        return value;
-    }
-
-    private static JsonNode SanitizeImportedPayload(string payload)
-    {
-        var root = JsonNode.Parse(payload) ?? JsonValue.Create((string?)null)!;
-        RedactSensitiveValues(root);
-
-        return root;
-    }
-
-    private static void RedactSensitiveValues(JsonNode node)
-    {
-        if (node is JsonObject value)
-        {
-            foreach (var property in value.ToArray())
-            {
-                if (IsSensitiveName(property.Key))
-                {
-                    value[property.Key] = "[redacted]";
-                }
-                else if (property.Value is not null)
-                {
-                    RedactSensitiveValues(property.Value);
-                }
-            }
-
-            return;
-        }
-
-        if (node is JsonArray array)
-        {
-            foreach (var item in array.Where(item => item is not null))
-            {
-                RedactSensitiveValues(item!);
-            }
-        }
-    }
-
-    private static bool IsSensitiveName(string name)
-    {
-        var normalized = new string(name
-            .Where(char.IsLetterOrDigit)
-            .Select(char.ToLowerInvariant)
-            .ToArray());
-
-        return normalized.Contains("password", StringComparison.Ordinal) ||
-               normalized.Contains("secret", StringComparison.Ordinal) ||
-               normalized.Contains("token", StringComparison.Ordinal) ||
-               normalized.Contains("credential", StringComparison.Ordinal) ||
-               normalized.Contains("recoverycode", StringComparison.Ordinal);
-    }
-
     private static Dictionary<(Type Type, long Id), Guid> PublicIdLookup(
         IEnumerable<LoadedPart> parts)
     {
@@ -620,9 +436,6 @@ public sealed class EfPersonalDataArchiveBuilder(
         return lookup;
     }
 
-    private static Guid? PublicId(object entity) =>
-        entity.GetType().GetProperty("PublicId")?.GetValue(entity) as Guid?;
-
     private static async Task<IReadOnlyList<object>> BoxAsync<TEntity>(
         IQueryable<TEntity> query,
         CancellationToken cancellationToken) where TEntity : class =>
@@ -636,14 +449,8 @@ public sealed class EfPersonalDataArchiveBuilder(
     {
         var entry = archive.CreateEntry(path, CompressionLevel.Optimal);
         await using var target = entry.Open();
-        await JsonSerializer.SerializeAsync(target, value, JsonOptions, cancellationToken);
+        await JsonSerializer.SerializeAsync(target, value, ArchiveRecordWriter.JsonOptions, cancellationToken);
     }
-
-    private static bool IsLong(Type type) =>
-        (Nullable.GetUnderlyingType(type) ?? type) == typeof(long);
-
-    private static string JsonName(string value) =>
-        JsonNamingPolicy.CamelCase.ConvertName(value);
 
     // The archive is extracted on any platform, so a backslash is a directory separator too:
     // on Linux Path.GetFileName keeps "..\..\evil.bat" whole, and a Windows extractor would
@@ -711,7 +518,11 @@ public static class PersonalDataArchiveCoverage
         typeof(Domain.Jobs.BackgroundJob),
         typeof(Domain.Billing.Subscription),
         typeof(Domain.Billing.BillingEvent),
-        typeof(DataImport)
+        typeof(DataImport),
+        typeof(Domain.Sync.SyncChange),
+        typeof(Domain.Sync.SyncAccount),
+        typeof(Domain.Sync.ReplayReceipt),
+        typeof(Domain.Sync.SyncSuperseded)
     };
 
     /// <summary>Why the billing entities are not archive parts.</summary>
@@ -719,4 +530,7 @@ public static class PersonalDataArchiveCoverage
 
     /// <summary>Why an archive import's job record is not an archive part: it is the state of a restore, not a record.</summary>
     public const string DataImportExclusionReason = "import job state";
+
+    /// <summary>Why the sync journal entities are not archive parts.</summary>
+    public const string SyncExclusionReason = "sync journal, not the user's records";
 }

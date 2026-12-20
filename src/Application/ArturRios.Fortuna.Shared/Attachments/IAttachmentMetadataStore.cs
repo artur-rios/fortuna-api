@@ -113,9 +113,14 @@ public enum AttachmentMetadataOutcome
     TransactionNotFound = 2
 }
 
+/// <param name="Existing">
+///     The attachment was already there under the request's assigned id (a repeated upload): it is answered as it is,
+///     and the object the request just wrote is not kept.
+/// </param>
 public sealed record AttachmentMetadataResult(
     AttachmentMetadataOutcome Outcome,
-    AttachmentSnapshot? Attachment = null);
+    AttachmentSnapshot? Attachment = null,
+    bool Existing = false);
 
 public sealed record AttachmentSnapshot(
     Guid Id,

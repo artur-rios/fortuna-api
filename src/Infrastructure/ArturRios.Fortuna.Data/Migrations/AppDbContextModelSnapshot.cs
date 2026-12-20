@@ -1874,6 +1874,196 @@ namespace ArturRios.Fortuna.Data.Migrations
                         });
                 });
 
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.ReplayReceipt", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<byte[]>("Body")
+                        .HasColumnType("bytea")
+                        .HasColumnName("body");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("completed_at");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("HeadersJson")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("headers_json");
+
+                    b.Property<string>("ReplayId")
+                        .IsRequired()
+                        .HasMaxLength(36)
+                        .HasColumnType("character varying(36)")
+                        .HasColumnName("replay_id");
+
+                    b.Property<int?>("Status")
+                        .HasColumnType("integer")
+                        .HasColumnName("status");
+
+                    b.Property<long>("UserId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_replay_receipt");
+
+                    b.HasIndex("CreatedAt")
+                        .HasDatabaseName("ix_replay_receipt_created_at");
+
+                    b.HasIndex("UserId", "ReplayId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_replay_receipt_user_id_replay_id");
+
+                    b.ToTable("replay_receipt", "fortuna");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.SyncAccount", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<long>("LastSequence")
+                        .HasColumnType("bigint")
+                        .HasColumnName("last_sequence");
+
+                    b.Property<long>("RemovedThrough")
+                        .HasColumnType("bigint")
+                        .HasColumnName("removed_through");
+
+                    b.Property<long?>("UserId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_sync_account");
+
+                    b.HasIndex("UserId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_sync_account_user_id");
+
+                    NpgsqlIndexBuilderExtensions.AreNullsDistinct(b.HasIndex("UserId"), false);
+
+                    b.ToTable("sync_account", "fortuna");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.SyncChange", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<DateTimeOffset>("ChangedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("changed_at");
+
+                    b.Property<short>("Kind")
+                        .HasColumnType("smallint")
+                        .HasColumnName("kind");
+
+                    b.Property<Guid>("PublicId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("public_id");
+
+                    b.Property<string>("ReplayId")
+                        .HasMaxLength(36)
+                        .HasColumnType("character varying(36)")
+                        .HasColumnName("replay_id");
+
+                    b.Property<string>("Resource")
+                        .IsRequired()
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)")
+                        .HasColumnName("resource");
+
+                    b.Property<long>("Sequence")
+                        .HasColumnType("bigint")
+                        .HasColumnName("sequence");
+
+                    b.Property<long?>("UserId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_sync_change");
+
+                    b.HasIndex("Kind", "ChangedAt")
+                        .HasDatabaseName("ix_sync_change_kind_changed_at");
+
+                    b.HasIndex("UserId", "ReplayId")
+                        .HasDatabaseName("ix_sync_change_user_id_replay_id");
+
+                    b.HasIndex("UserId", "Sequence")
+                        .HasDatabaseName("ix_sync_change_user_id_sequence");
+
+                    b.HasIndex("UserId", "Resource", "PublicId")
+                        .IsUnique()
+                        .HasDatabaseName("ux_sync_change_record");
+
+                    NpgsqlIndexBuilderExtensions.AreNullsDistinct(b.HasIndex("UserId", "Resource", "PublicId"), false);
+
+                    b.ToTable("sync_change", "fortuna");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.SyncSuperseded", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<Guid>("DeviceId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("device_id");
+
+                    b.Property<string>("ReplayId")
+                        .IsRequired()
+                        .HasMaxLength(36)
+                        .HasColumnType("character varying(36)")
+                        .HasColumnName("replay_id");
+
+                    b.Property<Guid>("ServerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("server_id");
+
+                    b.Property<long>("UserId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_sync_superseded");
+
+                    b.HasIndex("CreatedAt")
+                        .HasDatabaseName("ix_sync_superseded_created_at");
+
+                    b.HasIndex("UserId", "ReplayId", "DeviceId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_sync_superseded_user_id_replay_id_device_id");
+
+                    b.ToTable("sync_superseded", "fortuna");
+                });
+
             modelBuilder.Entity("ArturRios.Fortuna.Domain.Transactions.FinancialTransaction", b =>
                 {
                     b.Property<long>("Id")
@@ -3040,6 +3230,44 @@ namespace ArturRios.Fortuna.Data.Migrations
                     b.Navigation("Currency");
 
                     b.Navigation("User");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.ReplayReceipt", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired()
+                        .HasConstraintName("fk_replay_receipt_user_profiles_user_id");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.SyncAccount", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("fk_sync_account_user_profiles_user_id");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.SyncChange", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("fk_sync_change_user_profiles_user_id");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.SyncSuperseded", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired()
+                        .HasConstraintName("fk_sync_superseded_user_profiles_user_id");
                 });
 
             modelBuilder.Entity("ArturRios.Fortuna.Domain.Transactions.FinancialTransaction", b =>

@@ -182,6 +182,51 @@ public sealed class BackgroundJobProcessorTests
         Assert.Null(handler.Payload);
     }
 
+    [UnitFact]
+    public async Task GivenHandlerDeadlocksOnce_WhenProcessed_ThenItRunsOnceMoreInANewScopeAndTheJobSucceeds()
+    {
+        var job = BackgroundJob.Create("import", "{}", "request", null, DateTimeOffset.UtcNow);
+        var store = new StubStore(job);
+        var handler = new DeadlockingHandler(deadlocks: 1);
+        var scopes = new ProcessorScopes(store, handler);
+
+        await scopes.Processor().ProcessAsync(job.Id, CancellationToken.None);
+
+        Assert.Equal(2, handler.Calls);
+        Assert.Equal(1, scopes.Created);
+        Assert.Equal(BackgroundJobState.Succeeded, job.State);
+    }
+
+    [UnitFact]
+    public async Task GivenHandlerDeadlocksTwice_WhenProcessed_ThenTheDeadlockPropagatesAndTheJobStaysRunning()
+    {
+        var job = BackgroundJob.Create("import", "{}", "request", null, DateTimeOffset.UtcNow);
+        var store = new StubStore(job);
+        var handler = new DeadlockingHandler(deadlocks: 2);
+        var scopes = new ProcessorScopes(store, handler);
+
+        await Assert.ThrowsAsync<Microsoft.EntityFrameworkCore.DbUpdateException>(() =>
+            scopes.Processor().ProcessAsync(job.Id, CancellationToken.None));
+
+        Assert.Equal(2, handler.Calls);
+        Assert.Equal(BackgroundJobState.Running, job.State);
+        Assert.Null(job.FailureReason);
+    }
+
+    [UnitFact]
+    public async Task GivenHandlerDeadlocksWithoutScopes_WhenProcessed_ThenTheDeadlockPropagatesAndTheJobStaysRunning()
+    {
+        var job = BackgroundJob.Create("import", "{}", "request", null, DateTimeOffset.UtcNow);
+        var store = new StubStore(job);
+        var handler = new DeadlockingHandler(deadlocks: 1);
+
+        await Assert.ThrowsAsync<Microsoft.EntityFrameworkCore.DbUpdateException>(() =>
+            Processor(store, handler).ProcessAsync(job.Id, CancellationToken.None));
+
+        Assert.Equal(1, handler.Calls);
+        Assert.Equal(BackgroundJobState.Running, job.State);
+    }
+
     private static BackgroundJobProcessor Processor(IBackgroundJobStore store, params IBackgroundJobHandler[] handlers) =>
         new(store, handlers, TimeProvider.System, NullLogger<BackgroundJobProcessor>.Instance);
 
@@ -202,6 +247,46 @@ public sealed class BackgroundJobProcessorTests
             return Task.FromResult(errors is null
                 ? ProcessOutput.New
                 : ProcessOutput.New.WithErrors(errors));
+        }
+    }
+
+    private sealed class DeadlockingHandler(int deadlocks) : IBackgroundJobHandler
+    {
+        public string JobType => "import";
+        public int Calls { get; private set; }
+
+        public Task<ProcessOutput> ExecuteAsync(string payload, CancellationToken cancellationToken) =>
+            ++Calls <= deadlocks
+                ? Task.FromException<ProcessOutput>(SyncDeadlockTests.Deadlock())
+                : Task.FromResult(ProcessOutput.New);
+    }
+
+    /// <summary>What the host's container does: every scope resolves its own processor over the same store.</summary>
+    private sealed class ProcessorScopes(IBackgroundJobStore store, IBackgroundJobHandler handler)
+        : Microsoft.Extensions.DependencyInjection.IServiceScopeFactory, IServiceProvider
+    {
+        public int Created { get; private set; }
+
+        public BackgroundJobProcessor Processor() => new(
+            store, [handler], TimeProvider.System, NullLogger<BackgroundJobProcessor>.Instance, this);
+
+        public Microsoft.Extensions.DependencyInjection.IServiceScope CreateScope()
+        {
+            Created++;
+
+            return new Scope(this);
+        }
+
+        public object? GetService(Type serviceType) =>
+            serviceType == typeof(BackgroundJobProcessor) ? Processor() : null;
+
+        private sealed class Scope(IServiceProvider provider) : Microsoft.Extensions.DependencyInjection.IServiceScope
+        {
+            public IServiceProvider ServiceProvider => provider;
+
+            public void Dispose()
+            {
+            }
         }
     }
 

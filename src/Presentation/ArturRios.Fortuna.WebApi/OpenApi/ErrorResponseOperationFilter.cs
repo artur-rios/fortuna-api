@@ -1,9 +1,11 @@
 using System.Globalization;
 using ArturRios.Fortuna.Shared.Billing;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.WebApi.Controllers;
 using ArturRios.Fortuna.WebApi.Filters;
 using ArturRios.Fortuna.WebApi.Requests;
 using ArturRios.Fortuna.WebApi.Security;
+using ArturRios.Fortuna.WebApi.Sync;
 using ArturRios.Output;
 using ArturRios.Util.WebApi.Security.Attributes;
 using Microsoft.AspNetCore.Authorization;
@@ -38,6 +40,31 @@ public enum ErrorSource
 
     /// <summary>The handler, through the controller's status map: the action's envelope, <c>data</c> null.</summary>
     Handler,
+
+    /// <summary>
+    ///     <c>[SyncEnabled]</c>: a local copy route while the server offers no local copies; 404,
+    ///     <c>DataOutput&lt;object?&gt;</c>.
+    /// </summary>
+    LocalCopies,
+
+    /// <summary>
+    ///     The sync routes' refusals (<c>[ProducesResponseType(typeof(DataOutput&lt;SyncRefusal&gt;), ...)]</c>):
+    ///     <c>invalid-cursor</c> (400) and <c>cursor-expired</c> (410), <c>DataOutput&lt;SyncRefusal&gt;</c>.
+    /// </summary>
+    SyncFeed,
+
+    /// <summary>
+    ///     The local copy protocol's headers on a write the core also answers: <c>SyncRequestMiddleware</c> (400
+    ///     <c>invalid-assigned-ids</c>, a malformed replay id or <c>If-Match</c>), <c>SyncAssignedIdsFilter</c> (409
+    ///     <c>id-taken</c>) and <c>SyncPreconditionFilter</c> (412 <c>changed-since</c>); <c>DataOutput&lt;SyncRefusal&gt;</c>.
+    /// </summary>
+    SyncProtocol,
+
+    /// <summary>
+    ///     <c>SyncReplayMiddleware</c>: the same replay id is still being applied, 503 with <c>Retry-After</c>,
+    ///     <c>DataOutput&lt;object?&gt;</c> as <c>application/json</c> only.
+    /// </summary>
+    SyncReplay,
 
     /// <summary>JWT bearer authentication's challenge: no body, <c>WWW-Authenticate: Bearer</c>.</summary>
     Challenge,
@@ -191,6 +218,8 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
         [StatusCodes.Status404NotFound] = "Not Found",
         [StatusCodes.Status408RequestTimeout] = "Request Timeout",
         [StatusCodes.Status409Conflict] = "Conflict",
+        [StatusCodes.Status410Gone] = "Gone",
+        [StatusCodes.Status412PreconditionFailed] = "Precondition Failed",
         [StatusCodes.Status413PayloadTooLarge] = "Payload Too Large",
         [StatusCodes.Status414UriTooLong] = "URI Too Long",
         [StatusCodes.Status415UnsupportedMediaType] = "Unsupported Media Type",
@@ -225,7 +254,9 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
                 kinds,
                 kinds.Contains(ErrorSource.SubscriptionGate)
                     ? typeof(DataOutput<BillingRefusal>)
-                    : Declared(context, status) ?? envelope,
+                    : kinds.Contains(ErrorSource.SyncFeed) || kinds.Contains(ErrorSource.SyncProtocol)
+                        ? typeof(DataOutput<SyncRefusal>)
+                        : Declared(context, status) ?? envelope,
                 context,
                 action.EndpointMetadata,
                 retryAfter: status == StatusCodes.Status429TooManyRequests && handler.RelaysRetryAfter);
@@ -270,6 +301,28 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
         foreach (var status in handlerStatuses)
         {
             Add(status, ErrorSource.Handler);
+        }
+
+        if (metadata.OfType<SyncEnabledAttribute>().Any())
+        {
+            Add(StatusCodes.Status404NotFound, ErrorSource.LocalCopies);
+        }
+
+        foreach (var response in context.ApiDescription.SupportedResponseTypes.Where(response =>
+                     response.StatusCode >= 400 && response.Type == typeof(DataOutput<SyncRefusal>)))
+        {
+            Add(response.StatusCode, ErrorSource.SyncFeed);
+        }
+
+        if (SyncWriteRoutes.Carries(context.ApiDescription))
+        {
+            Add(StatusCodes.Status400BadRequest, ErrorSource.SyncProtocol);
+            Add(StatusCodes.Status409Conflict, ErrorSource.SyncProtocol);
+            Add(StatusCodes.Status503ServiceUnavailable, ErrorSource.SyncReplay);
+            if (SyncWriteRoutes.NamesRecord(context.ApiDescription))
+            {
+                Add(StatusCodes.Status412PreconditionFailed, ErrorSource.SyncProtocol);
+            }
         }
 
         if (!metadata.OfType<IAllowAnonymous>().Any())
@@ -393,7 +446,7 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             content[ApplicationJson] = new OpenApiMediaType { Schema = schema };
             // The exception handler writes application/json only; every other source is an ObjectResult,
             // negotiated like the action's own answer.
-            if (json.Any(source => source is not (ErrorSource.Exception or ErrorSource.RequestBody)))
+            if (json.Any(source => source is not (ErrorSource.Exception or ErrorSource.RequestBody or ErrorSource.SyncReplay)))
             {
                 content[TextJson] = new OpenApiMediaType { Schema = schema };
             }
@@ -428,6 +481,15 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             headers[HeaderNames.RetryAfter] = new OpenApiHeader
             {
                 Description = "Seconds to wait before trying again, when Heimdall refused the request and said so.",
+                Schema = new OpenApiSchema { Type = JsonSchemaType.Integer }
+            };
+        }
+
+        if (sources.Contains(ErrorSource.SyncReplay))
+        {
+            headers[HeaderNames.RetryAfter] = new OpenApiHeader
+            {
+                Description = "Seconds to wait before sending the same request again.",
                 Schema = new OpenApiSchema { Type = JsonSchemaType.Integer }
             };
         }
@@ -468,6 +530,32 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
             "controller's status map answers with 400 or does not hold.",
         ErrorSource.Handler =>
             "The handler refused the request with a message the controller's status map answers with this status.",
+        ErrorSource.LocalCopies =>
+            "The server offers no local copies (`FORTUNA_SYNC_ENABLED` is off), so the route does not exist; " +
+            "`errors` says so.",
+        ErrorSource.SyncFeed when status == StatusCodes.Status410Gone =>
+            $"The cursor is older than the changes the server still keeps (`data.code` is `{SyncRefusal.CursorExpired}`): " +
+            "its last changes are gone with the removed tombstones, so the client takes a fresh copy.",
+        ErrorSource.SyncFeed =>
+            $"The cursor or the page asked for is not valid (`data.code` is `{SyncRefusal.InvalidCursor}`): a cursor " +
+            "that is malformed or another account's, a `limit` under 1 or over 1,000, no id or more than 200 ids " +
+            "(repeats counted), or an id that is not a GUID.",
+        ErrorSource.SyncProtocol => status switch
+        {
+            StatusCodes.Status409Conflict =>
+                "An id sent in `Fortuna-Assigned-Ids` is already used by another account, or by another resource of " +
+                $"this account (`data.code` is `{SyncRefusal.IdTaken}`); the write is not applied.",
+            StatusCodes.Status412PreconditionFailed =>
+                "The record's current version is greater than the one `If-Match` names " +
+                $"(`data.code` is `{SyncRefusal.ChangedSince}`); the write is not applied.",
+            _ =>
+                "A local copy header is refused: `Fortuna-Assigned-Ids` is not a JSON object of role to GUID " +
+                $"(`data.code` is `{SyncRefusal.InvalidAssignedIds}`), `Fortuna-Replay-Id` is not a GUID, or " +
+                "`If-Match` is not a version (the last two carry no code)."
+        },
+        ErrorSource.SyncReplay =>
+            "The request with this `Fortuna-Replay-Id` is still being applied (`ReplayInProgress`); send it again " +
+            "after `Retry-After`. As `application/json` only.",
         ErrorSource.Challenge =>
             "No valid bearer token: none was sent, or it is malformed, expired or not signed by a trusted key. " +
             "No body.",

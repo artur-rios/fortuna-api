@@ -52,6 +52,20 @@ public abstract class RecordLifecycleEntity
     public DateTimeOffset CreatedAt { get; private set; }
     public DateTimeOffset UpdatedAt { get; private set; }
 
+    /// <summary>
+    ///     Gives a new record the public id a device assigned it (<c>Fortuna-Assigned-Ids</c>) in place of the one it was
+    ///     constructed with: called right after construction, before the record is added to its store.
+    /// </summary>
+    public void AssignPublicId(Guid publicId)
+    {
+        if (publicId == Guid.Empty)
+        {
+            throw new ArgumentException("An assigned public id cannot be empty.", nameof(publicId));
+        }
+
+        PublicId = publicId;
+    }
+
     public SoftDeletionResult SoftDelete(DateTimeOffset deletedAt)
     {
         if (IsDeleted)

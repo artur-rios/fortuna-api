@@ -1,0 +1,2625 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "name": "create an account",
+      "given": [],
+      "request": {
+        "method": "POST",
+        "path": "/api/accounts",
+        "route": "/api/accounts",
+        "query": null,
+        "body": {
+          "name": "Checking",
+          "accountType": 1,
+          "currencyCode": "BRL",
+          "openingBalance": "1000.00"
+        }
+      },
+      "roles": [
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "update an account",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        }
+      ],
+      "request": {
+        "method": "PUT",
+        "path": "/api/accounts/{id}",
+        "route": "/api/accounts/{account}",
+        "query": null,
+        "body": {
+          "name": "Main checking",
+          "accountType": 1
+        }
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "delete an account",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/accounts/{id}",
+        "route": "/api/accounts/{account}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "restore an account",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/accounts/{id}",
+          "route": "/api/accounts/{account}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/accounts/{id}/restore",
+        "route": "/api/accounts/{account}/restore",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "hard-delete an account",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/accounts/{id}",
+          "route": "/api/accounts/{account}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/accounts/{id}/hard",
+        "route": "/api/accounts/{account}/hard",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "delete an attachment",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions",
+          "route": "/api/transactions",
+          "body": {
+            "occurredOn": "2026-01-10",
+            "amount": "50.00",
+            "direction": 1,
+            "financialAccountId": "{account}",
+            "categoryId": "{category}",
+            "description": "Groceries"
+          },
+          "as": "transaction"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions/{id}/attachments",
+          "route": "/api/transactions/{transaction}/attachments",
+          "body": {
+            "fileName": "receipt.pdf",
+            "contentType": "application/pdf",
+            "content": "JVBERi0xLjQK"
+          },
+          "as": "attachment"
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/attachments/{id}",
+        "route": "/api/attachments/{attachment}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "hard-delete an attachment",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions",
+          "route": "/api/transactions",
+          "body": {
+            "occurredOn": "2026-01-10",
+            "amount": "50.00",
+            "direction": 1,
+            "financialAccountId": "{account}",
+            "categoryId": "{category}",
+            "description": "Groceries"
+          },
+          "as": "transaction"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions/{id}/attachments",
+          "route": "/api/transactions/{transaction}/attachments",
+          "body": {
+            "fileName": "receipt.pdf",
+            "contentType": "application/pdf",
+            "content": "JVBERi0xLjQK"
+          },
+          "as": "attachment"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/attachments/{id}",
+          "route": "/api/attachments/{attachment}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/attachments/{id}/hard",
+        "route": "/api/attachments/{attachment}/hard",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "create a budget",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/budgets",
+        "route": "/api/budgets",
+        "query": null,
+        "body": {
+          "amount": "500.00",
+          "currencyCode": "BRL",
+          "periodType": 1,
+          "periodStart": "2026-01-01",
+          "categoryIds": [
+            "{category}"
+          ],
+          "includeDescendants": false
+        }
+      },
+      "roles": [
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "update a budget",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/budgets",
+          "route": "/api/budgets",
+          "body": {
+            "amount": "500.00",
+            "currencyCode": "BRL",
+            "periodType": 1,
+            "periodStart": "2026-01-01",
+            "categoryIds": [
+              "{category}"
+            ],
+            "includeDescendants": false
+          },
+          "as": "budget"
+        }
+      ],
+      "request": {
+        "method": "PUT",
+        "path": "/api/budgets/{id}",
+        "route": "/api/budgets/{budget}",
+        "query": null,
+        "body": {
+          "amount": "600.00",
+          "currencyCode": "BRL",
+          "periodType": 1,
+          "periodStart": "2026-01-01",
+          "categoryIds": [
+            "{category}"
+          ],
+          "includeDescendants": false
+        }
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "delete a budget",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/budgets",
+          "route": "/api/budgets",
+          "body": {
+            "amount": "500.00",
+            "currencyCode": "BRL",
+            "periodType": 1,
+            "periodStart": "2026-01-01",
+            "categoryIds": [
+              "{category}"
+            ],
+            "includeDescendants": false
+          },
+          "as": "budget"
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/budgets/{id}",
+        "route": "/api/budgets/{budget}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "create a category",
+      "given": [],
+      "request": {
+        "method": "POST",
+        "path": "/api/categories",
+        "route": "/api/categories",
+        "query": null,
+        "body": {
+          "name": "Groceries"
+        }
+      },
+      "roles": [
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "update a category",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        }
+      ],
+      "request": {
+        "method": "PUT",
+        "path": "/api/categories/{id}",
+        "route": "/api/categories/{category}",
+        "query": null,
+        "body": {
+          "name": "Food",
+          "parentId": null
+        }
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "delete a category",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/categories/{id}",
+        "route": "/api/categories/{category}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "restore a category",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/categories/{id}",
+          "route": "/api/categories/{category}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/categories/{id}/restore",
+        "route": "/api/categories/{category}/restore",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "hard-delete a category",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/categories/{id}",
+          "route": "/api/categories/{category}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/categories/{id}/hard",
+        "route": "/api/categories/{category}/hard",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "reassign a category's transactions",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Dining"
+          },
+          "as": "target"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions",
+          "route": "/api/transactions",
+          "body": {
+            "occurredOn": "2026-01-10",
+            "amount": "50.00",
+            "direction": 1,
+            "financialAccountId": "{account}",
+            "categoryId": "{category}",
+            "description": "Groceries"
+          },
+          "as": "transaction"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/categories/{id}/reassign",
+        "route": "/api/categories/{category}/reassign",
+        "query": null,
+        "body": {
+          "targetCategoryId": "{target}",
+          "includeDescendants": false
+        }
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "create a counterparty",
+      "given": [],
+      "request": {
+        "method": "POST",
+        "path": "/api/counterparties",
+        "route": "/api/counterparties",
+        "query": null,
+        "body": {
+          "name": "Acme"
+        }
+      },
+      "roles": [
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "update a counterparty",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/counterparties",
+          "route": "/api/counterparties",
+          "body": {
+            "name": "Acme"
+          },
+          "as": "counterparty"
+        }
+      ],
+      "request": {
+        "method": "PUT",
+        "path": "/api/counterparties/{id}",
+        "route": "/api/counterparties/{counterparty}",
+        "query": null,
+        "body": {
+          "name": "Acme Market"
+        }
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "delete a counterparty",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/counterparties",
+          "route": "/api/counterparties",
+          "body": {
+            "name": "Acme"
+          },
+          "as": "counterparty"
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/counterparties/{id}",
+        "route": "/api/counterparties/{counterparty}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "merge a counterparty",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/counterparties",
+          "route": "/api/counterparties",
+          "body": {
+            "name": "Acme"
+          },
+          "as": "counterparty"
+        },
+        {
+          "method": "POST",
+          "path": "/api/counterparties",
+          "route": "/api/counterparties",
+          "body": {
+            "name": "Acme Ltda"
+          },
+          "as": "target"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/counterparties/{id}/merge",
+        "route": "/api/counterparties/{counterparty}/merge",
+        "query": null,
+        "body": {
+          "targetId": "{target}"
+        }
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "create a credit card",
+      "given": [],
+      "request": {
+        "method": "POST",
+        "path": "/api/credit-cards",
+        "route": "/api/credit-cards",
+        "query": null,
+        "body": {
+          "name": "Card",
+          "issuer": "Example Bank",
+          "currencyCode": "BRL",
+          "creditLimit": "5000.00",
+          "closingDay": 20,
+          "dueDay": 5,
+          "lastFourDigits": "1234"
+        }
+      },
+      "roles": [
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "update a credit card",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/credit-cards",
+          "route": "/api/credit-cards",
+          "body": {
+            "name": "Card",
+            "issuer": "Example Bank",
+            "currencyCode": "BRL",
+            "creditLimit": "5000.00",
+            "closingDay": 20,
+            "dueDay": 5,
+            "lastFourDigits": "1234"
+          },
+          "as": "card"
+        }
+      ],
+      "request": {
+        "method": "PUT",
+        "path": "/api/credit-cards/{id}",
+        "route": "/api/credit-cards/{card}",
+        "query": null,
+        "body": {
+          "name": "Gold card",
+          "issuer": "Example Bank",
+          "creditLimit": "6000.00",
+          "closingDay": 20,
+          "dueDay": 5
+        }
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "delete a credit card",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/credit-cards",
+          "route": "/api/credit-cards",
+          "body": {
+            "name": "Card",
+            "issuer": "Example Bank",
+            "currencyCode": "BRL",
+            "creditLimit": "5000.00",
+            "closingDay": 20,
+            "dueDay": 5,
+            "lastFourDigits": "1234"
+          },
+          "as": "card"
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/credit-cards/{id}",
+        "route": "/api/credit-cards/{card}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "restore a credit card",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/credit-cards",
+          "route": "/api/credit-cards",
+          "body": {
+            "name": "Card",
+            "issuer": "Example Bank",
+            "currencyCode": "BRL",
+            "creditLimit": "5000.00",
+            "closingDay": 20,
+            "dueDay": 5,
+            "lastFourDigits": "1234"
+          },
+          "as": "card"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/credit-cards/{id}",
+          "route": "/api/credit-cards/{card}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/credit-cards/{id}/restore",
+        "route": "/api/credit-cards/{card}/restore",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "hard-delete a credit card",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/credit-cards",
+          "route": "/api/credit-cards",
+          "body": {
+            "name": "Card",
+            "issuer": "Example Bank",
+            "currencyCode": "BRL",
+            "creditLimit": "5000.00",
+            "closingDay": 20,
+            "dueDay": 5,
+            "lastFourDigits": "1234"
+          },
+          "as": "card"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/credit-cards/{id}",
+          "route": "/api/credit-cards/{card}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/credit-cards/{id}/hard",
+        "route": "/api/credit-cards/{card}/hard",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "create a goal",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/goals",
+        "route": "/api/goals",
+        "query": null,
+        "body": {
+          "name": "Trip",
+          "targetAmount": "3000.00",
+          "currencyCode": "BRL",
+          "targetDate": "2030-01-31",
+          "accountIds": [
+            "{account}"
+          ],
+          "investmentIds": []
+        }
+      },
+      "roles": [
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "update a goal",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/goals",
+          "route": "/api/goals",
+          "body": {
+            "name": "Trip",
+            "targetAmount": "3000.00",
+            "currencyCode": "BRL",
+            "targetDate": "2030-01-31",
+            "accountIds": [
+              "{account}"
+            ],
+            "investmentIds": []
+          },
+          "as": "goal"
+        }
+      ],
+      "request": {
+        "method": "PUT",
+        "path": "/api/goals/{id}",
+        "route": "/api/goals/{goal}",
+        "query": null,
+        "body": {
+          "name": "Long trip",
+          "targetAmount": "3000.00",
+          "currencyCode": "BRL",
+          "targetDate": "2030-01-31",
+          "accountIds": [
+            "{account}"
+          ],
+          "investmentIds": []
+        }
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "delete a goal",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/goals",
+          "route": "/api/goals",
+          "body": {
+            "name": "Trip",
+            "targetAmount": "3000.00",
+            "currencyCode": "BRL",
+            "targetDate": "2030-01-31",
+            "accountIds": [
+              "{account}"
+            ],
+            "investmentIds": []
+          },
+          "as": "goal"
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/goals/{id}",
+        "route": "/api/goals/{goal}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "record an installment plan of three",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/credit-cards",
+          "route": "/api/credit-cards",
+          "body": {
+            "name": "Card",
+            "issuer": "Example Bank",
+            "currencyCode": "BRL",
+            "creditLimit": "5000.00",
+            "closingDay": 20,
+            "dueDay": 5,
+            "lastFourDigits": "1234"
+          },
+          "as": "card"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/installment-plans",
+        "route": "/api/installment-plans",
+        "query": null,
+        "body": {
+          "creditCardId": "{card}",
+          "categoryId": "{category}",
+          "totalAmount": "300.00",
+          "installmentCount": 3,
+          "purchasedOn": "2026-01-10",
+          "currencyCode": "BRL",
+          "counterparty": "Acme"
+        }
+      },
+      "roles": [
+        "charge:1",
+        "charge:2",
+        "charge:3",
+        "counterparty:ACME",
+        "id",
+        "statement:{card}:2026-01-20",
+        "statement:{card}:2026-02-20",
+        "statement:{card}:2026-03-20"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "delete an installment plan",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/credit-cards",
+          "route": "/api/credit-cards",
+          "body": {
+            "name": "Card",
+            "issuer": "Example Bank",
+            "currencyCode": "BRL",
+            "creditLimit": "5000.00",
+            "closingDay": 20,
+            "dueDay": 5,
+            "lastFourDigits": "1234"
+          },
+          "as": "card"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/installment-plans",
+          "route": "/api/installment-plans",
+          "body": {
+            "creditCardId": "{card}",
+            "categoryId": "{category}",
+            "totalAmount": "300.00",
+            "installmentCount": 3,
+            "purchasedOn": "2026-01-10",
+            "currencyCode": "BRL",
+            "counterparty": "Acme"
+          },
+          "as": "plan"
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/installment-plans/{id}",
+        "route": "/api/installment-plans/{plan}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "restore an installment plan",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/credit-cards",
+          "route": "/api/credit-cards",
+          "body": {
+            "name": "Card",
+            "issuer": "Example Bank",
+            "currencyCode": "BRL",
+            "creditLimit": "5000.00",
+            "closingDay": 20,
+            "dueDay": 5,
+            "lastFourDigits": "1234"
+          },
+          "as": "card"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/installment-plans",
+          "route": "/api/installment-plans",
+          "body": {
+            "creditCardId": "{card}",
+            "categoryId": "{category}",
+            "totalAmount": "300.00",
+            "installmentCount": 3,
+            "purchasedOn": "2026-01-10",
+            "currencyCode": "BRL",
+            "counterparty": "Acme"
+          },
+          "as": "plan"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/installment-plans/{id}",
+          "route": "/api/installment-plans/{plan}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/installment-plans/{id}/restore",
+        "route": "/api/installment-plans/{plan}/restore",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "create an investment",
+      "given": [],
+      "request": {
+        "method": "POST",
+        "path": "/api/investments",
+        "route": "/api/investments",
+        "query": null,
+        "body": {
+          "instrument": "Treasury",
+          "investmentType": 1,
+          "currencyCode": "BRL"
+        }
+      },
+      "roles": [
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "update an investment",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/investments",
+          "route": "/api/investments",
+          "body": {
+            "instrument": "Treasury",
+            "investmentType": 1,
+            "currencyCode": "BRL"
+          },
+          "as": "investment"
+        }
+      ],
+      "request": {
+        "method": "PUT",
+        "path": "/api/investments/{id}",
+        "route": "/api/investments/{investment}",
+        "query": null,
+        "body": {
+          "instrument": "Treasury 2030",
+          "investmentType": 1
+        }
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "delete an investment",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/investments",
+          "route": "/api/investments",
+          "body": {
+            "instrument": "Treasury",
+            "investmentType": 1,
+            "currencyCode": "BRL"
+          },
+          "as": "investment"
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/investments/{id}",
+        "route": "/api/investments/{investment}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "restore an investment",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/investments",
+          "route": "/api/investments",
+          "body": {
+            "instrument": "Treasury",
+            "investmentType": 1,
+            "currencyCode": "BRL"
+          },
+          "as": "investment"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/investments/{id}",
+          "route": "/api/investments/{investment}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/investments/{id}/restore",
+        "route": "/api/investments/{investment}/restore",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "hard-delete an investment",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/investments",
+          "route": "/api/investments",
+          "body": {
+            "instrument": "Treasury",
+            "investmentType": 1,
+            "currencyCode": "BRL"
+          },
+          "as": "investment"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/investments/{id}",
+          "route": "/api/investments/{investment}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/investments/{id}/hard",
+        "route": "/api/investments/{investment}/hard",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "record an investment movement",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/investments",
+          "route": "/api/investments",
+          "body": {
+            "instrument": "Treasury",
+            "investmentType": 1,
+            "currencyCode": "BRL"
+          },
+          "as": "investment"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/investments/{id}/movements",
+        "route": "/api/investments/{investment}/movements",
+        "query": null,
+        "body": {
+          "movementType": 1,
+          "amount": "200.00",
+          "occurredOn": "2026-01-10"
+        }
+      },
+      "roles": [
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "record an investment movement from an account",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/investments",
+          "route": "/api/investments",
+          "body": {
+            "instrument": "Treasury",
+            "investmentType": 1,
+            "currencyCode": "BRL"
+          },
+          "as": "investment"
+        },
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/investments/{id}/movements",
+        "route": "/api/investments/{investment}/movements",
+        "query": null,
+        "body": {
+          "movementType": 1,
+          "amount": "200.00",
+          "occurredOn": "2026-01-10",
+          "financialAccountId": "{account}"
+        }
+      },
+      "roles": [
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": [
+        "category:transfers",
+        "outbound",
+        "transfer"
+      ]
+    },
+    {
+      "name": "record an investment valuation",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/investments",
+          "route": "/api/investments",
+          "body": {
+            "instrument": "Treasury",
+            "investmentType": 1,
+            "currencyCode": "BRL"
+          },
+          "as": "investment"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/investments/{id}/valuations",
+        "route": "/api/investments/{investment}/valuations",
+        "query": null,
+        "body": {
+          "value": "1000.00",
+          "valuedOn": "2026-01-31"
+        }
+      },
+      "roles": [
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "define a recurring transaction",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/recurring-transactions",
+        "route": "/api/recurring-transactions",
+        "query": null,
+        "body": {
+          "financialAccountId": "{account}",
+          "categoryId": "{category}",
+          "direction": 1,
+          "amount": "100.00",
+          "frequency": 1,
+          "startsOn": "2026-01-05",
+          "endsOn": "2026-01-12",
+          "description": "Gym",
+          "counterparty": "Gym Co"
+        }
+      },
+      "roles": [
+        "counterparty:GYM CO",
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "materialize two occurrences",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/recurring-transactions",
+          "route": "/api/recurring-transactions",
+          "body": {
+            "financialAccountId": "{account}",
+            "categoryId": "{category}",
+            "direction": 1,
+            "amount": "100.00",
+            "frequency": 1,
+            "startsOn": "2026-01-05",
+            "endsOn": "2026-01-12",
+            "description": "Gym",
+            "counterparty": "Gym Co"
+          },
+          "as": "rule"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/recurring-transactions/materialize",
+        "route": "/api/recurring-transactions/materialize",
+        "query": null,
+        "body": {}
+      },
+      "roles": [
+        "occurrence:{rule}:2026-01-05",
+        "occurrence:{rule}:2026-01-12"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "update a recurring transaction",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/recurring-transactions",
+          "route": "/api/recurring-transactions",
+          "body": {
+            "financialAccountId": "{account}",
+            "categoryId": "{category}",
+            "direction": 1,
+            "amount": "100.00",
+            "frequency": 1,
+            "startsOn": "2026-01-05",
+            "endsOn": "2026-01-12",
+            "description": "Gym",
+            "counterparty": "Gym Co"
+          },
+          "as": "rule"
+        }
+      ],
+      "request": {
+        "method": "PUT",
+        "path": "/api/recurring-transactions/{id}",
+        "route": "/api/recurring-transactions/{rule}",
+        "query": null,
+        "body": {
+          "financialAccountId": "{account}",
+          "categoryId": "{category}",
+          "direction": 1,
+          "amount": "100.00",
+          "frequency": 1,
+          "startsOn": "2026-01-05",
+          "endsOn": "2026-01-12",
+          "description": "Gym",
+          "counterparty": "Gym Club"
+        }
+      },
+      "roles": [
+        "counterparty:GYM CLUB"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "delete a recurring transaction",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/recurring-transactions",
+          "route": "/api/recurring-transactions",
+          "body": {
+            "financialAccountId": "{account}",
+            "categoryId": "{category}",
+            "direction": 1,
+            "amount": "100.00",
+            "frequency": 1,
+            "startsOn": "2026-01-05",
+            "endsOn": "2026-01-12",
+            "description": "Gym",
+            "counterparty": "Gym Co"
+          },
+          "as": "rule"
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/recurring-transactions/{id}",
+        "route": "/api/recurring-transactions/{rule}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "close a statement",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/credit-cards",
+          "route": "/api/credit-cards",
+          "body": {
+            "name": "Card",
+            "issuer": "Example Bank",
+            "currencyCode": "BRL",
+            "creditLimit": "5000.00",
+            "closingDay": 20,
+            "dueDay": 5,
+            "lastFourDigits": "1234"
+          },
+          "as": "card"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions",
+          "route": "/api/transactions",
+          "body": {
+            "occurredOn": "2026-01-10",
+            "amount": "300.00",
+            "direction": 1,
+            "creditCardId": "{card}",
+            "categoryId": "{category}",
+            "description": "Store"
+          },
+          "as": "charge"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/statements/{id}/close",
+        "route": "/api/statements/{charge.data.statementId}/close",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [
+        "statement:{card}:2026-02-20"
+      ],
+      "serverOnly": []
+    },
+    {
+      "name": "settle a statement leaving a carry",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/credit-cards",
+          "route": "/api/credit-cards",
+          "body": {
+            "name": "Card",
+            "issuer": "Example Bank",
+            "currencyCode": "BRL",
+            "creditLimit": "5000.00",
+            "closingDay": 20,
+            "dueDay": 5,
+            "lastFourDigits": "1234"
+          },
+          "as": "card"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions",
+          "route": "/api/transactions",
+          "body": {
+            "occurredOn": "2026-01-10",
+            "amount": "300.00",
+            "direction": 1,
+            "creditCardId": "{card}",
+            "categoryId": "{category}",
+            "description": "Store"
+          },
+          "as": "charge"
+        },
+        {
+          "method": "POST",
+          "path": "/api/statements/{id}/close",
+          "route": "/api/statements/{charge.data.statementId}/close",
+          "body": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/statements/{id}/settle",
+        "route": "/api/statements/{charge.data.statementId}/settle",
+        "query": null,
+        "body": {
+          "financialAccountId": "{account}",
+          "amount": "100.00",
+          "paymentDate": "2026-01-25"
+        }
+      },
+      "roles": [
+        "category:transfers",
+        "inbound",
+        "outbound",
+        "statement:{card}:2026-02-20",
+        "transfer"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "create a tag",
+      "given": [],
+      "request": {
+        "method": "POST",
+        "path": "/api/tags",
+        "route": "/api/tags",
+        "query": null,
+        "body": {
+          "name": "Food"
+        }
+      },
+      "roles": [
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "update a tag",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/tags",
+          "route": "/api/tags",
+          "body": {
+            "name": "Food"
+          },
+          "as": "tag"
+        }
+      ],
+      "request": {
+        "method": "PUT",
+        "path": "/api/tags/{id}",
+        "route": "/api/tags/{tag}",
+        "query": null,
+        "body": {
+          "name": "Meals"
+        }
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "delete a tag",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/tags",
+          "route": "/api/tags",
+          "body": {
+            "name": "Food"
+          },
+          "as": "tag"
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/tags/{id}",
+        "route": "/api/tags/{tag}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "record an account transaction",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/transactions",
+        "route": "/api/transactions",
+        "query": null,
+        "body": {
+          "occurredOn": "2026-01-10",
+          "amount": "50.00",
+          "direction": 1,
+          "financialAccountId": "{account}",
+          "categoryId": "{category}",
+          "description": "Groceries"
+        }
+      },
+      "roles": [
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "record a card charge opening a cycle",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/credit-cards",
+          "route": "/api/credit-cards",
+          "body": {
+            "name": "Card",
+            "issuer": "Example Bank",
+            "currencyCode": "BRL",
+            "creditLimit": "5000.00",
+            "closingDay": 20,
+            "dueDay": 5,
+            "lastFourDigits": "1234"
+          },
+          "as": "card"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/transactions",
+        "route": "/api/transactions",
+        "query": null,
+        "body": {
+          "occurredOn": "2026-01-10",
+          "amount": "300.00",
+          "direction": 1,
+          "creditCardId": "{card}",
+          "categoryId": "{category}",
+          "description": "Store"
+        }
+      },
+      "roles": [
+        "id",
+        "statement:{card}:2026-01-20"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "record a transaction naming a new counterparty and two new tags",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/transactions",
+        "route": "/api/transactions",
+        "query": null,
+        "body": {
+          "occurredOn": "2026-01-10",
+          "amount": "50.00",
+          "direction": 1,
+          "financialAccountId": "{account}",
+          "categoryId": "{category}",
+          "description": "Groceries",
+          "counterparty": "Corner Shop",
+          "tags": [
+            "Food",
+            "Weekly"
+          ]
+        }
+      },
+      "roles": [
+        "counterparty:CORNER SHOP",
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": [
+        "tag:FOOD",
+        "tag:WEEKLY"
+      ]
+    },
+    {
+      "name": "update a transaction",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions",
+          "route": "/api/transactions",
+          "body": {
+            "occurredOn": "2026-01-10",
+            "amount": "50.00",
+            "direction": 1,
+            "financialAccountId": "{account}",
+            "categoryId": "{category}",
+            "description": "Groceries"
+          },
+          "as": "transaction"
+        }
+      ],
+      "request": {
+        "method": "PUT",
+        "path": "/api/transactions/{id}",
+        "route": "/api/transactions/{transaction}",
+        "query": null,
+        "body": {
+          "occurredOn": "2026-01-10",
+          "amount": "50.00",
+          "direction": 1,
+          "categoryId": "{category}",
+          "description": "Market",
+          "counterparty": "Corner Shop"
+        }
+      },
+      "roles": [
+        "counterparty:CORNER SHOP"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "delete a transaction",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions",
+          "route": "/api/transactions",
+          "body": {
+            "occurredOn": "2026-01-10",
+            "amount": "50.00",
+            "direction": 1,
+            "financialAccountId": "{account}",
+            "categoryId": "{category}",
+            "description": "Groceries"
+          },
+          "as": "transaction"
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/transactions/{id}",
+        "route": "/api/transactions/{transaction}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "restore a transaction",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions",
+          "route": "/api/transactions",
+          "body": {
+            "occurredOn": "2026-01-10",
+            "amount": "50.00",
+            "direction": 1,
+            "financialAccountId": "{account}",
+            "categoryId": "{category}",
+            "description": "Groceries"
+          },
+          "as": "transaction"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/transactions/{id}",
+          "route": "/api/transactions/{transaction}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/transactions/{id}/restore",
+        "route": "/api/transactions/{transaction}/restore",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "hard-delete a transaction",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions",
+          "route": "/api/transactions",
+          "body": {
+            "occurredOn": "2026-01-10",
+            "amount": "50.00",
+            "direction": 1,
+            "financialAccountId": "{account}",
+            "categoryId": "{category}",
+            "description": "Groceries"
+          },
+          "as": "transaction"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/transactions/{id}",
+          "route": "/api/transactions/{transaction}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/transactions/{id}/hard",
+        "route": "/api/transactions/{transaction}/hard",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "upload an attachment",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions",
+          "route": "/api/transactions",
+          "body": {
+            "occurredOn": "2026-01-10",
+            "amount": "50.00",
+            "direction": 1,
+            "financialAccountId": "{account}",
+            "categoryId": "{category}",
+            "description": "Groceries"
+          },
+          "as": "transaction"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/transactions/{id}/attachments",
+        "route": "/api/transactions/{transaction}/attachments",
+        "query": null,
+        "body": {
+          "fileName": "receipt.pdf",
+          "contentType": "application/pdf",
+          "content": "JVBERi0xLjQK"
+        }
+      },
+      "roles": [
+        "id"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "attach a tag to a transaction",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions",
+          "route": "/api/transactions",
+          "body": {
+            "occurredOn": "2026-01-10",
+            "amount": "50.00",
+            "direction": 1,
+            "financialAccountId": "{account}",
+            "categoryId": "{category}",
+            "description": "Groceries"
+          },
+          "as": "transaction"
+        },
+        {
+          "method": "POST",
+          "path": "/api/tags",
+          "route": "/api/tags",
+          "body": {
+            "name": "Food"
+          },
+          "as": "tag"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/transactions/{id}/tags/{tagId}",
+        "route": "/api/transactions/{transaction}/tags/{tag}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "detach a tag from a transaction",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions",
+          "route": "/api/transactions",
+          "body": {
+            "occurredOn": "2026-01-10",
+            "amount": "50.00",
+            "direction": 1,
+            "financialAccountId": "{account}",
+            "categoryId": "{category}",
+            "description": "Groceries"
+          },
+          "as": "transaction"
+        },
+        {
+          "method": "POST",
+          "path": "/api/tags",
+          "route": "/api/tags",
+          "body": {
+            "name": "Food"
+          },
+          "as": "tag"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions/{id}/tags/{tagId}",
+          "route": "/api/transactions/{transaction}/tags/{tag}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/transactions/{id}/tags/{tagId}",
+        "route": "/api/transactions/{transaction}/tags/{tag}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "record the first transfer",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Savings",
+            "accountType": 2,
+            "currencyCode": "BRL",
+            "openingBalance": "0.00"
+          },
+          "as": "savings"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/transfers",
+        "route": "/api/transfers",
+        "query": null,
+        "body": {
+          "originFinancialAccountId": "{account}",
+          "destinationFinancialAccountId": "{savings}",
+          "amount": "100.00",
+          "occurredOn": "2026-01-10"
+        }
+      },
+      "roles": [
+        "category:transfers",
+        "id",
+        "inbound",
+        "outbound"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "pay a statement in full through a transfer",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/credit-cards",
+          "route": "/api/credit-cards",
+          "body": {
+            "name": "Card",
+            "issuer": "Example Bank",
+            "currencyCode": "BRL",
+            "creditLimit": "5000.00",
+            "closingDay": 20,
+            "dueDay": 5,
+            "lastFourDigits": "1234"
+          },
+          "as": "card"
+        },
+        {
+          "method": "POST",
+          "path": "/api/categories",
+          "route": "/api/categories",
+          "body": {
+            "name": "Groceries"
+          },
+          "as": "category"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transactions",
+          "route": "/api/transactions",
+          "body": {
+            "occurredOn": "2026-01-10",
+            "amount": "300.00",
+            "direction": 1,
+            "creditCardId": "{card}",
+            "categoryId": "{category}",
+            "description": "Store"
+          },
+          "as": "charge"
+        },
+        {
+          "method": "POST",
+          "path": "/api/statements/{id}/close",
+          "route": "/api/statements/{charge.data.statementId}/close",
+          "body": null
+        },
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/transfers",
+        "route": "/api/transfers",
+        "query": null,
+        "body": {
+          "originFinancialAccountId": "{account}",
+          "destinationStatementId": "{charge.data.statementId}",
+          "amount": "300.00",
+          "occurredOn": "2026-01-25"
+        }
+      },
+      "roles": [
+        "category:transfers",
+        "id",
+        "inbound",
+        "outbound"
+      ],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "delete a transfer",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Savings",
+            "accountType": 2,
+            "currencyCode": "BRL",
+            "openingBalance": "0.00"
+          },
+          "as": "savings"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transfers",
+          "route": "/api/transfers",
+          "body": {
+            "originFinancialAccountId": "{account}",
+            "destinationFinancialAccountId": "{savings}",
+            "amount": "100.00",
+            "occurredOn": "2026-01-10"
+          },
+          "as": "transfer"
+        }
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/api/transfers/{id}",
+        "route": "/api/transfers/{transfer}",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    },
+    {
+      "name": "restore a transfer",
+      "given": [
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Checking",
+            "accountType": 1,
+            "currencyCode": "BRL",
+            "openingBalance": "1000.00"
+          },
+          "as": "account"
+        },
+        {
+          "method": "POST",
+          "path": "/api/accounts",
+          "route": "/api/accounts",
+          "body": {
+            "name": "Savings",
+            "accountType": 2,
+            "currencyCode": "BRL",
+            "openingBalance": "0.00"
+          },
+          "as": "savings"
+        },
+        {
+          "method": "POST",
+          "path": "/api/transfers",
+          "route": "/api/transfers",
+          "body": {
+            "originFinancialAccountId": "{account}",
+            "destinationFinancialAccountId": "{savings}",
+            "amount": "100.00",
+            "occurredOn": "2026-01-10"
+          },
+          "as": "transfer"
+        },
+        {
+          "method": "DELETE",
+          "path": "/api/transfers/{id}",
+          "route": "/api/transfers/{transfer}",
+          "body": null
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "path": "/api/transfers/{id}/restore",
+        "route": "/api/transfers/{transfer}/restore",
+        "query": null,
+        "body": null
+      },
+      "roles": [],
+      "deviceOnly": [],
+      "serverOnly": []
+    }
+  ]
+}

@@ -2028,6 +2028,8 @@
       "ConfigurationMessages.SecretTooShortCharacters",
       "ConfigurationMessages.SpecificLocale",
       "ConfigurationMessages.StorageProviderUnsupported",
+      "ConfigurationMessages.SyncRequiresHeimdallSignIn",
+      "ConfigurationMessages.SyncRequiresPostgreSql",
       "ConfigurationMessages.UploadContentTypesInvalid",
       "LocalAccountMessages.Disabled",
       "LocalAuthenticationMessages.AuthenticatedSuccessfully",
@@ -2110,6 +2112,8 @@
       "ConfigurationMessages.SecretTooShortCharacters",
       "ConfigurationMessages.SpecificLocale",
       "ConfigurationMessages.StorageProviderUnsupported",
+      "ConfigurationMessages.SyncRequiresHeimdallSignIn",
+      "ConfigurationMessages.SyncRequiresPostgreSql",
       "ConfigurationMessages.UploadContentTypesInvalid",
       "LocalAccountMessages.Disabled",
       "LocalAccountRecoveryMessages.InvalidRecoveryCode",
@@ -2829,6 +2833,33 @@
       "BillingMessages.NoPaidSubscription",
       "BillingMessages.PaymentsDisabled",
       "BillingMessages.PortalOpened",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Sync.Changes": {
+    "handlers": [
+      "GetSyncChangesQueryHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "SyncMessages.CursorExpired",
+      "SyncMessages.InvalidCursor",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Sync.Records": {
+    "handlers": [
+      "GetSyncRecordsQueryHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "SyncMessages.InvalidCursor",
       "UserProfileMessages.ProfileNotFound"
     ],
     "relayed": []

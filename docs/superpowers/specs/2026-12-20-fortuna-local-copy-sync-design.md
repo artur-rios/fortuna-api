@@ -71,7 +71,8 @@ The server copy stays the real one.
   rate part. It returns the new cursor and `hasMore`.
 - The cursor is opaque to the device (it encodes the account and rate sequences).
 - **`GET /api/sync/records?ids=…`**: the current body and version of chosen records, or *purged* for ones that don't
-  exist; at most **500 ids** per call, more answers **400**. The device uses it to undo a refused change (§3.5).
+  exist; at most **200 ids** per call (so the request line fits a web server's default 8 KB), more answers
+  **400**; a repeated id is answered each time. The device uses it to undo a refused change (§3.5).
 - Both need an active server subscription (or a grant, or payments disabled), as every hosted route does since
   Project 2. A 402 pauses sync; it is not a conflict.
 
@@ -101,9 +102,12 @@ The server copy stays the real one.
 
 ### 3.4 Versions and replays (server)
 
-- Every write answers **`Fortuna-Versions`**: the new version of each record it changed, and the purged ids.
+- Every write answers **`Fortuna-Versions`**: the new version of each record it changed, and the purged ids. The
+  versions it reports of records it did not change (a natural key's server record, a create answered as already
+  applied) are listed as **observed**: the device reads their bodies before it takes their versions. A bulk write
+  over 1,000 records names its range of the feed instead, when its journal rows are one unbroken run (contract §2).
 - A replayed update, delete, restore or purge sends **`If-Match`** with the version the device based it on. A
-  different current version is refused with **412 `changed-since`**. Writes without `If-Match` behave as today (last
+  current version greater than that base is refused with **412 `changed-since`**. Writes without `If-Match` behave as today (last
   writer wins).
 - Every replayed request carries **`Fortuna-Replay-Id`** (its outbox entry's id). The server keeps a **receipt** per
   account and replay id (the status and the response headers and body), kept **90 days**. A repeat answers the receipt, so a response lost on the way back never becomes a duplicate or a

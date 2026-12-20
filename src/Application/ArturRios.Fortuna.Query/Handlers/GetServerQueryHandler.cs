@@ -3,6 +3,7 @@ using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Query.Input;
 using ArturRios.Fortuna.Query.Output;
 using ArturRios.Fortuna.Shared.Billing;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Mediator.Query.Interfaces;
 using ArturRios.Output;
 using PlanPriceAmount = ArturRios.Fortuna.Query.Output.PriceAmount;
@@ -13,7 +14,7 @@ namespace ArturRios.Fortuna.Query.Handlers;
 ///     Answers UC-83: whether payments are on and, when they are, the plans with their allowances and the prices
 ///     Moneta's catalogue holds. A price whose code is not a plan of the catalogue is ignored (UC-83 AF-04).
 /// </summary>
-public sealed class GetServerQueryHandler(BillingOptions billing, IPlanPrices prices)
+public sealed class GetServerQueryHandler(BillingOptions billing, SyncOptions sync, IPlanPrices prices)
     : IQueryHandlerAsync<GetServerQuery, ServerQueryOutput>
 {
     public async Task<DataOutput<ServerQueryOutput?>> HandleAsync(
@@ -22,7 +23,11 @@ public sealed class GetServerQueryHandler(BillingOptions billing, IPlanPrices pr
     {
         if (!billing.PaymentsEnabled)
         {
-            return DataOutput<ServerQueryOutput?>.New.WithData(new ServerQueryOutput { PaymentsEnabled = false });
+            return DataOutput<ServerQueryOutput?>.New.WithData(new ServerQueryOutput
+            {
+                PaymentsEnabled = false,
+                LocalCopies = sync.Enabled
+            });
         }
 
         var priced = await prices.GetAsync(cancellationToken);
@@ -30,6 +35,7 @@ public sealed class GetServerQueryHandler(BillingOptions billing, IPlanPrices pr
         return DataOutput<ServerQueryOutput?>.New.WithData(new ServerQueryOutput
         {
             PaymentsEnabled = true,
+            LocalCopies = sync.Enabled,
             Plans =
             [
                 .. Enum.GetValues<Plan>().Select(plan => new PlanOffer

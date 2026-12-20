@@ -44,7 +44,7 @@
   | Cycle triggers | at start; on resume; 3 s after the last local write (this plan's "a few seconds"); every 5 min |
   | Backoff | 5 s, doubling to 5 min; reset by a completed cycle |
   | Feed page | `limit=500` |
-  | `/api/sync/records` | ≤ 500 ids per call |
+  | `/api/sync/records` | ≤ 200 ids per call |
   | Outbox read | `limit=100` |
   | Missing attachments read | `limit=20` |
   | Attachments on the web | stop when `storageEstimate` leaves < 100 MiB |
@@ -96,7 +96,7 @@
 2. **The user writes while a cycle runs.** `replica/changes` answers 409 `outbox-not-empty`. The cycle sends again, then pulls, for at most 3 rounds. This is never shown as a failure, and never loops without end. Test in Task 8.
 3. **The core's session expires after an hour of use** (`tokenLifetimeSeconds: 3600`). The core is reopened with `fortuna_replica_open` and the device key, and the request is retried once. A core 401 never reaches `onUnauthenticated`, which would end the server session. Test in Task 6, on the main dio and on the replica dio.
 4. **The app is closed during a copy start** (the key is stored, the marker is not written). The core is as it was before the start (contract §4). The device is still server only. The next start clears the leftover key before anything else, and starting again works. Test in Task 9.
-5. **A refusal answers more than 500 ids** (a cascade of dependants). `/api/sync/records` is read in chunks of 500, and every chunk is applied before the next entry is sent. Test in Task 8; the chunking itself in Task 4.
+5. **A refusal answers more than 200 ids** (a cascade of dependants). `/api/sync/records` is read in chunks of 200, and every chunk is applied before the next entry is sent. Test in Task 8; the chunking itself in Task 4.
 
 ---
 
@@ -185,7 +185,7 @@
   - `ReplicaState {serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh}`, where `toRefresh` is `List<String>`: ids a `refuse` answered that no `records` call has applied yet;
   - `OutboxEntry {sequence, replayId, method, route, query, body, upload, assignedIds, baseVersions, ifMatch, madeAt}`, where `upload` is `OutboxUpload {fileName, contentType, content(base64)}?`, `assignedIds` is `Map<String, String>`, `baseVersions` is `Map<String, int>`, and `ifMatch` is `int?`;
   - `ReplicaConflict {entry, id, refusedAt, status, code, message, dependsOn}`;
-  - `SettleHeaders {versions, purged, superseded}`, with `factory SettleHeaders.fromResponseHeaders(Headers)` (`Fortuna-Versions`, and `Fortuna-Superseded`, `{}` when absent) and `Map<String, Object?> toJson()`.
+  - `SettleHeaders {versions, purged, superseded}`, with `factory SettleHeaders.fromResponseHeaders(Headers)` (`Fortuna-Versions`, and `Fortuna-Superseded`, `{}` when absent) and `Map<String, Object?> toJson()`. `Fortuna-Versions` has two forms (contract §2). The list form fills `versions` and `purged`, and its `observed` ids (versions reported without the request having written the records, R35) are read through `GET /api/sync/records?ids=` and applied with the settlement: a version is never taken without its body. The range form, `{"range":{"after":"<cursor>","through":B}}`, leaves them empty and sets `SettleRange? range` (`{String after, int through}`). Before `settle`, the sender pages `GET /api/sync/changes?after=<cursor>` and stops at the first change whose `sequence` is greater than `through`, ignoring `rates`: each `upsert` goes into `versions` (`id` → `version`), each `purge` into `purged`. It also reads `GET /api/sync/records?ids=` for the server ids in `superseded` and for every assigned id the range doesn't name (the range holds only what the request changed) and puts each `upsert`'s version into `versions`, applying its body as for `observed`. It then clears `range`, so `toJson()` and the core only ever see the list form.
 - Create: `lib/features/local_copy/data/replica_repository.dart`.
 - Test: `test/features/local_copy/data/replica_repository_test.dart`, with `test/support/api_stub.dart`.
 
@@ -236,7 +236,7 @@
 - Produces `SyncServerRepository`, through `syncServerRepositoryProvider` over `serverDioProvider`:
   - `Future<SendOutcome> send(OutboxEntry entry, {String? replayId, int? baseVersion})`;
   - `Future<Result<Map<String, Object?>>> changes({String? after, int limit = 500})`;
-  - `Future<Result<List<Map<String, Object?>>>> records(List<String> ids)`: chunks of 500, in the order asked;
+  - `Future<Result<List<Map<String, Object?>>>> records(List<String> ids)`: chunks of 200, in the order asked;
   - `Future<Result<Uint8List>> attachment(String id)`.
 - How `send` builds the request:
   - It sends the entry's method, route and query.
@@ -259,7 +259,7 @@
   - `Given401_WhenSent_ThenStoppedSignIn`.
   - `Given402_WhenSent_ThenStoppedPayment`.
   - `GivenRedoBaseVersion_WhenSent_ThenIfMatchFromOverride`.
-  - `Given1200Ids_WhenRecordsRead_ThenCallsOf500500And200InOrder` (Review Focus 5).
+  - `Given500Ids_WhenRecordsRead_ThenCallsOf200200And100InOrder` (Review Focus 5).
   - `GivenExpiredCursor_WhenChangesRead_ThenFailureCodeCursorExpired`.
   - `GivenServerDio_WhenRequestSent_ThenInstanceAddressWithBearer`.
 - [ ] **Step 2: Run.** Expected: FAIL. **Step 3: Implement.** **Step 4: Run.** Expected: PASS.

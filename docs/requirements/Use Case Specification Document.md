@@ -3187,7 +3187,7 @@ account's changes commit in sequence order (FR-SY-02).
 | ID | Condition | Outcome |
 | --- | --- | --- |
 | AF-01 | The account holds no record under an identifier, another user's record included | That identifier is answered *purged*, and the device removes its record |
-| AF-02 | An identifier is not a well-formed GUID, or the call names more than 500 | `400 Bad Request` |
+| AF-02 | An identifier is not a well-formed GUID, or the call names more than 200 | `400 Bad Request` |
 | AF-03 | With payments enabled, the subscription does not admit the server | `402 Payment Required`, code `subscription-required` |
 | AF-04 | The instance does not offer local copies | `404 Not Found` |
 
@@ -3209,11 +3209,12 @@ account's changes commit in sequence order (FR-SY-02).
    `Fortuna-Replay-Id`, `Fortuna-Assigned-Ids` and, for an update, delete, restore or purge, `If-Match`
    with the version the device based it on.
 2. Fortuna finds no receipt for the replay identifier in the account.
-3. Fortuna finds the target's current version equal to `If-Match`.
+3. Fortuna finds the target's current version not greater than `If-Match`.
 4. Fortuna applies the write by its own rules, creating each record under the identifier its role names,
    and journals every record it changes with the replay identifier (FR-SY-01).
 5. Fortuna answers as it answers that route, with `Fortuna-Versions` (each changed record's new version,
-   the purged identifiers) and, when it matched a natural key, `Fortuna-Superseded`.
+   the purged identifiers, and as *observed* the versions it reports of records it did not change, whose
+   bodies the client reads before it takes them) and, when it matched a natural key, `Fortuna-Superseded`.
 6. Right after the write commits, Fortuna keeps the answer as the replay's receipt.
 7. The client settles the entry in its local copy (UC-98).
 
@@ -3223,7 +3224,7 @@ account's changes commit in sequence order (FR-SY-02).
 | --- | --- | --- |
 | AF-01 | A receipt exists for the replay identifier | Fortuna answers the receipt's status, headers and body; nothing is applied again |
 | AF-02 | No receipt, but the target's journal row carries the replay identifier (the process stopped between the write and its receipt) | Answered as applied, with the current versions |
-| AF-03 | The target's current version differs from `If-Match` | `412 Precondition Failed`, code `changed-since`; nothing changes |
+| AF-03 | The target's current version is greater than `If-Match` | `412 Precondition Failed`, code `changed-since`; nothing changes |
 | AF-04 | A create's `id` already names a record of the same account and resource | Treated as already applied: the existing record is answered, unchanged |
 | AF-05 | An assigned identifier is used by another account, or by another resource of the same account | `409 Conflict`, code `id-taken`, saying nothing about the record that has it; nothing changes |
 | AF-06 | An assigned identifier is not a well-formed GUID | `400 Bad Request`, naming the header |

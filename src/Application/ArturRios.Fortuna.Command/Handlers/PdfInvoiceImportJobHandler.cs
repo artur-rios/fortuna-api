@@ -1,14 +1,17 @@
 using ArturRios.Fortuna.Shared.Ingestion;
 using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Output;
+using Microsoft.Extensions.Logging;
 
 namespace ArturRios.Fortuna.Command.Handlers;
 
 public sealed class PdfInvoiceImportJobHandler(
     IPdfInvoiceImportStore imports,
     IPdfInvoiceParser parser,
-    TimeProvider timeProvider) : IBackgroundJobHandler
+    TimeProvider timeProvider,
+    ILogger<PdfInvoiceImportJobHandler>? logger = null) : IBackgroundJobHandler
 {
     public string JobType => PdfInvoiceImportJob.Type;
 
@@ -35,13 +38,20 @@ public sealed class PdfInvoiceImportJobHandler(
                 return await FailAsync(request.ImportJobId, parsed.Error);
             }
 
-            var completion = await imports.CompleteAsync(
-                request.ImportJobId,
-                request.UserId,
-                request.CreditCardId,
-                parsed.Invoice,
-                timeProvider.GetUtcNow(),
-                cancellationToken);
+            // The import writes the account's records: its counter is locked first, and a deadlock runs it once more
+            // (the store rolls back and clears its tracker when a completion fails).
+            ImportCompletionResult completion;
+            using (SyncAccountScope.Enter(request.UserId))
+            {
+                completion = await SyncDeadlock.RetryOnceAsync(_ => imports.CompleteAsync(
+                    request.ImportJobId,
+                    request.UserId,
+                    request.CreditCardId,
+                    parsed.Invoice,
+                    timeProvider.GetUtcNow(),
+                    cancellationToken),
+                    logger);
+            }
 
             return completion.Outcome switch
             {

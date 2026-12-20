@@ -1,3 +1,4 @@
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Accounts;
 using ArturRios.Fortuna.Domain.Attachments;
 using ArturRios.Fortuna.Domain.Auditing;
@@ -10,6 +11,7 @@ using ArturRios.Fortuna.Domain.Ingestion;
 using ArturRios.Fortuna.Domain.Investments;
 using ArturRios.Fortuna.Domain.Jobs;
 using ArturRios.Fortuna.Domain.Planning;
+using ArturRios.Fortuna.Domain.Sync;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Domain.Users;
 using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
@@ -22,7 +24,8 @@ namespace ArturRios.Fortuna.Data.Configuration;
 public sealed class AppDbContext(
     DbContextOptions<AppDbContext> options,
     ILoggerFactory loggerFactory,
-    DatabaseDiagnosticsOptions diagnostics) : DbContext(options), IDataProtectionKeyContext
+    DatabaseDiagnosticsOptions diagnostics,
+    SyncJournalWriter? syncJournal = null) : DbContext(options), IDataProtectionKeyContext
 {
     public const string Schema = "fortuna";
     private static readonly ValueConverter<DateTimeOffset, long> SqliteDateTimeOffsetConverter = new(
@@ -30,6 +33,9 @@ public sealed class AppDbContext(
         value => new DateTimeOffset(value, TimeSpan.Zero));
 
     private readonly DbContextOptions<AppDbContext> contextOptions = options;
+
+    /// <summary>The journal writer this context was built with; null where nothing journals (design time, tests).</summary>
+    internal SyncJournalWriter? SyncJournal { get; } = syncJournal;
 
     public DbSet<Currency> Currencies => Set<Currency>();
     public DbSet<ExchangeRate> ExchangeRates => Set<ExchangeRate>();
@@ -65,13 +71,17 @@ public sealed class AppDbContext(
     public DbSet<Subscription> Subscriptions => Set<Subscription>();
     public DbSet<BillingEvent> BillingEvents => Set<BillingEvent>();
     public DbSet<PluggyItemDeletion> PluggyItemDeletions => Set<PluggyItemDeletion>();
+    public DbSet<SyncChange> SyncChanges => Set<SyncChange>();
+    public DbSet<SyncAccount> SyncAccounts => Set<SyncAccount>();
+    public DbSet<ReplayReceipt> ReplayReceipts => Set<ReplayReceipt>();
+    public DbSet<SyncSuperseded> SyncSuperseded => Set<SyncSuperseded>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
     /// <summary>
     ///     Opens a separate context on the same database, so a write through it can never commit
     ///     changes another component left tracked (and unsaved) on this one.
     /// </summary>
-    public AppDbContext CreateIsolatedContext() => new(contextOptions, loggerFactory, diagnostics);
+    public AppDbContext CreateIsolatedContext() => new(contextOptions, loggerFactory, diagnostics, SyncJournal);
 
     protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
     {
@@ -85,6 +95,13 @@ public sealed class AppDbContext(
             .UseSnakeCaseNamingConvention()
             .EnableDetailedErrors(diagnostics.DetailedErrors)
             .EnableSensitiveDataLogging(diagnostics.SensitiveDataLogging);
+
+        // Through the context, not the registration: every functional host registers the context again with its own
+        // provider, and data tests build it directly.
+        if (SyncJournal is { Enabled: true } journal)
+        {
+            optionsBuilder.AddInterceptors(journal.Interceptor);
+        }
     }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)

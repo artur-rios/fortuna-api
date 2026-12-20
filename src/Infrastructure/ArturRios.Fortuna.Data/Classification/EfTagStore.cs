@@ -1,13 +1,18 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.EntityMaps;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Shared.Classification;
 using ArturRios.Fortuna.Shared.Pagination;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Classification;
 
-public sealed class EfTagStore(AppDbContext context, TagOptions options)
+public sealed class EfTagStore(
+    AppDbContext context,
+    TagOptions options,
+    ISyncRequestAccessor? syncRequests = null)
     : ITagStore, ITagReader, ITagUpdater, ITagLifecycleStore, ITransactionTagStore
 {
     public async Task<TagCreationResult> CreateAsync(
@@ -17,6 +22,14 @@ public sealed class EfTagStore(AppDbContext context, TagOptions options)
         var user = await context.UserProfiles.SingleAsync(
             item => item.PublicId == creation.UserId,
             cancellationToken);
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<Tag>(context, ids, user.Id, cancellationToken) is
+            { } existing)
+        {
+            // A repeat of the create (FR-SY-12): the record as it is.
+            return new TagCreationResult(Snapshot(existing), TagMutationOutcome.Succeeded);
+        }
+
         var normalizedName = creation.Name.Trim().ToUpperInvariant();
         if (await context.Tags.AnyAsync(item =>
             item.UserId == user.Id &&
@@ -28,6 +41,7 @@ public sealed class EfTagStore(AppDbContext context, TagOptions options)
         }
 
         var tag = new Tag(user, creation.Name, creation.CreatedAt);
+        AssignedIdentifiers.Apply(tag, ids, SyncRoles.Id);
         context.Tags.Add(tag);
         try
         {
