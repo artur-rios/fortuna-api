@@ -93,6 +93,19 @@ public sealed class AttachDocumentCommandHandlerTests
     }
 
     [UnitFact]
+    public async Task GivenMetadataDeadlock_WhenDocumentAttached_ThenObjectIsDeletedAndTheDeadlockPropagates()
+    {
+        // The request runs the command once more after a deadlock: the handler must let it through, not answer it.
+        var metadata = new StubMetadataStore { DeadlockOnCreate = true };
+        var storage = new StubAttachmentStore();
+
+        await Assert.ThrowsAsync<DeadlockException>(() => Handler(metadata, storage).HandleAsync(Command()));
+
+        Assert.NotNull(storage.WrittenKey);
+        Assert.Equal(storage.WrittenKey, storage.DeletedKey);
+    }
+
+    [UnitFact]
     public async Task GivenTransactionDeletedDuringUpload_WhenMetadataSaved_ThenObjectIsDeleted()
     {
         var metadata = new StubMetadataStore
@@ -160,6 +173,7 @@ public sealed class AttachDocumentCommandHandlerTests
     {
         public bool IsOwned { get; init; } = true;
         public bool ThrowOnCreate { get; init; }
+        public bool DeadlockOnCreate { get; init; }
         public AttachmentMetadataOutcome Outcome { get; init; } = AttachmentMetadataOutcome.Succeeded;
         public AttachmentMetadataWrite? Write { get; private set; }
 
@@ -175,6 +189,11 @@ public sealed class AttachDocumentCommandHandlerTests
             if (ThrowOnCreate)
             {
                 throw new InvalidOperationException("database unavailable");
+            }
+
+            if (DeadlockOnCreate)
+            {
+                throw new DeadlockException();
             }
 
             var snapshot = Outcome == AttachmentMetadataOutcome.Succeeded
@@ -249,5 +268,10 @@ public sealed class AttachDocumentCommandHandlerTests
     private sealed class FixedTimeProvider : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private sealed class DeadlockException() : System.Data.Common.DbException("deadlock detected")
+    {
+        public override string SqlState => "40P01";
     }
 }

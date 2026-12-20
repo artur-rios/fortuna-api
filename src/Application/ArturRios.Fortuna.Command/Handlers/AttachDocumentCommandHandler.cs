@@ -2,6 +2,7 @@ using ArturRios.Fortuna.Command.Input;
 using ArturRios.Fortuna.Command.Output;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Mediator.Command.Interfaces;
 using ArturRios.Output;
@@ -77,6 +78,12 @@ public sealed class AttachDocumentCommandHandler(
                     key,
                     timeProvider.GetUtcNow()),
                 cancellationToken);
+        }
+        catch (Exception exception) when (SyncDeadlock.IsDeadlock(exception))
+        {
+            // The request runs the command once more (a new key is written then): this attempt's object goes.
+            await TryDeleteAsync(key);
+            throw;
         }
         catch (Exception exception)
         {

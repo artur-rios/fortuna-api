@@ -6,6 +6,7 @@ using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Domain.Users;
 using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Transactions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -262,41 +263,29 @@ public sealed class EfRecurringTransactionStore(
                 continue;
             }
 
-            await using var databaseTransaction = await context.Database.BeginTransactionAsync(cancellationToken);
             try
             {
-                var possibleDuplicate = await IsPossibleImportedDuplicateAsync(rule, dueDate, cancellationToken);
-                var counterparty = rule.Counterparty is { IsDeleted: false } ? rule.Counterparty : null;
-                var transaction = rule.FinancialAccount is not null
-                    ? new FinancialTransaction(
-                        rule.User, rule.FinancialAccount, rule.Category, rule.Direction, rule.Amount,
-                        dueDate, run.MaterializedAt, rule.Description, counterparty)
-                    : new FinancialTransaction(
-                        rule.User, rule.CreditCard!, rule.Category, rule.Direction, rule.Amount,
-                        dueDate, run.MaterializedAt, rule.Description, counterparty);
-                transaction.MarkAsRecurringOccurrence(rule, possibleDuplicate, run.MaterializedAt);
-                context.FinancialTransactions.Add(transaction);
-                if (rule.CreditCard is not null)
-                {
-                    await CreditCardStatementResolver.AssignAsync(
-                        context, transaction, rule.CreditCard, run.MaterializedAt, cancellationToken);
-                    await CreditCardStatementResolver.RefreshTotalsAsync(
-                        context, [transaction.Statement], run.MaterializedAt, cancellationToken);
-                }
+                // A deadlock aborts only this occurrence's transaction: it runs once more before it counts as failed.
+                var materializedRule = rule;
+                var advanceMarker = markerCanAdvance;
+                occurrenceResults.Add(await SyncDeadlock.RetryOnceAsync(
+                    async attempt =>
+                    {
+                        if (attempt > 1)
+                        {
+                            context.ChangeTracker.Clear();
+                            materializedRule = await FindRuleAsync(run.UserId, ruleId, cancellationToken) ??
+                                               throw new InvalidOperationException(
+                                                   "The recurring transaction was deleted before its retry.");
+                        }
 
-                if (markerCanAdvance)
-                {
-                    rule.MarkMaterializedThrough(dueDate, run.MaterializedAt);
-                }
-
-                await context.SaveChangesAsync(cancellationToken);
-                await databaseTransaction.CommitAsync(cancellationToken);
-                occurrenceResults.Add(new RecurringOccurrenceMaterializationResult(
-                    dueDate, transaction.PublicId, possibleDuplicate));
+                        return await MaterializeOccurrenceAsync(
+                            run, materializedRule, dueDate, advanceMarker, cancellationToken);
+                    },
+                    logger));
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
-                await databaseTransaction.RollbackAsync(cancellationToken);
                 logger.LogError(
                     exception,
                     "Failed to materialize recurring transaction {RecurringTransactionId} on {OccurredOn}",
@@ -319,6 +308,52 @@ public sealed class EfRecurringTransactionStore(
             rule.PublicId,
             occurrenceResults,
             rule.IsCompleteOn(run.Through) && occurrenceResults.All(occurrence => occurrence.Error is null));
+    }
+
+    private async Task<RecurringOccurrenceMaterializationResult> MaterializeOccurrenceAsync(
+        RecurringMaterializationRun run,
+        RecurringTransaction rule,
+        DateOnly dueDate,
+        bool markerCanAdvance,
+        CancellationToken cancellationToken)
+    {
+        await using var databaseTransaction = await context.Database.BeginTransactionAsync(cancellationToken);
+        try
+        {
+            var possibleDuplicate = await IsPossibleImportedDuplicateAsync(rule, dueDate, cancellationToken);
+            var counterparty = rule.Counterparty is { IsDeleted: false } ? rule.Counterparty : null;
+            var transaction = rule.FinancialAccount is not null
+                ? new FinancialTransaction(
+                    rule.User, rule.FinancialAccount, rule.Category, rule.Direction, rule.Amount,
+                    dueDate, run.MaterializedAt, rule.Description, counterparty)
+                : new FinancialTransaction(
+                    rule.User, rule.CreditCard!, rule.Category, rule.Direction, rule.Amount,
+                    dueDate, run.MaterializedAt, rule.Description, counterparty);
+            transaction.MarkAsRecurringOccurrence(rule, possibleDuplicate, run.MaterializedAt);
+            context.FinancialTransactions.Add(transaction);
+            if (rule.CreditCard is not null)
+            {
+                await CreditCardStatementResolver.AssignAsync(
+                    context, transaction, rule.CreditCard, run.MaterializedAt, cancellationToken);
+                await CreditCardStatementResolver.RefreshTotalsAsync(
+                    context, [transaction.Statement], run.MaterializedAt, cancellationToken);
+            }
+
+            if (markerCanAdvance)
+            {
+                rule.MarkMaterializedThrough(dueDate, run.MaterializedAt);
+            }
+
+            await context.SaveChangesAsync(cancellationToken);
+            await databaseTransaction.CommitAsync(cancellationToken);
+
+            return new RecurringOccurrenceMaterializationResult(dueDate, transaction.PublicId, possibleDuplicate);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            await databaseTransaction.RollbackAsync(cancellationToken);
+            throw;
+        }
     }
 
     // A rule soft-deleted while its job runs is skipped instead of failing the whole run; the

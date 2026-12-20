@@ -14,6 +14,7 @@ using ArturRios.Fortuna.Data.Planning;
 using ArturRios.Fortuna.Data.Projections;
 using ArturRios.Fortuna.Data.Reporting;
 using ArturRios.Fortuna.Data.Seeding;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Transactions;
 using ArturRios.Fortuna.Data.Users;
 using ArturRios.Fortuna.Shared.Accounts;
@@ -52,6 +53,8 @@ public static class FortunaDataServiceCollectionExtensions
         services.AddSingleton(new DatabaseDiagnosticsOptions(
             SensitiveDataLogging: false,
             DetailedErrors: !environment.IsProduction()));
+        // One writer for the process: it holds the per-transaction lock memory every context of a request shares.
+        services.AddSingleton<SyncJournalWriter>();
         services.AddDbContext<AppDbContext>((_, database) => DatabaseProvider.Configure(
             database,
             options.DataDatabaseType,

@@ -1,4 +1,5 @@
 using ArturRios.Fortuna.Shared.Billing;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Mediator.Command;
 using ArturRios.Mediator.Query;
 using ArturRios.Output;
@@ -29,8 +30,26 @@ public abstract class FortunaController : Controller
         TCommand command,
         IReadOnlyDictionary<string, int>? statusMap = null)
         where TCommand : BaseCommand
-        where TOutput : CommandOutput =>
-        Respond(await Commands.ExecuteCommandAsync<TCommand, TOutput>(command), statusMap);
+        where TOutput : CommandOutput
+    {
+        // A deadlock aborts the command's transaction: it runs once more, in a fresh scope (each execution builds its
+        // own), with what the first attempt recorded for the response forgotten.
+        var sync = HttpContext.RequestServices.GetService<ISyncRequestAccessor>()?.Current;
+        var logger = HttpContext.RequestServices.GetService<ILogger<FortunaController>>();
+        var result = await SyncDeadlock.RetryOnceAsync(
+            attempt =>
+            {
+                if (attempt > 1)
+                {
+                    sync?.BeginAttempt();
+                }
+
+                return Commands.ExecuteCommandAsync<TCommand, TOutput>(command);
+            },
+            logger);
+
+        return Respond(result, statusMap);
+    }
 
     protected async Task<ActionResult<DataOutput<TOutput?>>> QueryAsync<TQuery, TOutput>(
         TQuery query,

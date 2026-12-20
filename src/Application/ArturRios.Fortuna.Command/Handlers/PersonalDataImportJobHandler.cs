@@ -5,6 +5,7 @@ using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Exports;
 using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Output;
 using Microsoft.Extensions.Logging;
 
@@ -36,9 +37,6 @@ public sealed class PersonalDataImportJobHandler(
     public const int MaximumClaims = 3;
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-
-    // PostgreSQL's serialization failure and deadlock: the restore was abandoned and may run again.
-    private static readonly HashSet<string> TransientStates = new(StringComparer.Ordinal) { "40001", "40P01" };
 
     public string JobType => PersonalDataImportJob.Type;
 
@@ -165,6 +163,8 @@ public sealed class PersonalDataImportJobHandler(
             ArchiveRestoreResult result;
             try
             {
+                // The restore writes the account's records: its counter is locked when the restore's transaction starts.
+                using var scope = SyncAccountScope.Enter(work.UserId);
                 result = await restorer.RestoreAsync(work.UserId, work.ImportId, archive, work.Mode, cancellationToken);
             }
             catch (Exception exception) when (IsTransient(exception) && !cancellationToken.IsCancellationRequested)
@@ -297,26 +297,15 @@ public sealed class PersonalDataImportJobHandler(
         }
     }
 
-    private static bool IsTransient(Exception exception)
-    {
-        for (var current = exception; current is not null; current = current.InnerException)
-        {
-            if (current is DbException { SqlState: { } state } && TransientStates.Contains(state))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+    // PostgreSQL's serialization failure and deadlock: the restore was abandoned and may run again.
+    private static bool IsTransient(Exception exception) => SyncDeadlock.IsConcurrencyAbort(exception);
 
     // A lost connection (Npgsql marks it transient), not the serialization failure or deadlock the restore retries.
     private static bool IsConnectionFailure(Exception exception)
     {
         for (var current = exception; current is not null; current = current.InnerException)
         {
-            if (current is DbException { IsTransient: true } failure &&
-                (failure.SqlState is null || !TransientStates.Contains(failure.SqlState)))
+            if (current is DbException { IsTransient: true } failure && !SyncDeadlock.IsConcurrencyAbort(failure))
             {
                 return true;
             }

@@ -6,6 +6,7 @@ using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Exports;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -49,7 +50,30 @@ public sealed class EfUserDataPurge(
             return true;
         }, cancellationToken);
 
+    // The purge writes the account's records under its own scope (its counter is locked first) and runs once more
+    // when a deadlock aborts it, from a clean change tracker.
     private async Task<bool> PurgeWhenAsync(
+        long userId,
+        DateTimeOffset now,
+        Func<Task<bool>>? precondition,
+        CancellationToken cancellationToken)
+    {
+        using var scope = SyncAccountScope.Enter(userId);
+
+        return await SyncDeadlock.RetryOnceAsync(
+            attempt =>
+            {
+                if (attempt > 1)
+                {
+                    context.ChangeTracker.Clear();
+                }
+
+                return PurgeOnceAsync(userId, now, precondition, cancellationToken);
+            },
+            logger);
+    }
+
+    private async Task<bool> PurgeOnceAsync(
         long userId,
         DateTimeOffset now,
         Func<Task<bool>>? precondition,

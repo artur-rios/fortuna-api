@@ -355,7 +355,7 @@ public sealed class PdfInvoiceImportTests : IAsyncLifetime
         return await client.PostAsync("/api/imports/pdf", form);
     }
 
-    private static byte[] InvoicePdf() => TextPdf(
+    internal static byte[] InvoicePdf() => TextPdf(
     [
         "Nubank",
         "FATURA 10 FEV 2027 EMISSAO E ENVIO 01 FEV 2027",

@@ -2,6 +2,7 @@ using System.Globalization;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Transactions;
 using ArturRios.Fortuna.Domain.Transactions;
+using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Transactions;
 using ArturRios.Util.Test.Attributes;
 using Microsoft.EntityFrameworkCore;
@@ -120,6 +121,73 @@ public sealed class RecurringTransactionStoreTests
         });
     }
 
+    [FunctionalFact]
+    public async Task GivenOccurrenceDeadlocksOnce_WhenMaterialized_ThenRetriedAndMaterialized()
+    {
+        await WithDatabaseAsync(async context =>
+        {
+            var data = await StoreTestData.SeedAsync(context);
+            var account = data.Account(context, "Checking");
+            context.RecurringTransactions.Add(Rule(data, account, 10m));
+            await context.SaveChangesAsync();
+            context.ChangeTracker.Clear();
+            var deadlocks = 0;
+            context.SavingChanges += (_, _) =>
+            {
+                if (deadlocks == 0 && context.ChangeTracker.Entries<FinancialTransaction>()
+                        .Any(entry => entry.State == EntityState.Added))
+                {
+                    deadlocks++;
+
+                    throw new DbUpdateException("deadlock", new DeadlockException());
+                }
+            };
+
+            var result = await Store(context).MaterializeAsync(
+                new RecurringMaterializationRun(data.User.PublicId, StoreTestData.Today, StoreTestData.Now),
+                CancellationToken.None);
+
+            Assert.Equal(1, deadlocks);
+            var occurrence = Assert.Single(Assert.Single(result.Rules).Occurrences);
+            Assert.Null(occurrence.Error);
+            Assert.NotNull(occurrence.TransactionId);
+            context.ChangeTracker.Clear();
+            Assert.Equal(1, await context.FinancialTransactions.CountAsync());
+        });
+    }
+
+    [FunctionalFact]
+    public async Task GivenOccurrenceDeadlocksTwice_WhenMaterialized_ThenOccurrenceFailedAndRunContinues()
+    {
+        await WithDatabaseAsync(async context =>
+        {
+            var data = await StoreTestData.SeedAsync(context);
+            var account = data.Account(context, "Checking");
+            context.RecurringTransactions.Add(Rule(data, account, 10m));
+            await context.SaveChangesAsync();
+            context.ChangeTracker.Clear();
+            var deadlocks = 0;
+            context.SavingChanges += (_, _) =>
+            {
+                if (deadlocks < 2 && context.ChangeTracker.Entries<FinancialTransaction>()
+                        .Any(entry => entry.State == EntityState.Added))
+                {
+                    deadlocks++;
+
+                    throw new DbUpdateException("deadlock", new DeadlockException());
+                }
+            };
+
+            var result = await Store(context).MaterializeAsync(
+                new RecurringMaterializationRun(data.User.PublicId, StoreTestData.Today, StoreTestData.Now),
+                CancellationToken.None);
+
+            Assert.Equal(2, deadlocks);
+            var occurrence = Assert.Single(Assert.Single(result.Rules).Occurrences);
+            Assert.Equal(RecurringTransactionMessages.OccurrenceFailed, occurrence.Error);
+        });
+    }
+
     private static RecurringTransaction Rule(
         StoreTestData data,
         Domain.Accounts.FinancialAccount account,
@@ -176,5 +244,10 @@ public sealed class RecurringTransactionStoreTests
             context.Database.ExecuteSql(
                 $"UPDATE recurring_transaction SET is_deleted = 1, deletion_cascade_id = {cascadeId} WHERE public_id = {publicId}");
         }
+    }
+
+    private sealed class DeadlockException() : System.Data.Common.DbException("deadlock detected")
+    {
+        public override string SqlState => "40P01";
     }
 }
