@@ -16,6 +16,7 @@ public static class SyncProtocolExtensions
             mvc.Filters.Add<SyncRefusalExceptionFilter>();
             mvc.Filters.Add<SyncAssignedIdsFilter>(SyncAssignedIdsFilter.FilterOrder);
             mvc.Filters.Add<SyncPreconditionFilter>(SyncPreconditionFilter.FilterOrder);
+            mvc.Filters.Add<SyncSupersededVersionsFilter>();
         });
 
         return services;

@@ -1,15 +1,17 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Currencies;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Transactions;
 using ArturRios.Fortuna.Domain.Cards;
 using ArturRios.Fortuna.Domain.Currencies;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Shared.Cards;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Cards;
 
-public sealed class EfCreditCardStatementStore(AppDbContext context)
+public sealed class EfCreditCardStatementStore(AppDbContext context, ISyncRequestAccessor? syncRequests = null)
     : ICreditCardStatementCloser, ICreditCardStatementReader,
         ICreditCardStatementSettlementStore
 {
@@ -173,11 +175,12 @@ public sealed class EfCreditCardStatementStore(AppDbContext context)
             }
         }
 
-        var transferCategory = await TransactionCategoryResolver.GetOrCreateAsync(
+        var ids = AssignedIds.Of(syncRequests);
+        var transferCategory = await TransactionCategoryResolver.GetOrCreateTransfersAsync(
             context,
             account.User,
-            TransactionCategoryResolver.Transfers,
             settlement.CreatedAt,
+            ids,
             cancellationToken);
         var outbound = new FinancialTransaction(
             account.User,
@@ -216,13 +219,16 @@ public sealed class EfCreditCardStatementStore(AppDbContext context)
         CreditCardStatement? carryStatement = null;
         if (remainingBalance > 0m)
         {
-            carryStatement = await CarryStatementAsync(statement, settlement.CreatedAt, cancellationToken);
+            carryStatement = await CarryStatementAsync(statement, settlement.CreatedAt, ids, cancellationToken);
             carryStatement.SetPreviousBalance(
                 carryStatement.PreviousBalance + remainingBalance,
                 settlement.CreatedAt);
         }
 
         statement.Settle(inbound, settlement.CreatedAt);
+        AssignedIdentifiers.Apply(outbound, ids, SyncRoles.Outbound);
+        AssignedIdentifiers.Apply(inbound, ids, SyncRoles.Inbound);
+        AssignedIdentifiers.Apply(transfer, ids, settlement.TransferRole);
         context.FinancialTransactions.AddRange(outbound, inbound);
         context.Transfers.Add(transfer);
         await context.SaveChangesAsync(cancellationToken);
@@ -331,6 +337,7 @@ public sealed class EfCreditCardStatementStore(AppDbContext context)
     private async Task<CreditCardStatement> CarryStatementAsync(
         CreditCardStatement statement,
         DateTimeOffset changedAt,
+        AssignedIds ids,
         CancellationToken cancellationToken)
     {
         var card = statement.CreditCard;
@@ -345,6 +352,7 @@ public sealed class EfCreditCardStatementStore(AppDbContext context)
                 card,
                 cycle,
                 changedAt,
+                ids,
                 cancellationToken);
             await RowLock.LockForUpdateAsync<CreditCardStatement>(
                 context,

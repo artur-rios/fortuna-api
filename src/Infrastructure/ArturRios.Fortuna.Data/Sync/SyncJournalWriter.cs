@@ -29,6 +29,7 @@ public sealed class SyncJournalWriter
     private static readonly string Accounts = $"{AppDbContext.Schema}.sync_account";
     private static readonly string Changes = $"{AppDbContext.Schema}.sync_change";
     private static readonly string Users = $"{AppDbContext.Schema}.\"user\"";
+    private static readonly string SupersededIds = $"{AppDbContext.Schema}.sync_superseded";
 
     private readonly SyncOptions options;
     private readonly ISyncRequestAccessor requests;
@@ -103,6 +104,18 @@ public sealed class SyncJournalWriter
         Guid accountId,
         CancellationToken cancellationToken)
     {
+        await LockAccountAsync(
+            context, transaction, await UserOfAsync(context, transaction, accountId, cancellationToken),
+            cancellationToken);
+    }
+
+    // The user id of the account whose profile has the public id, read once per transaction; null without a profile.
+    private async Task<long?> UserOfAsync(
+        DbContext context,
+        DbTransaction transaction,
+        Guid accountId,
+        CancellationToken cancellationToken)
+    {
         var held = locks.GetOrCreateValue(transaction);
         if (!held.Accounts.TryGetValue(accountId, out var userId))
         {
@@ -112,7 +125,7 @@ public sealed class SyncJournalWriter
             held.Accounts[accountId] = userId;
         }
 
-        await LockAccountAsync(context, transaction, userId, cancellationToken);
+        return userId;
     }
 
     /// <summary>
@@ -212,6 +225,113 @@ public sealed class SyncJournalWriter
 
         held.ExpectationChecked = true;
         request.ExpectationVerified = true;
+    }
+
+    /// <summary>
+    ///     Stores <paramref name="mappings" /> (device id → server id) of the replay <paramref name="replayId" /> of
+    ///     <paramref name="userId" />'s account on the context's current transaction, so they commit or roll back with
+    ///     the write that superseded them; a mapping the replay already stored is kept as it is.
+    /// </summary>
+    public async Task RecordSupersededAsync(
+        DbContext context,
+        long userId,
+        string replayId,
+        IReadOnlyDictionary<Guid, Guid> mappings,
+        CancellationToken cancellationToken)
+    {
+        if (mappings.Count == 0)
+        {
+            return;
+        }
+
+        var transaction = context.Database.CurrentTransaction?.GetDbTransaction() ??
+                          throw new InvalidOperationException(
+                              "Superseded ids are stored in the transaction of the write that superseded them.");
+        await using var command = Command(
+            context,
+            transaction,
+            $"INSERT INTO {SupersededIds} (user_id, replay_id, device_id, server_id, created_at) " +
+            "SELECT @user, @replay, item.device_id, item.server_id, @created " +
+            "FROM unnest(@devices, @servers) AS item(device_id, server_id) " +
+            "ON CONFLICT (user_id, replay_id, device_id) DO NOTHING");
+        Parameter(command, "user", userId, DbType.Int64);
+        Parameter(command, "replay", replayId, DbType.String);
+        Parameter(command, "created", time.GetUtcNow(), DbType.DateTimeOffset);
+        Parameter(command, "devices", mappings.Keys.ToArray());
+        Parameter(command, "servers", mappings.Values.ToArray());
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    ///     Stores, on <paramref name="transaction" />, the request's superseded mappings that neither a committed
+    ///     transaction of it nor this one stored yet, when it carries a replay id. They count as stored once this
+    ///     transaction commits (<see cref="Committed" />); a rollback takes them away, so a retry stores them again.
+    /// </summary>
+    internal async Task StoreSupersededAsync(
+        DbContext context,
+        DbTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        if (requests.Current is not { ReplayId: { } replayId } request || request.AssignedIds.Superseded.Count == 0)
+        {
+            return;
+        }
+
+        var held = locks.GetOrCreateValue(transaction);
+        var pending = request.AssignedIds.Superseded
+            .Where(mapping => !request.StoredSuperseded.Contains(mapping.Key) && !held.Superseded.Contains(mapping.Key))
+            .ToDictionary(mapping => mapping.Key, mapping => mapping.Value);
+        if (pending.Count == 0)
+        {
+            return;
+        }
+
+        var userId = request.UserId ?? (request.AccountId is { } accountId
+            ? await UserOfAsync(context, transaction, accountId, cancellationToken)
+            : null);
+        if (userId is not { } user)
+        {
+            return;
+        }
+
+        await RecordSupersededAsync(context, user, replayId, pending, cancellationToken);
+        held.Superseded.UnionWith(pending.Keys);
+    }
+
+    /// <summary>
+    ///     Stores, in a transaction of their own, the request's superseded mappings no write of it stored: a request
+    ///     that supersedes without writing (a resend whose records all exist) has no write transaction to carry them.
+    ///     Called before the answer starts; nothing when every mapping is stored or the request has no replay id. A crash
+    ///     before it leaves nothing applied, so the replay supersedes again.
+    /// </summary>
+    public async Task StoreUnstoredSupersededAsync(DbContext context, CancellationToken cancellationToken)
+    {
+        if (requests.Current is not { ReplayId: not null } request ||
+            request.AssignedIds.Superseded.Keys.All(request.StoredSuperseded.Contains))
+        {
+            return;
+        }
+
+        await using var own = await context.Database.BeginTransactionAsync(cancellationToken);
+        var transaction = own.GetDbTransaction();
+        await StoreSupersededAsync(context, transaction, cancellationToken);
+        await own.CommitAsync(cancellationToken);
+        // The interceptor reports the commit too, when it is installed; a second report finds nothing held.
+        Committed(transaction);
+    }
+
+    /// <summary>
+    ///     <paramref name="transaction" /> committed: the mappings it stored count as stored for the request, and what
+    ///     it held is forgotten.
+    /// </summary>
+    internal void Committed(DbTransaction transaction)
+    {
+        if (locks.TryGetValue(transaction, out var held) && held.Superseded.Count > 0)
+        {
+            requests.Current?.SupersededStored(held.Superseded);
+        }
+
+        Forget(transaction);
     }
 
     /// <summary>The exchange rates' last sequence (the counter with no user), 0 before the first rate is journaled.</summary>
@@ -362,5 +482,8 @@ public sealed class SyncJournalWriter
 
         /// <summary>Whether the request's expected version was checked under this transaction's counter lock.</summary>
         public bool ExpectationChecked { get; set; }
+
+        /// <summary>The device ids whose superseded mappings this transaction stored.</summary>
+        public HashSet<Guid> Superseded { get; } = [];
     }
 }

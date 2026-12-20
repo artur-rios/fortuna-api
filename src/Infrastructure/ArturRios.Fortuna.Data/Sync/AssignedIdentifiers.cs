@@ -1,4 +1,5 @@
 using ArturRios.Fortuna.Data.Configuration;
+using ArturRios.Fortuna.Data.Exports;
 using ArturRios.Fortuna.Domain.Lifecycle;
 using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
@@ -18,7 +19,8 @@ public static class AssignedIdentifiers
     ///     record at its current version (<see cref="SyncRequest.Observed" />), so the device settles its create. Null
     ///     when no record holds the id or none was assigned. Throws <see cref="AssignedIdTakenException" /> when the id
     ///     names another account's record, another resource of the user, or a record of the resource that
-    ///     <paramref name="belongs" /> says is not the route's (a valuation of another investment).
+    ///     <paramref name="belongs" /> says is not the route's (a valuation of another investment); what the record
+    ///     points at is loaded before <paramref name="belongs" /> looks at it.
     /// </summary>
     public static async Task<TEntity?> FindExistingAsync<TEntity>(
         AppDbContext context,
@@ -44,21 +46,21 @@ public static class AssignedIdentifiers
             return null;
         }
 
-        if (IsTaken(main, holder, userId, ids, resource.Name))
+        if (IsTaken(SyncRoles.Id, holder, userId, resource.Name, createRepeated: true))
         {
             throw new AssignedIdTakenException(main);
         }
 
         var existing = await context.Set<TEntity>().SingleAsync(item => item.PublicId == main, cancellationToken);
+        foreach (var reference in context.Entry(existing).References.Where(reference => !reference.IsLoaded))
+        {
+            // The store builds its usual answer from the record, and belongs may look at it: what it points at is read.
+            await reference.LoadAsync(cancellationToken);
+        }
+
         if (belongs is not null && !belongs(existing))
         {
             throw new AssignedIdTakenException(main);
-        }
-
-        foreach (var reference in context.Entry(existing).References.Where(reference => !reference.IsLoaded))
-        {
-            // The store builds its usual answer from the record: what it points at is read too.
-            await reference.LoadAsync(cancellationToken);
         }
 
         await ObserveAsync(context, userId, main, cancellationToken);
@@ -116,13 +118,83 @@ public static class AssignedIdentifiers
     }
 
     /// <summary>
-    ///     Whether <paramref name="holder" />, the record holding the assigned <paramref name="id" />, keeps the user
-    ///     <paramref name="userId" /> from creating under it: another account's record always does; the user's own
-    ///     record does unless it is the route's own id (a repeat) of the route's <paramref name="resource" /> (null when
-    ///     the caller does not know the route's resource: its store decides).
+    ///     Whether <paramref name="holder" />, the record holding the id assigned to <paramref name="role" />, keeps the
+    ///     user <paramref name="userId" /> from creating under it. Another account's record always does. The user's own
+    ///     record does not when it is the record the role would name again, a create sent once more:
+    ///     <list type="bullet">
+    ///         <item>
+    ///             the route's own id (<c>id</c>) held by a record of the route's <paramref name="resource" /> (null when
+    ///             the caller does not know it: its store decides);
+    ///         </item>
+    ///         <item>
+    ///             a natural key's role (a counterparty, tag or category by name, a statement by card and cycle, an
+    ///             occurrence by rule and date) held by a record of the resource the role names: its resolver finds that
+    ///             record by its key, so the create makes nothing again;
+    ///         </item>
+    ///         <item>
+    ///             any other derived role (a transfer's legs, an installment's charge) held by a record of the resource
+    ///             the role names when <paramref name="createRepeated" />, the route's own id being held by the user
+    ///             too: the store answers that earlier application unchanged.
+    ///         </item>
+    ///     </list>
+    ///     Every other record of the user takes the id, a role outside the contract's vocabulary included.
     /// </summary>
-    internal static bool IsTaken(Guid id, SyncRecordOwner holder, long userId, AssignedIds ids, string? resource) =>
-        holder.UserId != userId ||
-        id != ids.Main ||
-        (resource is not null && !string.Equals(holder.Resource, resource, StringComparison.Ordinal));
+    internal static bool IsTaken(
+        string role,
+        SyncRecordOwner holder,
+        long userId,
+        string? resource,
+        bool createRepeated)
+    {
+        if (holder.UserId != userId)
+        {
+            return true;
+        }
+
+        if (role == SyncRoles.Id)
+        {
+            return resource is not null && !string.Equals(holder.Resource, resource, StringComparison.Ordinal);
+        }
+
+        if (ResourceOf(role) is not { } named || !string.Equals(holder.Resource, named, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        return !IsNaturalKey(role) && !createRepeated;
+    }
+
+    /// <summary>The resource of the record a derived role names; null for a role outside the vocabulary.</summary>
+    private static string? ResourceOf(string role)
+    {
+        if (role is SyncRoles.Outbound or SyncRoles.Inbound)
+        {
+            return PersonalDataArchiveCoverage.Transactions.Name;
+        }
+
+        if (role == SyncRoles.Transfer)
+        {
+            return PersonalDataArchiveCoverage.Transfers.Name;
+        }
+
+        return Prefix(role) switch
+        {
+            "charge" or "occurrence" => PersonalDataArchiveCoverage.Transactions.Name,
+            "statement" => PersonalDataArchiveCoverage.CreditCardStatements.Name,
+            "counterparty" => PersonalDataArchiveCoverage.Counterparties.Name,
+            "tag" => PersonalDataArchiveCoverage.Tags.Name,
+            "category" => PersonalDataArchiveCoverage.Categories.Name,
+            _ => null
+        };
+    }
+
+    private static bool IsNaturalKey(string role) =>
+        Prefix(role) is "statement" or "occurrence" or "counterparty" or "tag" or "category";
+
+    private static string? Prefix(string role)
+    {
+        var separator = role.IndexOf(':', StringComparison.Ordinal);
+
+        return separator < 0 ? null : role[..separator];
+    }
 }

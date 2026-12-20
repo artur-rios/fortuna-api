@@ -2,6 +2,7 @@ using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Tests.Billing;
 using ArturRios.Fortuna.Domain.Accounts;
 using ArturRios.Fortuna.Domain.Classification;
+using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Domain.Users;
 using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Util.Test.Attributes;
@@ -66,6 +67,105 @@ public sealed class AssignedIdCheckerTests
 
         var taken = await new EfAssignedIdChecker(context).IsTakenAsync(
             data.User.PublicId, Ids(SyncRoles.Outbound, mine.PublicId), CancellationToken.None);
+
+        Assert.True(taken);
+    }
+
+    [FunctionalTheory]
+    [InlineData(BillingTestDatabase.Sqlite)]
+    [InlineData(BillingTestDatabase.PostgreSql)]
+    public async Task GivenNaturalKeyRoleHeldByTheAccountsRecordOfItsResource_WhenChecked_ThenARepeat(string provider)
+    {
+        // A resend of a create whose first application made the counterparty under the device's id: its resolver finds
+        // it by its name, so the id is the same record again, not another one.
+        await using var database = await BillingTestDatabase.CreateAsync(provider);
+        await using var context = database.CreateContext();
+        var data = await StoreTestData.SeedAsync(context);
+        var mine = new Counterparty(data.User, "Acme", StoreTestData.Now);
+        context.Counterparties.Add(mine);
+        await context.SaveChangesAsync();
+        var ids = Ids(SyncRoles.Counterparty("ACME"), mine.PublicId);
+
+        var taken = await new EfAssignedIdChecker(context).IsTakenAsync(
+            data.User.PublicId, ids, CancellationToken.None);
+
+        Assert.False(taken);
+        Assert.Equal([mine.PublicId], ids.Repeated);
+    }
+
+    [FunctionalFact]
+    public async Task GivenNaturalKeyRoleHeldByAnotherResourceOfTheAccount_WhenChecked_ThenTaken()
+    {
+        await using var database = await SqliteTestDatabase.CreateAsync();
+        await using var context = database.CreateContext();
+        var data = await StoreTestData.SeedAsync(context);
+        var tag = new Tag(data.User, "Acme", StoreTestData.Now);
+        context.Tags.Add(tag);
+        await context.SaveChangesAsync();
+
+        var taken = await new EfAssignedIdChecker(context).IsTakenAsync(
+            data.User.PublicId, Ids(SyncRoles.Counterparty("ACME"), tag.PublicId), CancellationToken.None);
+
+        Assert.True(taken);
+    }
+
+    [FunctionalFact]
+    public async Task GivenPositionalRoleHeldAndTheCreateRepeated_WhenChecked_ThenARepeat()
+    {
+        // The route's own id names the transfer the first application made: its store answers it unchanged, so the
+        // legs it made under the device's ids are that same application's.
+        await using var database = await SqliteTestDatabase.CreateAsync();
+        await using var context = database.CreateContext();
+        var data = await StoreTestData.SeedAsync(context);
+        var transfer = data.Transfer(context, data.Account(context, "From"), data.Account(context, "To"), 10m);
+        await context.SaveChangesAsync();
+        var ids = Ids(
+            (SyncRoles.Id, transfer.PublicId),
+            (SyncRoles.Outbound, transfer.OutboundTransaction.PublicId),
+            (SyncRoles.Inbound, transfer.InboundTransaction!.PublicId));
+
+        var taken = await new EfAssignedIdChecker(context).IsTakenAsync(
+            data.User.PublicId, ids, CancellationToken.None);
+
+        Assert.False(taken);
+        Assert.Equal(
+            new[] { transfer.PublicId, transfer.OutboundTransaction.PublicId, transfer.InboundTransaction.PublicId }
+                .Order(),
+            ids.Repeated.Order());
+    }
+
+    [FunctionalFact]
+    public async Task GivenPositionalRoleHeldWithoutARepeatedCreate_WhenChecked_ThenTaken()
+    {
+        // No route id names an earlier application (a settle, or a new transfer): the store would make the leg again.
+        await using var database = await SqliteTestDatabase.CreateAsync();
+        await using var context = database.CreateContext();
+        var data = await StoreTestData.SeedAsync(context);
+        var held = data.Transaction(context, data.Account(context, "Mine"), TransactionDirection.Expense, 10m);
+        await context.SaveChangesAsync();
+
+        var withoutMain = await new EfAssignedIdChecker(context).IsTakenAsync(
+            data.User.PublicId, Ids(SyncRoles.Outbound, held.PublicId), CancellationToken.None);
+        var withNewMain = await new EfAssignedIdChecker(context).IsTakenAsync(
+            data.User.PublicId,
+            Ids((SyncRoles.Id, Guid.NewGuid()), (SyncRoles.Outbound, held.PublicId)),
+            CancellationToken.None);
+
+        Assert.True(withoutMain);
+        Assert.True(withNewMain);
+    }
+
+    [FunctionalFact]
+    public async Task GivenRoleOutsideTheVocabularyHeldByTheAccount_WhenChecked_ThenTaken()
+    {
+        await using var database = await SqliteTestDatabase.CreateAsync();
+        await using var context = database.CreateContext();
+        var data = await StoreTestData.SeedAsync(context);
+        var held = data.Transaction(context, data.Account(context, "Mine"), TransactionDirection.Expense, 10m);
+        await context.SaveChangesAsync();
+
+        var taken = await new EfAssignedIdChecker(context).IsTakenAsync(
+            data.User.PublicId, Ids("transaction", held.PublicId), CancellationToken.None);
 
         Assert.True(taken);
     }
@@ -161,9 +261,12 @@ public sealed class AssignedIdCheckerTests
         Assert.Equal(generated, plainRecord.PublicId);
     }
 
-    private static AssignedIds Ids(string role, Guid id)
+    private static AssignedIds Ids(string role, Guid id) => Ids((role, id));
+
+    private static AssignedIds Ids(params (string Role, Guid Id)[] roles)
     {
-        Assert.True(AssignedIds.TryParse($$"""{"{{role}}":"{{id:D}}"}""", out var ids));
+        var header = "{" + string.Join(",", roles.Select(item => $"\"{item.Role}\":\"{item.Id:D}\"")) + "}";
+        Assert.True(AssignedIds.TryParse(header, out var ids));
 
         return ids;
     }

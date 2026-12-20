@@ -1,7 +1,9 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Currencies;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Currencies;
 using ArturRios.Fortuna.Domain.Transactions;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Transactions;
 using Microsoft.EntityFrameworkCore;
 
@@ -9,7 +11,8 @@ namespace ArturRios.Fortuna.Data.Transactions;
 
 public sealed class EfTransferStore(
     AppDbContext context,
-    ITransactionLifecycleStore transactionLifecycle)
+    ITransactionLifecycleStore transactionLifecycle,
+    ISyncRequestAccessor? syncRequests = null)
     : ITransferStore, ITransferReader, ITransferLifecycleStore
 {
     public Task<TransferReadSnapshot?> FindByIdAsync(
@@ -103,6 +106,17 @@ public sealed class EfTransferStore(
             return Result(TransferRecordOutcome.OriginFinancialAccountNotFound);
         }
 
+        // A transfer between accounts: its inbound leg is an account's (a statement's payment or a movement's funding
+        // is another route's record).
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<Transfer>(
+                context, ids, origin.UserId, cancellationToken,
+                belongs: item => item.InboundTransaction?.FinancialAccountId is not null) is { } existing)
+        {
+            return Result(TransferRecordOutcome.Succeeded, Snapshot(
+                (await FindByIdAsync(record.UserId, existing.PublicId, includeDeleted: true, cancellationToken))!));
+        }
+
         var destination = await context.FinancialAccounts
             .Include(account => account.User)
             .Include(account => account.Currency)
@@ -141,11 +155,11 @@ public sealed class EfTransferStore(
             }
         }
 
-        var category = await TransactionCategoryResolver.GetOrCreateAsync(
+        var category = await TransactionCategoryResolver.GetOrCreateTransfersAsync(
             context,
             origin.User,
-            TransactionCategoryResolver.Transfers,
             record.CreatedAt,
+            ids,
             cancellationToken);
         var outbound = new FinancialTransaction(
             origin.User,
@@ -179,6 +193,9 @@ public sealed class EfTransferStore(
             exchangeRate?.Rate,
             exchangeRate?.RateDate,
             record.CreatedAt);
+        AssignedIdentifiers.Apply(outbound, ids, SyncRoles.Outbound);
+        AssignedIdentifiers.Apply(inbound, ids, SyncRoles.Inbound);
+        AssignedIdentifiers.Apply(transfer, ids, SyncRoles.Id);
         context.FinancialTransactions.AddRange(outbound, inbound);
         context.Transfers.Add(transfer);
         await context.SaveChangesAsync(cancellationToken);
@@ -267,6 +284,22 @@ public sealed class EfTransferStore(
                 "The delegated transaction lifecycle returned an unsupported outcome.")
         };
     }
+
+    /// <summary>A recorded transfer between accounts as its create answers it.</summary>
+    private static TransferSnapshot Snapshot(TransferReadSnapshot transfer) => new(
+        transfer.Id,
+        transfer.OutboundTransactionId,
+        transfer.InboundTransactionId!.Value,
+        transfer.OriginFinancialAccountId,
+        transfer.DestinationFinancialAccountId!.Value,
+        transfer.OutboundAmount,
+        transfer.OutboundCurrencyCode,
+        transfer.InboundAmount,
+        transfer.InboundCurrencyCode,
+        transfer.AppliedRate,
+        transfer.RateDate,
+        transfer.OccurredOn,
+        transfer.CreatedAt);
 
     private static TransferRecordResult Result(
         TransferRecordOutcome outcome,

@@ -49,7 +49,8 @@ public sealed partial class OpenApiLayerAuditTests
     [
         "SyncRefusalExceptionFilter", // 409 id-taken, 412 changed-since, DataOutput<SyncRefusal>
         "SyncAssignedIdsFilter", // 409 id-taken, DataOutput<SyncRefusal>
-        "SyncPreconditionFilter" // 400 DataOutput for a malformed If-Match; 412 changed-since, DataOutput<SyncRefusal>
+        "SyncPreconditionFilter", // 400 DataOutput for a malformed If-Match; 412 changed-since, DataOutput<SyncRefusal>
+        "SyncSupersededVersionsFilter" // nothing: names the records a 2xx answers without changing in Fortuna-Versions
     ];
 
     // Every filter an action or controller carries, with what it answers.

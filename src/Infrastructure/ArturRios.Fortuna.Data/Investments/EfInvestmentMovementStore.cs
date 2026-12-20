@@ -1,16 +1,19 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Currencies;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Transactions;
 using ArturRios.Fortuna.Domain.Accounts;
 using ArturRios.Fortuna.Domain.Currencies;
 using ArturRios.Fortuna.Domain.Investments;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Shared.Investments;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Investments;
 
-public sealed class EfInvestmentMovementStore(AppDbContext context) : IInvestmentMovementStore
+public sealed class EfInvestmentMovementStore(AppDbContext context, ISyncRequestAccessor? syncRequests = null)
+    : IInvestmentMovementStore
 {
     public async Task<InvestmentMovementRecordResult> RecordAsync(
         InvestmentMovementRecord record,
@@ -29,6 +32,22 @@ public sealed class EfInvestmentMovementStore(AppDbContext context) : IInvestmen
         if (investment is null)
         {
             return Result(InvestmentMovementRecordOutcome.InvestmentNotFound);
+        }
+
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<InvestmentMovement>(
+                context, ids, investment.UserId, cancellationToken,
+                belongs: item => item.InvestmentId == investment.Id) is { } existing)
+        {
+            var funding = await context.Transfers
+                .Include(item => item.OutboundTransaction)
+                .ThenInclude(item => item.FinancialAccount!)
+                .ThenInclude(item => item.Currency)
+                .SingleOrDefaultAsync(item => item.InboundInvestmentMovementId == existing.Id, cancellationToken);
+
+            return Result(
+                InvestmentMovementRecordOutcome.Succeeded,
+                await SnapshotAsync(investment, existing, funding, cancellationToken));
         }
 
         FinancialAccount? account = null;
@@ -79,17 +98,18 @@ public sealed class EfInvestmentMovementStore(AppDbContext context) : IInvestmen
             movementAmount,
             record.OccurredOn,
             record.CreatedAt);
+        AssignedIdentifiers.Apply(movement, ids, SyncRoles.Id);
         context.InvestmentMovements.Add(movement);
 
         FinancialTransaction? outbound = null;
         Transfer? transfer = null;
         if (account is not null)
         {
-            var transferCategory = await TransactionCategoryResolver.GetOrCreateAsync(
+            var transferCategory = await TransactionCategoryResolver.GetOrCreateTransfersAsync(
                 context,
                 account.User,
-                TransactionCategoryResolver.Transfers,
                 record.CreatedAt,
+                ids,
                 cancellationToken);
             outbound = new FinancialTransaction(
                 account.User,
@@ -105,13 +125,30 @@ public sealed class EfInvestmentMovementStore(AppDbContext context) : IInvestmen
                 exchangeRate?.Rate,
                 exchangeRate?.RateDate,
                 record.CreatedAt);
+            AssignedIdentifiers.Apply(outbound, ids, SyncRoles.Outbound);
+            AssignedIdentifiers.Apply(transfer, ids, SyncRoles.Transfer);
             context.FinancialTransactions.Add(outbound);
             context.Transfers.Add(transfer);
         }
 
         await context.SaveChangesAsync(cancellationToken);
-        // The recomputed position (UC-25) is the one every other reader reports: the latest
-        // valuation plus the movements that follow it, not the sum of every movement.
+        var snapshot = await SnapshotAsync(investment, movement, transfer, cancellationToken);
+        await databaseTransaction.CommitAsync(cancellationToken);
+
+        return Result(InvestmentMovementRecordOutcome.Succeeded, snapshot);
+    }
+
+    /// <summary>
+    ///     The movement as its create answers it, with the account transfer that funded it, if one did. The recomputed
+    ///     position (UC-25) is the one every other reader reports: the latest valuation plus the movements that follow
+    ///     it, not the sum of every movement.
+    /// </summary>
+    private async Task<InvestmentMovementSnapshot> SnapshotAsync(
+        Investment investment,
+        InvestmentMovement movement,
+        Transfer? funding,
+        CancellationToken cancellationToken)
+    {
         var movements = await context.InvestmentMovements
             .Where(item => item.InvestmentId == investment.Id)
             .ToArrayAsync(cancellationToken);
@@ -119,27 +156,26 @@ public sealed class EfInvestmentMovementStore(AppDbContext context) : IInvestmen
             .Where(item => item.InvestmentId == investment.Id)
             .ToArrayAsync(cancellationToken);
         var position = InvestmentPositionCalculator.Calculate(movements, valuations).Value;
-        await databaseTransaction.CommitAsync(cancellationToken);
+        var outbound = funding?.OutboundTransaction;
+        var account = outbound?.FinancialAccount;
 
-        return Result(
-            InvestmentMovementRecordOutcome.Succeeded,
-            new InvestmentMovementSnapshot(
-                movement.PublicId,
-                investment.PublicId,
-                movement.MovementType,
-                movement.Amount,
-                investment.Currency.Code,
-                movement.OccurredOn,
-                position,
-                account?.PublicId,
-                account is null ? null : record.Amount,
-                account?.Currency.Code,
-                transfer?.PublicId,
-                outbound?.PublicId,
-                exchangeRate?.Rate,
-                exchangeRate?.RateDate,
-                movement.CreatedAt,
-                movement.UpdatedAt));
+        return new InvestmentMovementSnapshot(
+            movement.PublicId,
+            investment.PublicId,
+            movement.MovementType,
+            movement.Amount,
+            investment.Currency.Code,
+            movement.OccurredOn,
+            position,
+            account?.PublicId,
+            outbound?.Amount,
+            account?.Currency.Code,
+            funding?.PublicId,
+            outbound?.PublicId,
+            funding?.AppliedRate,
+            funding?.RateDate,
+            movement.CreatedAt,
+            movement.UpdatedAt);
     }
 
     private static InvestmentMovementRecordResult Result(

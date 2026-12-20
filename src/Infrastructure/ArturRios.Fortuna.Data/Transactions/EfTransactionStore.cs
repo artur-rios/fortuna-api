@@ -3,6 +3,7 @@ using ArturRios.Fortuna.Data.Classification;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Currencies;
 using ArturRios.Fortuna.Data.EntityMaps;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Accounts;
 using ArturRios.Fortuna.Domain.Cards;
 using ArturRios.Fortuna.Domain.Classification;
@@ -12,6 +13,7 @@ using ArturRios.Fortuna.Domain.Lifecycle;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Domain.Users;
 using ArturRios.Fortuna.Shared.Attachments;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Transactions;
 using Microsoft.EntityFrameworkCore;
 
@@ -19,7 +21,8 @@ namespace ArturRios.Fortuna.Data.Transactions;
 
 public sealed class EfTransactionStore(
     AppDbContext context,
-    IAttachmentLifecycleStore attachments)
+    IAttachmentLifecycleStore attachments,
+    ISyncRequestAccessor? syncRequests = null)
     : ITransactionStore,
         ITransactionReader,
         ITransactionUpdater,
@@ -90,6 +93,15 @@ public sealed class EfTransactionStore(
         }
 
         var user = account?.User ?? card!.User;
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<FinancialTransaction>(context, ids, user.Id, cancellationToken)
+            is { } existing)
+        {
+            await context.Entry(existing).Collection(item => item.Tags).LoadAsync(cancellationToken);
+
+            return Result(TransactionRecordOutcome.Succeeded, Snapshot(existing));
+        }
+
         var category = await context.Categories.SingleOrDefaultAsync(item =>
             item.PublicId == record.CategoryId &&
             item.UserId == user.Id &&
@@ -143,12 +155,14 @@ public sealed class EfTransactionStore(
             user,
             record.Counterparty,
             record.CreatedAt,
+            ids,
             cancellationToken);
         var tags = await ClassificationResolver.GetOrCreateTagsAsync(
             context,
             user,
             record.Tags,
             record.CreatedAt,
+            ids,
             cancellationToken);
         var transaction = account is not null
             ? new FinancialTransaction(
@@ -183,6 +197,7 @@ public sealed class EfTransactionStore(
                 record.CreatedAt);
         }
 
+        AssignedIdentifiers.Apply(transaction, ids, SyncRoles.Id);
         context.FinancialTransactions.Add(transaction);
         if (card is not null)
         {
@@ -191,6 +206,7 @@ public sealed class EfTransactionStore(
                 transaction,
                 card,
                 record.CreatedAt,
+                ids,
                 cancellationToken);
             await CreditCardStatementResolver.RefreshTotalsAsync(
                 context,
@@ -316,17 +332,20 @@ public sealed class EfTransactionStore(
             return UpdateResult(TransactionUpdateOutcome.CategoryNotFound);
         }
 
+        var ids = AssignedIds.Of(syncRequests);
         var counterparty = await ClassificationResolver.GetOrCreateCounterpartyAsync(
             context,
             transaction.User,
             update.Counterparty,
             update.UpdatedAt,
+            ids,
             cancellationToken);
         var tags = await ClassificationResolver.GetOrCreateTagsAsync(
             context,
             transaction.User,
             update.Tags,
             update.UpdatedAt,
+            ids,
             cancellationToken);
         transaction.UpdateDetails(
             category,
@@ -344,6 +363,7 @@ public sealed class EfTransactionStore(
                 transaction,
                 transaction.CreditCard,
                 update.UpdatedAt,
+                ids,
                 cancellationToken);
         }
 
@@ -366,6 +386,36 @@ public sealed class EfTransactionStore(
 
         return UpdateResult(TransactionUpdateOutcome.Succeeded, snapshot);
     }
+
+    /// <summary>A recorded transaction as its create answers it, from the record and what it points at, loaded.</summary>
+    private static TransactionSnapshot Snapshot(FinancialTransaction transaction) => new(
+        transaction.PublicId,
+        transaction.FinancialAccount?.PublicId,
+        transaction.CreditCard?.PublicId,
+        transaction.Category.PublicId,
+        transaction.Category.Name,
+        transaction.Direction,
+        transaction.Amount,
+        transaction.Currency.Code,
+        transaction.OriginalAmount,
+        transaction.OriginalCurrency?.Code,
+        transaction.AppliedRate,
+        transaction.RateDate,
+        transaction.OccurredOn,
+        transaction.Description,
+        transaction.Counterparty?.PublicId,
+        transaction.Counterparty?.Name,
+        transaction.Tags.Select(tag => new TransactionTagSnapshot(tag.PublicId, tag.Name)).ToArray(),
+        transaction.Statement?.PublicId,
+        transaction.Statement?.PeriodStart,
+        transaction.Statement?.PeriodEnd,
+        transaction.Statement?.ClosingDate,
+        transaction.Statement?.DueDate,
+        transaction.Statement?.Status.ToString(),
+        transaction.Statement?.PurchaseTotal,
+        transaction.IsLateArriving,
+        transaction.CreatedAt,
+        transaction.UpdatedAt);
 
     public async Task<TransactionReconciliationResult> ReconcileAsync(
         TransactionReconciliation change,

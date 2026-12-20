@@ -128,13 +128,13 @@ internal sealed class SyncJournalInterceptor(SyncJournalWriter writer) : SaveCha
         TransactionEndEventData eventData,
         CancellationToken cancellationToken = default)
     {
-        writer.Forget(transaction);
+        writer.Committed(transaction);
 
         return Task.CompletedTask;
     }
 
     public void TransactionCommitted(DbTransaction transaction, TransactionEndEventData eventData) =>
-        writer.Forget(transaction);
+        writer.Committed(transaction);
 
     public Task TransactionRolledBackAsync(
         DbTransaction transaction,
@@ -284,6 +284,9 @@ internal sealed class SyncJournalInterceptor(SyncJournalWriter writer) : SaveCha
                 await writer.RecordAsync(context, null, Entries(rates), cancellationToken);
             }
 
+            // What the request's natural keys superseded so far rides in the transaction that commits this write, so
+            // an answer given later from the replay id (the crash rule) names them too.
+            await writer.StoreSupersededAsync(context, transaction, cancellationToken);
             await EndAsync(state.Own, commit: true, cancellationToken);
         }
         catch

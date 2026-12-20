@@ -23,6 +23,7 @@ public sealed class SyncRequest
     // Each removed record with when it was removed: a save can record thousands (a cascade), so each check is O(1);
     // the order is rebuilt once, when the response reads it.
     private readonly Dictionary<Guid, long> purged = [];
+    private readonly HashSet<Guid> storedSuperseded = [];
     private long removals;
 
     /// <summary>The acting profile's public id.</summary>
@@ -51,6 +52,12 @@ public sealed class SyncRequest
     /// <summary>How many records the writes changed: versions plus purged, counted without ordering them.</summary>
     public int ChangeCount => versions.Count + purged.Count;
 
+    /// <summary>
+    ///     The device ids of <see cref="AssignedIds" />' superseded mappings already stored with the replay id
+    ///     (<c>sync_superseded</c>) by a transaction that committed: each is stored once.
+    /// </summary>
+    public IReadOnlyCollection<Guid> StoredSuperseded => storedSuperseded;
+
     /// <summary>The account sequences the writes took, null when they journaled nothing on the account.</summary>
     public SyncRange? Range { get; private set; }
 
@@ -65,12 +72,13 @@ public sealed class SyncRequest
 
     /// <summary>
     ///     Starts another attempt of the work (a deadlock retry): the aborted attempt's writes were rolled back, so
-    ///     what they recorded is forgotten, the natural keys it superseded included.
+    ///     what they recorded is forgotten, the natural keys it superseded and the mappings it stored included.
     /// </summary>
     public void BeginAttempt()
     {
         versions.Clear();
         purged.Clear();
+        storedSuperseded.Clear();
         ExpectationVerified = false;
         AssignedIds.ForgetSuperseded();
         Range = null;
@@ -86,6 +94,9 @@ public sealed class SyncRequest
     /// </summary>
     public void Observed(Guid publicId, long version) =>
         versions[publicId] = versions.TryGetValue(publicId, out var recorded) ? Math.Max(recorded, version) : version;
+
+    /// <summary>Notes that the mappings of <paramref name="deviceIds" /> were stored by a transaction that committed.</summary>
+    public void SupersededStored(IEnumerable<Guid> deviceIds) => storedSuperseded.UnionWith(deviceIds);
 
     public void Recorded(Guid publicId, long sequence, SyncChangeKind kind)
     {

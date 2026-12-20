@@ -119,6 +119,19 @@ public sealed class SyncRequestTests
     }
 
     [UnitFact]
+    public void GivenMappingsStored_WhenNextAttemptBegins_ThenNoneCountsAsStored()
+    {
+        var device = Guid.NewGuid();
+        var request = new SyncRequest();
+        request.SupersededStored([device]);
+        Assert.Contains(device, request.StoredSuperseded);
+
+        request.BeginAttempt();
+
+        Assert.Empty(request.StoredSuperseded);
+    }
+
+    [UnitFact]
     public async Task GivenNestedScopes_WhenLeft_ThenOuterAccountRestoredAndFlowsAcrossAwaits()
     {
         Assert.Null(SyncAccountScope.Current);

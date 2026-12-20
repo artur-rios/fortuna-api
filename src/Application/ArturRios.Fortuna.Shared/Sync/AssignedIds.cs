@@ -11,6 +11,7 @@ public sealed class AssignedIds
 {
     private readonly Dictionary<string, Guid> roles;
     private readonly Dictionary<Guid, Guid> superseded = [];
+    private readonly HashSet<Guid> repeated = [];
 
     private AssignedIds(Dictionary<string, Guid> roles) => this.roles = roles;
 
@@ -25,6 +26,12 @@ public sealed class AssignedIds
 
     /// <summary>The assigned ids the server answered with a record of its own: assigned id → server id.</summary>
     public IReadOnlyDictionary<Guid, Guid> Superseded => superseded;
+
+    /// <summary>
+    ///     The assigned ids the account's records already held when the write was checked: a create sent again, whose
+    ///     earlier application made them. The answer names each at its current version.
+    /// </summary>
+    public IReadOnlyCollection<Guid> Repeated => repeated;
 
     /// <summary>The id assigned to the route's own record (role <c>id</c>).</summary>
     public Guid? Main => TryGet(SyncRoles.Id, out var id) ? id : null;
@@ -88,6 +95,15 @@ public sealed class AssignedIds
         if (TryGet(role, out var assigned) && assigned != serverId)
         {
             superseded[assigned] = serverId;
+        }
+    }
+
+    /// <summary>Notes that the account already holds <paramref name="ids" />, assigned ids of a repeated create.</summary>
+    public void NoteRepeated(IEnumerable<Guid> ids)
+    {
+        if (!ReferenceEquals(this, None))
+        {
+            repeated.UnionWith(ids);
         }
     }
 

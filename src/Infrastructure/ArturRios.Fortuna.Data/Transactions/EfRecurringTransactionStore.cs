@@ -1,6 +1,7 @@
 using ArturRios.Fortuna.Data.Cards;
 using ArturRios.Fortuna.Data.Classification;
 using ArturRios.Fortuna.Data.Configuration;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Cards;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Transactions;
@@ -16,7 +17,8 @@ namespace ArturRios.Fortuna.Data.Transactions;
 public sealed class EfRecurringTransactionStore(
     AppDbContext context,
     TimeProvider timeProvider,
-    ILogger<EfRecurringTransactionStore> logger)
+    ILogger<EfRecurringTransactionStore> logger,
+    ISyncRequestAccessor? syncRequests = null)
     : IRecurringTransactionStore, IRecurringTransactionReader, IRecurringTransactionUpdater,
         IRecurringTransactionLifecycleStore, IRecurringTransactionMaterializer
 {
@@ -46,6 +48,13 @@ public sealed class EfRecurringTransactionStore(
         }
 
         var user = account?.User ?? card!.User;
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<RecurringTransaction>(context, ids, user.Id, cancellationToken)
+            is { } existing)
+        {
+            return Result(RecurringTransactionRecordOutcome.Succeeded, Snapshot(existing, record.PreviewFrom));
+        }
+
         var category = await context.Categories.SingleOrDefaultAsync(item =>
             item.PublicId == record.CategoryId && item.UserId == user.Id && !item.IsDeleted,
             cancellationToken);
@@ -55,10 +64,11 @@ public sealed class EfRecurringTransactionStore(
         }
 
         var counterparty = await ClassificationResolver.GetOrCreateCounterpartyAsync(
-            context, user, record.Counterparty, record.CreatedAt, cancellationToken);
+            context, user, record.Counterparty, record.CreatedAt, ids, cancellationToken);
         var rule = new RecurringTransaction(
             user, account, card, category, record.Direction, record.Amount, record.Frequency,
             record.StartsOn, record.EndsOn, record.CreatedAt, record.Description, counterparty);
+        AssignedIdentifiers.Apply(rule, ids, SyncRoles.Id);
         context.RecurringTransactions.Add(rule);
         await context.SaveChangesAsync(cancellationToken);
         await databaseTransaction.CommitAsync(cancellationToken);
@@ -165,7 +175,7 @@ public sealed class EfRecurringTransactionStore(
         }
 
         var counterparty = await ClassificationResolver.GetOrCreateCounterpartyAsync(
-            context, rule.User, update.Counterparty, update.UpdatedAt, cancellationToken);
+            context, rule.User, update.Counterparty, update.UpdatedAt, AssignedIds.Of(syncRequests), cancellationToken);
         rule.UpdateTemplate(
             account, card, category, update.Direction, update.Amount, update.Frequency,
             update.StartsOn, update.EndsOn, update.Description, counterparty, update.UpdatedAt);
@@ -238,6 +248,8 @@ public sealed class EfRecurringTransactionStore(
 
         var firstDueDate = rule.LastMaterializedOn?.AddDays(1) ?? rule.StartsOn;
         var dueDates = rule.OccurrencesBetween(firstDueDate, run.Through);
+        var ids = AssignedIds.Of(syncRequests);
+        await SupersedeMaterializedAsync(rule, dueDates, run.Through, ids, cancellationToken);
         var occurrenceResults = new List<RecurringOccurrenceMaterializationResult>(dueDates.Count);
         var markerCanAdvance = true;
         foreach (var dueDate in dueDates)
@@ -254,6 +266,8 @@ public sealed class EfRecurringTransactionStore(
                 cancellationToken);
             if (existing is not null)
             {
+                // The occurrence's natural key (rule and date): an assigned id for it is answered with this one.
+                ids.Supersede(SyncRoles.Occurrence(rule.PublicId, dueDate), existing.PublicId);
                 if (markerCanAdvance)
                 {
                     rule.MarkMaterializedThrough(dueDate, run.MaterializedAt);
@@ -280,7 +294,7 @@ public sealed class EfRecurringTransactionStore(
                         }
 
                         return await MaterializeOccurrenceAsync(
-                            run, materializedRule, dueDate, advanceMarker, cancellationToken);
+                            run, materializedRule, dueDate, advanceMarker, ids, cancellationToken);
                     },
                     logger));
             }
@@ -315,6 +329,7 @@ public sealed class EfRecurringTransactionStore(
         RecurringTransaction rule,
         DateOnly dueDate,
         bool markerCanAdvance,
+        AssignedIds ids,
         CancellationToken cancellationToken)
     {
         await using var databaseTransaction = await context.Database.BeginTransactionAsync(cancellationToken);
@@ -330,11 +345,12 @@ public sealed class EfRecurringTransactionStore(
                     rule.User, rule.CreditCard!, rule.Category, rule.Direction, rule.Amount,
                     dueDate, run.MaterializedAt, rule.Description, counterparty);
             transaction.MarkAsRecurringOccurrence(rule, possibleDuplicate, run.MaterializedAt);
+            AssignedIdentifiers.Apply(transaction, ids, SyncRoles.Occurrence(rule.PublicId, dueDate));
             context.FinancialTransactions.Add(transaction);
             if (rule.CreditCard is not null)
             {
                 await CreditCardStatementResolver.AssignAsync(
-                    context, transaction, rule.CreditCard, run.MaterializedAt, cancellationToken);
+                    context, transaction, rule.CreditCard, run.MaterializedAt, ids, cancellationToken);
                 await CreditCardStatementResolver.RefreshTotalsAsync(
                     context, [transaction.Statement], run.MaterializedAt, cancellationToken);
             }
@@ -353,6 +369,41 @@ public sealed class EfRecurringTransactionStore(
         {
             await databaseTransaction.RollbackAsync(cancellationToken);
             throw;
+        }
+    }
+
+    /// <summary>
+    ///     An occurrence role of <paramref name="rule" /> for a date this run does not visit, up to
+    ///     <paramref name="through" />, names an occurrence materialized before (by the server, or by an earlier
+    ///     application of the same request): its natural key, rule and date, answers the assigned id with it. Read
+    ///     before the run's first write, so the mapping rides in that write's transaction.
+    /// </summary>
+    private async Task SupersedeMaterializedAsync(
+        RecurringTransaction rule,
+        IReadOnlyCollection<DateOnly> dueDates,
+        DateOnly through,
+        AssignedIds ids,
+        CancellationToken cancellationToken)
+    {
+        var dates = ids.All.Keys
+            .Select(role => SyncRoles.TryParseOccurrence(role, out var ruleId, out var date) && ruleId == rule.PublicId
+                ? date
+                : (DateOnly?)null)
+            .OfType<DateOnly>()
+            .Where(date => date <= through && !dueDates.Contains(date))
+            .ToArray();
+        if (dates.Length == 0)
+        {
+            return;
+        }
+
+        var materialized = await context.FinancialTransactions.AsNoTracking()
+            .Where(transaction => transaction.RecurringTransactionId == rule.Id && dates.Contains(transaction.OccurredOn))
+            .Select(transaction => new { transaction.OccurredOn, transaction.PublicId })
+            .ToListAsync(cancellationToken);
+        foreach (var occurrence in materialized)
+        {
+            ids.Supersede(SyncRoles.Occurrence(rule.PublicId, occurrence.OccurredOn), occurrence.PublicId);
         }
     }
 

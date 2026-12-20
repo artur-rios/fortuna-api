@@ -2,6 +2,7 @@ using ArturRios.Fortuna.Command.Input;
 using ArturRios.Fortuna.Command.Output;
 using ArturRios.Fortuna.Shared.Cards;
 using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Transactions;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Mediator.Command.Interfaces;
@@ -104,7 +105,8 @@ public sealed class RecordTransferCommandHandler(
                 command.OriginFinancialAccountId,
                 command.Amount,
                 command.OccurredOn,
-                createdAt),
+                createdAt,
+                SyncRoles.Id),
             cancellationToken);
         if (result.Settlement is null)
         {
