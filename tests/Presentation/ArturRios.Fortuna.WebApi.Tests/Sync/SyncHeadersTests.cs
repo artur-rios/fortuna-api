@@ -466,7 +466,7 @@ public sealed class SyncHeadersTests : IAsyncLifetime
     ///     Decorates the registered <see cref="ICounterpartyStore" />: <c>CreateAsync</c> first runs the hook (with the
     ///     request scope's services and a call of the real method), then the real method unless the hook already did.
     /// </summary>
-    private class CounterpartyStoreProxy : DispatchProxy
+    internal class CounterpartyStoreProxy : DispatchProxy
     {
         private ICounterpartyStore inner = null!;
         private IServiceProvider provider = null!;

@@ -29,12 +29,21 @@ public static class SyncHeaders
     ///     feed. The cursor carries the rate sequence <see cref="PrepareAsync" /> read. The superseded ids are never
     ///     capped. Idempotent: a second call writes the request's state again, so a caller
     ///     may apply them before the answer starts (a receipt) and the response's start applies them once more.
+    ///     A replayed answer (<see cref="SyncRequest.Replayed" />) keeps the headers it was given. An answer that names
+    ///     its range is refused until <see cref="PrepareAsync" /> read its rate sequence, rather than written with 0.
     /// </summary>
     public static void Apply(HttpResponse response, SyncRequest request, SyncOptions sync)
     {
-        if (response.HasStarted)
+        if (response.HasStarted || request.Replayed)
         {
             return;
+        }
+
+        if (NamesRange(response, request, sync) && request.RangeRateSequence is null)
+        {
+            throw new InvalidOperationException(
+                $"The answer names its journal range: call {nameof(SyncHeaders)}.{nameof(PrepareAsync)} before " +
+                $"{nameof(Apply)}, so its cursor carries the exchange rates' sequence.");
         }
 
         response.Headers.Remove(Versions);
@@ -105,7 +114,7 @@ public static class SyncHeaders
         writer.WriteStartObject();
         writer.WriteStartObject("range");
         writer.WriteString("after",
-            new SyncCursor(request.AccountId!.Value, request.Range!.After, request.RangeRateSequence ?? 0).Encode());
+            new SyncCursor(request.AccountId!.Value, request.Range!.After, request.RangeRateSequence!.Value).Encode());
         writer.WriteNumber("through", request.Range.Through);
         writer.WriteEndObject();
         writer.WriteEndObject();

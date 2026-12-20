@@ -729,7 +729,7 @@ public sealed partial class AssignedIdTests : IAsyncLifetime
     [GeneratedRegex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")]
     private static partial Regex GuidPattern();
 
-    private sealed class MemoryStorage : IAttachmentStore
+    internal sealed class MemoryStorage : IAttachmentStore
     {
         private readonly ConcurrentDictionary<string, byte[]> values = new(StringComparer.Ordinal);
 

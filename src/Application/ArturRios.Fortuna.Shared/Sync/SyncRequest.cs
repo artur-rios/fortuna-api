@@ -34,6 +34,12 @@ public sealed class SyncRequest
 
     public string? ReplayId { get; set; }
 
+    /// <summary>
+    ///     Whether the answer is a replay's stored one (its receipt, or the crash rule's): its sync headers stand as
+    ///     written, not as this request's own state would write them.
+    /// </summary>
+    public bool Replayed { get; set; }
+
     /// <summary>The ids the request assigned (<c>Fortuna-Assigned-Ids</c>), whatever the sync setting.</summary>
     public AssignedIds AssignedIds { get; set; } = AssignedIds.None;
 

@@ -41,7 +41,8 @@ public sealed partial class OpenApiLayerAuditTests
     // statuses are to be documented with the sync headers, on the write routes the core also answers.
     private static readonly string[] SyncProtocol =
     [
-        "UseMiddleware<SyncRequestMiddleware>" // 400 DataOutput<SyncRefusal> invalid-assigned-ids; 400 DataOutput for a malformed replay id
+        "UseMiddleware<SyncRequestMiddleware>", // 400 DataOutput<SyncRefusal> invalid-assigned-ids; 400 DataOutput for a malformed replay id
+        "UseMiddleware<SyncReplayMiddleware>" // a receipt's stored answer; 200 DataOutput ReplayApplied (the crash rule); 503 DataOutput ReplayInProgress with Retry-After
     ];
 
     // AddSyncProtocol's global MVC filters, the only global filters there are, with what each answers.

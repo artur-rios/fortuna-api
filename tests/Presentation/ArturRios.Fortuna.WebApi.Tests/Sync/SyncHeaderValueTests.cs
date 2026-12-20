@@ -118,6 +118,38 @@ public sealed class SyncHeaderValueTests
     }
 
     [UnitFact]
+    public void GivenRangeWithoutAPreparedRateSequence_WhenApplied_ThenRefusedRatherThanWritingRateZero()
+    {
+        // PrepareAsync reads the rate sequence the range's cursor carries; without it the cursor would say 0.
+        var response = Response(StatusCodes.Status200OK);
+        var request = Request();
+        request.Recorded(Guid.NewGuid(), 7, SyncChangeKind.Upsert);
+        request.Sequenced(5, 7);
+        request.AccountId = Device;
+
+        var refused = Assert.Throws<InvalidOperationException>(() =>
+            SyncHeaders.Apply(response, request, On with { VersionsHeaderLimit = 2 }));
+
+        Assert.Contains(nameof(SyncHeaders.PrepareAsync), refused.Message, StringComparison.Ordinal);
+        Assert.False(response.Headers.ContainsKey(SyncHeaders.Versions));
+    }
+
+    [UnitFact]
+    public void GivenReplayedAnswer_WhenApplied_ThenItsStoredHeadersStand()
+    {
+        // A receipt's or the crash rule's answer carries the headers it was given, not this request's (empty) state.
+        var response = Response(StatusCodes.Status201Created);
+        response.Headers[SyncHeaders.Versions] = "{\"range\":{\"after\":\"stored\",\"through\":9}}";
+        response.Headers[SyncHeaders.Superseded] = "{\"stored\":\"mapping\"}";
+        var request = new SyncRequest { Replayed = true };
+
+        SyncHeaders.Apply(response, request, On);
+
+        Assert.Equal("{\"range\":{\"after\":\"stored\",\"through\":9}}", response.Headers[SyncHeaders.Versions].ToString());
+        Assert.Equal("{\"stored\":\"mapping\"}", response.Headers[SyncHeaders.Superseded].ToString());
+    }
+
+    [UnitFact]
     public void GivenMoreRecordsThanTheLimitButNoAccount_WhenApplied_ThenVersionsListsThem()
     {
         var response = Response(StatusCodes.Status200OK);

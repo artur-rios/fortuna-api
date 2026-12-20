@@ -22,10 +22,14 @@ public static class SyncProtocolExtensions
         return services;
     }
 
-    /// <summary>Runs after the subscription gate, before authorization: a write's sync state is set before it runs.</summary>
+    /// <summary>
+    ///     Runs after the subscription gate, before authorization: a write's sync state is set before it runs, then a
+    ///     replayed write is answered once (its receipt).
+    /// </summary>
     public static WebApplication UseSyncProtocol(this WebApplication app)
     {
         app.UseMiddleware<SyncRequestMiddleware>();
+        app.UseMiddleware<SyncReplayMiddleware>();
 
         return app;
     }

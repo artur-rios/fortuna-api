@@ -98,6 +98,23 @@ public sealed class AssignedIds
         }
     }
 
+    /// <summary>
+    ///     Records <paramref name="mappings" /> (assigned id → server id) a first application of the request's replay
+    ///     stored, for an answer given from what that application did (the crash rule).
+    /// </summary>
+    public void Restore(IReadOnlyDictionary<Guid, Guid> mappings)
+    {
+        if (ReferenceEquals(this, None))
+        {
+            throw new InvalidOperationException("The shared empty set never holds a request's mappings.");
+        }
+
+        foreach (var (assigned, server) in mappings)
+        {
+            superseded[assigned] = server;
+        }
+    }
+
     /// <summary>Notes that the account already holds <paramref name="ids" />, assigned ids of a repeated create.</summary>
     public void NoteRepeated(IEnumerable<Guid> ids)
     {
