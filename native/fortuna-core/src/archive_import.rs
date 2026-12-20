@@ -215,7 +215,7 @@ pub(crate) enum ReadMode {
 
 /// The parts a local copy does not read: the server keeps the imports (spec §3.6). A
 /// transaction's `importedRecordId` stays a plain number.
-const NOT_REPLICATED: [&str; 2] = ["import-jobs", "imported-records"];
+pub(crate) const NOT_REPLICATED: [&str; 2] = ["import-jobs", "imported-records"];
 
 /// A local copy's statement's archived `purchaseTotal` and `amountDue`, kept aside.
 pub(crate) const SYNCED_PURCHASE_TOTAL: &str = "syncedPurchaseTotal";
@@ -1204,24 +1204,15 @@ fn derive(parts: &mut BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>, mode:
         .collect();
 
     // Transactions: the transfer each leg belongs to, and the import a reconciled one names.
-    let mut legs = HashMap::new();
-    for (_, transfer) in &parts["transfers"] {
-        for side in ["outboundTransactionId", "inboundTransactionId"] {
-            if let Some(leg) = transfer.body[side].as_str() {
-                legs.insert(leg.to_owned(), transfer.body["id"].clone());
-            }
-        }
-    }
+    // The transfers' figures read the records as the archive holds them, before anything below
+    // changes them.
+    let source = PlanSource::of(parts);
     for (_, planned) in parts.get_mut("transactions").into_iter().flatten() {
-        let id = planned.body["id"].as_str().unwrap_or_default().to_owned();
         let record = imported.get(&planned.body["importedRecordId"].to_string());
         let Some(body) = planned.body.as_object_mut() else {
             continue;
         };
-        if let Some(transfer) = legs.get(&id) {
-            body.insert("isTransfer".to_owned(), Value::Bool(true));
-            body.insert("transferId".to_owned(), transfer.clone());
-        }
+        derive_leg(body, &source);
         if let Some(record) = record {
             body.insert("importJobId".to_owned(), record["importJobId"].clone());
             body.insert("importedAmount".to_owned(), record["amount"].clone());
@@ -1234,72 +1225,9 @@ fn derive(parts: &mut BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>, mode:
 
     // Transfers: their figures, copied from the legs (or the movement an account-to-investment
     // transfer funded).
-    let transactions = body_by_id("transactions", parts);
-    let movements = body_by_id("investment-movements", parts);
-    let investments = body_by_id("investments", parts);
-    let settled: HashMap<String, Value> = parts["credit-card-statements"]
-        .iter()
-        .filter_map(|(_, planned)| {
-            Some((
-                planned.body["settlementTransactionId"].as_str()?.to_owned(),
-                planned.body["id"].clone(),
-            ))
-        })
-        .collect();
     for (_, planned) in parts.get_mut("transfers").into_iter().flatten() {
-        let leg = |side: &str| {
-            planned.body[side]
-                .as_str()
-                .and_then(|id| transactions.get(id))
-                .cloned()
-        };
-        let (outbound, inbound) = (leg("outboundTransactionId"), leg("inboundTransactionId"));
-        let movement = planned
-            .extra
-            .as_ref()
-            .and_then(|extra| extra["inboundInvestmentMovementId"].as_str())
-            .and_then(|id| movements.get(id))
-            .cloned();
-        let statement = [&outbound, &inbound]
-            .into_iter()
-            .flatten()
-            .find_map(|leg| leg["id"].as_str().and_then(|id| settled.get(id)))
-            .cloned();
-        let Some(body) = planned.body.as_object_mut() else {
-            continue;
-        };
-        let mut set = |name: &str, value: &Value| {
-            if !value.is_null() {
-                body.insert(name.to_owned(), value.clone());
-            }
-        };
-        if let Some(outbound) = &outbound {
-            set("originFinancialAccountId", &outbound["financialAccountId"]);
-            set("outboundAmount", &outbound["amount"]);
-            set("outboundCurrencyCode", &outbound["currencyCode"]);
-            set("occurredOn", &outbound["occurredOn"]);
-        }
-        if let Some(inbound) = &inbound {
-            set(
-                "destinationFinancialAccountId",
-                &inbound["financialAccountId"],
-            );
-            set("destinationCreditCardId", &inbound["creditCardId"]);
-            set("inboundAmount", &inbound["amount"]);
-            set("inboundCurrencyCode", &inbound["currencyCode"]);
-        }
-        if let Some(movement) = &movement {
-            set("destinationInvestmentId", &movement["investmentId"]);
-            set("inboundAmount", &movement["amount"]);
-            if let Some(investment) = movement["investmentId"]
-                .as_str()
-                .and_then(|id| investments.get(id))
-            {
-                set("inboundCurrencyCode", &investment["currencyCode"]);
-            }
-        }
-        if let Some(statement) = &statement {
-            set("destinationStatementId", statement);
+        if let Some(body) = planned.body.as_object_mut() {
+            derive_transfer(body, planned.extra.as_ref(), &source);
         }
     }
 
@@ -1319,22 +1247,13 @@ fn derive(parts: &mut BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>, mode:
         .into_iter()
         .flatten()
     {
-        let figure = |name: &str| value_decimal(&record[name]).unwrap_or(Decimal::ZERO);
         let id = planned.body["id"].as_str().unwrap_or_default();
-        let derived =
-            crate::statement::purchase_total(charges.get(id).map_or(&[][..], Vec::as_slice));
-        let purchases = figure("purchaseTotal");
-        let due = figure("previousBalance") - figure("paymentsReceived")
-            + purchases
-            + figure("foreignTaxTotal")
-            + figure("otherEntries");
-        let mut kept = vec![
-            (PURCHASE_TOTAL_OFFSET, purchases - derived),
-            (AMOUNT_DUE_OFFSET, figure("amountDue") - due),
-        ];
+        let mut kept =
+            statement_offsets(record, charges.get(id).map_or(&[][..], Vec::as_slice)).to_vec();
         kept.retain(|(_, offset)| !offset.is_zero());
         if mode == ReadMode::Replica {
-            kept.push((SYNCED_PURCHASE_TOTAL, purchases));
+            let figure = |name: &str| value_decimal(&record[name]).unwrap_or(Decimal::ZERO);
+            kept.push((SYNCED_PURCHASE_TOTAL, figure("purchaseTotal")));
             kept.push((SYNCED_AMOUNT_DUE, figure("amountDue")));
         }
         for (name, value) in kept {
@@ -1345,6 +1264,180 @@ fn derive(parts: &mut BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>, mode:
                 extra.insert(name.to_owned(), Value::Number(decimal_number(value)));
             }
         }
+    }
+}
+
+/// Where the records a derivation reads come from: an archive being read, or a local copy's
+/// stored records. Records are the core's bodies, by the core's resource.
+pub(crate) trait DeriveSource {
+    /// The body of the record `id` of the core's `resource`, deleted or not.
+    fn record(&self, resource: &str, id: &str) -> Option<Value>;
+    /// The id of the transfer, deleted or not, whose outbound or inbound leg is `transaction`.
+    fn transfer_of_leg(&self, transaction: &str) -> Option<Value>;
+    /// The id of the statement, deleted or not, that `transaction` settled.
+    fn statement_settled_by(&self, transaction: &str) -> Option<Value>;
+}
+
+/// Marks the transaction `body` as the leg of the transfer that names it (`isTransfer`,
+/// `transferId`), or as no leg when no transfer does.
+pub(crate) fn derive_leg(body: &mut Map<String, Value>, source: &impl DeriveSource) {
+    let transfer = body
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| source.transfer_of_leg(id));
+    match transfer {
+        Some(transfer) => {
+            body.insert("isTransfer".to_owned(), Value::Bool(true));
+            body.insert("transferId".to_owned(), transfer);
+        }
+        None => {
+            body.remove("isTransfer");
+            body.remove("transferId");
+        }
+    }
+}
+
+/// Sets the transfer `body`'s figures from its legs, or from the investment movement its
+/// kept-aside `extra` names, and the statement a leg settled. A figure nothing gives is left as
+/// it is.
+pub(crate) fn derive_transfer(
+    body: &mut Map<String, Value>,
+    extra: Option<&Value>,
+    source: &impl DeriveSource,
+) {
+    let leg = |side: &str| {
+        body.get(side)
+            .and_then(Value::as_str)
+            .and_then(|id| source.record("transactions", id))
+    };
+    let (outbound, inbound) = (leg("outboundTransactionId"), leg("inboundTransactionId"));
+    let movement = extra
+        .and_then(|extra| extra["inboundInvestmentMovementId"].as_str())
+        .and_then(|id| source.record("investment-movements", id));
+    let statement = [&outbound, &inbound].into_iter().flatten().find_map(|leg| {
+        leg["id"]
+            .as_str()
+            .and_then(|id| source.statement_settled_by(id))
+    });
+    let mut set = |name: &str, value: &Value| {
+        if !value.is_null() {
+            body.insert(name.to_owned(), value.clone());
+        }
+    };
+    if let Some(outbound) = &outbound {
+        set("originFinancialAccountId", &outbound["financialAccountId"]);
+        set("outboundAmount", &outbound["amount"]);
+        set("outboundCurrencyCode", &outbound["currencyCode"]);
+        set("occurredOn", &outbound["occurredOn"]);
+    }
+    if let Some(inbound) = &inbound {
+        set(
+            "destinationFinancialAccountId",
+            &inbound["financialAccountId"],
+        );
+        set("destinationCreditCardId", &inbound["creditCardId"]);
+        set("inboundAmount", &inbound["amount"]);
+        set("inboundCurrencyCode", &inbound["currencyCode"]);
+    }
+    if let Some(movement) = &movement {
+        set("destinationInvestmentId", &movement["investmentId"]);
+        set("inboundAmount", &movement["amount"]);
+        if let Some(investment) = movement["investmentId"]
+            .as_str()
+            .and_then(|id| source.record("investments", id))
+        {
+            set("inboundCurrencyCode", &investment["currencyCode"]);
+        }
+    }
+    if let Some(statement) = &statement {
+        set("destinationStatementId", statement);
+    }
+}
+
+/// What a statement's `figures` (its `purchaseTotal`, `amountDue`, `previousBalance`,
+/// `paymentsReceived`, `foreignTaxTotal` and `otherEntries`, by the archive's names) differ by
+/// from the totals the core derives from its live `charges`: the purchase total's offset and the
+/// amount due's, zero or not.
+pub(crate) fn statement_offsets(
+    figures: &Value,
+    charges: &[Value],
+) -> [(&'static str, Decimal); 2] {
+    let figure = |name: &str| value_decimal(&figures[name]).unwrap_or(Decimal::ZERO);
+    let derived = crate::statement::purchase_total(charges);
+    let purchases = figure("purchaseTotal");
+    let due = figure("previousBalance") - figure("paymentsReceived")
+        + purchases
+        + figure("foreignTaxTotal")
+        + figure("otherEntries");
+    [
+        (PURCHASE_TOTAL_OFFSET, purchases - derived),
+        (AMOUNT_DUE_OFFSET, figure("amountDue") - due),
+    ]
+}
+
+/// The archive's records a restore derives from: the bodies of the transactions, investment
+/// movements and investments, the transfer of each leg and the statement each settlement paid.
+struct PlanSource {
+    records: HashMap<&'static str, HashMap<String, Value>>,
+    legs: HashMap<String, Value>,
+    settled: HashMap<String, Value>,
+}
+
+impl PlanSource {
+    fn of(parts: &BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>) -> Self {
+        let mut records = HashMap::new();
+        for (part, resource) in [
+            ("transactions", "transactions"),
+            ("investment-movements", "investment-movements"),
+            ("investments", "investments"),
+        ] {
+            let bodies = parts[part]
+                .iter()
+                .filter_map(|(_, planned)| {
+                    Some((
+                        planned.body["id"].as_str()?.to_owned(),
+                        planned.body.clone(),
+                    ))
+                })
+                .collect();
+            records.insert(resource, bodies);
+        }
+        let mut legs = HashMap::new();
+        for (_, transfer) in &parts["transfers"] {
+            for side in ["outboundTransactionId", "inboundTransactionId"] {
+                if let Some(leg) = transfer.body[side].as_str() {
+                    legs.insert(leg.to_owned(), transfer.body["id"].clone());
+                }
+            }
+        }
+        let settled = parts["credit-card-statements"]
+            .iter()
+            .filter_map(|(_, planned)| {
+                Some((
+                    planned.body["settlementTransactionId"].as_str()?.to_owned(),
+                    planned.body["id"].clone(),
+                ))
+            })
+            .collect();
+        Self {
+            records,
+            legs,
+            settled,
+        }
+    }
+}
+
+impl DeriveSource for PlanSource {
+    fn record(&self, resource: &str, id: &str) -> Option<Value> {
+        self.records.get(resource)?.get(id).cloned()
+    }
+
+    fn transfer_of_leg(&self, transaction: &str) -> Option<Value> {
+        self.legs.get(transaction).cloned()
+    }
+
+    fn statement_settled_by(&self, transaction: &str) -> Option<Value> {
+        self.settled.get(transaction).cloned()
     }
 }
 

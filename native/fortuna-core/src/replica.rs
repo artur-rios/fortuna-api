@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int};
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -17,7 +18,7 @@ use super::archive_import;
 use super::operation::{
     self, IMPORT_ARCHIVE_NOT_BASE64, IMPORT_ARCHIVE_REQUIRED, archive_too_large,
 };
-use super::persistence::{ReplicaMarker, ReplicaStart, RestoreMode};
+use super::persistence::{ApplyOutcome, ReplicaMarker, ReplicaStart, RestoreMode, StoreError};
 use super::{
     Core, DataOutput, FORTUNA_STATUS_ACCEPTED, FORTUNA_STATUS_BAD_REQUEST, FORTUNA_STATUS_CONFLICT,
     FORTUNA_STATUS_INTERNAL_ERROR, FORTUNA_STATUS_NOT_INITIALIZED, FORTUNA_STATUS_OK,
@@ -32,6 +33,8 @@ pub(crate) const CORE_NOT_EMPTY: &str = "core-not-empty";
 
 /// A route only the server answers, called in a local copy (409).
 pub(crate) const REPLICA_SERVER_ONLY: &str = "replica-server-only";
+/// The server's records, applied while a write they touch waits for the server (409).
+pub(crate) const OUTBOX_NOT_EMPTY: &str = "outbox-not-empty";
 
 const INVALID_TOKEN: &str = "The token is invalid or expired.";
 const INVALID_DEVICE_KEY: &str = "The device key is invalid.";
@@ -57,6 +60,7 @@ pub(crate) fn refusal(status: c_int, code: &str) -> (c_int, String) {
             "A local copy starts only in a core with no local account and no records."
         }
         REPLICA_SERVER_ONLY => "In a local copy this route runs on the server.",
+        OUTBOX_NOT_EMPTY => "The changes waiting to be sent must reach the server first.",
         _ => "The local copy refused the request.",
     };
     let output = DataOutput {
@@ -434,5 +438,114 @@ pub(crate) fn open(request_json: *const c_char) -> (c_int, String) {
             json!({"token": session.token, "expiresAt": session.expires_at}),
             "The local copy was opened.",
         )),
+    )
+}
+
+/// One record the server changed (contract section 3, `Change`): an `upsert` carries the record
+/// in the archive's format for its part (`resource`), a `purge` none. `GET /api/sync/records`
+/// answers an id the account doesn't have as a purge without a resource, at version 0.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Change {
+    pub(crate) sequence: i64,
+    pub(crate) resource: Option<String>,
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) version: i64,
+    #[serde(default)]
+    pub(crate) record: Option<Value>,
+}
+
+/// An exchange rate of the feed (contract section 3, `Rate`): `rate` is an exact decimal
+/// string.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Rate {
+    pub(crate) base_currency: String,
+    pub(crate) quote_currency: String,
+    pub(crate) rate_date: String,
+    pub(crate) source: String,
+    pub(crate) rate: String,
+}
+
+/// A page of `GET /api/sync/changes`.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FeedPage {
+    pub(crate) changes: Vec<Change>,
+    #[serde(default)]
+    pub(crate) rates: Vec<Rate>,
+    pub(crate) cursor: String,
+    pub(crate) has_more: bool,
+}
+
+/// The body of `POST /api/replica/records`.
+#[derive(serde::Deserialize)]
+struct Records {
+    records: Vec<Change>,
+}
+
+const PAGE_INVALID: &str =
+    "The body must be a page of the server's changes: {changes, rates, cursor, hasMore}.";
+const RECORDS_INVALID: &str = "The body must be the server's records: {records}.";
+
+/// The session of a replica operation that applies the server's records: the request read, the
+/// copy's owner checked, and the copy ready (its start's import completed), else 409
+/// `not-a-replica`. Answers the request's body.
+fn ready_copy_body(request_json: *const c_char) -> Result<(Arc<Core>, Value), (c_int, String)> {
+    let Some(core) = current_core() else {
+        return Err(failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED));
+    };
+    let Ok(mut request) = read_json::<ReplicaRequest>(request_json) else {
+        return Err(failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON));
+    };
+    let (marker, _) = copy_session(&core, &mut request)?;
+    if !marker.ready {
+        return Err(refusal(FORTUNA_STATUS_CONFLICT, NOT_A_REPLICA));
+    }
+    let body = request.body.take().unwrap_or(Value::Null);
+    Ok((core, body))
+}
+
+/// What an apply answers: 200 with no data, 409 `outbox-not-empty`, or 400 with the refusal.
+fn applied(outcome: Result<ApplyOutcome, StoreError>, message: &str) -> (c_int, String) {
+    match outcome {
+        Ok(ApplyOutcome::Applied) => (
+            FORTUNA_STATUS_OK,
+            serialize(&DataOutput::success(Value::Null, message)),
+        ),
+        Ok(ApplyOutcome::OutboxNotEmpty) => refusal(FORTUNA_STATUS_CONFLICT, OUTBOX_NOT_EMPTY),
+        Ok(ApplyOutcome::Refused(reason)) => failure(FORTUNA_STATUS_BAD_REQUEST, &reason),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+/// `POST /api/replica/changes`: a page of the server's feed, applied verbatim with its cursor.
+pub(crate) fn changes(request_json: *const c_char) -> (c_int, String) {
+    let (core, body) = match ready_copy_body(request_json) {
+        Ok(session) => session,
+        Err(refused) => return refused,
+    };
+    let Ok(page) = serde_json::from_value::<FeedPage>(body) else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, PAGE_INVALID);
+    };
+    applied(
+        core.store.apply_changes(&page),
+        "The server's changes were applied.",
+    )
+}
+
+/// `POST /api/replica/records`: records read from the server by id, applied verbatim.
+pub(crate) fn records(request_json: *const c_char) -> (c_int, String) {
+    let (core, body) = match ready_copy_body(request_json) {
+        Ok(session) => session,
+        Err(refused) => return refused,
+    };
+    let Ok(Records { records }) = serde_json::from_value::<Records>(body) else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, RECORDS_INVALID);
+    };
+    applied(
+        core.store.apply_records(&records),
+        "The server's records were applied.",
     )
 }

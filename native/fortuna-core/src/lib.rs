@@ -850,6 +850,45 @@ pub extern "C" fn fortuna_replica_outbox(
     guarded_call(response_json, || replica::outbox(request_json))
 }
 
+/// `POST /api/replica/changes`, core-only (not in `fortuna_capabilities`): applies a page of the
+/// server's feed to the local copy, verbatim, and stores its cursor, in one transaction.
+///
+/// Request: `{"token":"...","body":{"changes":[Change],"rates":[Rate],"cursor":"...",
+/// "hasMore":false}}`, a page of `GET /api/sync/changes`. Each change upserts or purges one record
+/// in the archive's format; rates are upserted by pair, date and source. On the last page
+/// (`hasMore: false`) the statements whose records or charges a catch-up changed are reconciled
+/// with the server's figures. Answers 200 with `data: null`; 400 naming the change at fault (and
+/// applying nothing); 409 `outbox-not-empty` while a write waits for the server; 409
+/// `not-a-replica` in a core without a ready copy; 401 for a token that is not the copy's owner's.
+/// Nothing it writes is an outbox or audit entry. The response is library-owned and must be
+/// released with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_changes(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::changes(request_json))
+}
+
+/// `POST /api/replica/records`, core-only (not in `fortuna_capabilities`): applies records the
+/// app read from the server by id, verbatim, in one transaction, and removes them from the ids to
+/// refresh.
+///
+/// Request: `{"token":"...","body":{"records":[Change]}}`, the answer of `GET /api/sync/records`:
+/// a `purge` without a `resource` removes the record of that id whatever its resource. The
+/// statements they touch are reconciled at once; the cursor is untouched. Answers 200 with
+/// `data: null`; 400 naming the record at fault (and applying nothing); 409 `outbox-not-empty`
+/// when a waiting write names one of the ids; 409 `not-a-replica` in a core without a ready copy;
+/// 401 for a token that is not the copy's owner's. The response is library-owned and must be
+/// released with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_records(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::records(request_json))
+}
+
 /// Mirror `GET /api/accounts/{id}` for the authenticated native local account.
 ///
 /// Transport metadata and route values are carried in one JSON object:
@@ -1494,7 +1533,7 @@ mod tests {
         use super::*;
 
         /// The C exports written by hand in this file; every other export is generated per route.
-        const HAND_WRITTEN_EXPORTS: [&str; 11] = [
+        const HAND_WRITTEN_EXPORTS: [&str; 13] = [
             "fortuna_capabilities",
             "fortuna_initialize",
             "fortuna_shutdown",
@@ -1506,6 +1545,8 @@ mod tests {
             "fortuna_replica_start",
             "fortuna_replica_open",
             "fortuna_replica_outbox",
+            "fortuna_replica_changes",
+            "fortuna_replica_records",
         ];
 
         /// Asserts that `symbol` reached an export: the answer is the core's own JSON envelope,
@@ -14374,6 +14415,34 @@ mod tests {
             let _ = std::fs::remove_file(path);
         }
 
+        /// An account with nothing in it, as an instance with local copies archives it: the
+        /// fixture's profile, every other part empty, and the sync fields (F5: the cases
+        /// assume a fresh account).
+        fn empty_archive_with_cursor(cursor: &str, sequence: i64) -> Vec<u8> {
+            let mut files = entries(&fixture());
+            let mut manifest = json_of(&files, "manifest.json");
+            manifest["syncCursor"] = Value::from(cursor);
+            manifest["syncSequence"] = Value::from(sequence);
+            for part in manifest["parts"].as_array_mut().unwrap() {
+                if part["name"] == "profile" {
+                    continue;
+                }
+                part["count"] = Value::from(0);
+                let path = part["path"].as_str().unwrap().to_owned();
+                let mut document = json_of(&files, &path);
+                document["records"] = serde_json::json!([]);
+                files.insert(path, serde_json::to_vec_pretty(&document).unwrap());
+            }
+            manifest["attachments"] = serde_json::json!([]);
+            files.retain(|name, _| !name.starts_with("attachments/"));
+            files.insert(
+                "manifest.json".to_owned(),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            );
+            zip_of(&files)
+        }
+
+        // Assigned ids by role, pinned by the fixture the server's tests pass too (Task 5).
         // Assigned ids by role, pinned by the fixture the server's tests pass too (Task 5).
 
         mod roles {
@@ -14395,33 +14464,6 @@ mod tests {
                 let fixture: Value = serde_json::from_slice(&read(FIXTURE)).unwrap();
                 assert_eq!(1, fixture["schemaVersion"]);
                 fixture["cases"].as_array().unwrap().clone()
-            }
-
-            /// An account with nothing in it, as an instance with local copies archives it: the
-            /// fixture's profile, every other part empty, and the sync fields (F5: the cases
-            /// assume a fresh account).
-            fn empty_archive_with_cursor(cursor: &str, sequence: i64) -> Vec<u8> {
-                let mut files = entries(&fixture());
-                let mut manifest = json_of(&files, "manifest.json");
-                manifest["syncCursor"] = Value::from(cursor);
-                manifest["syncSequence"] = Value::from(sequence);
-                for part in manifest["parts"].as_array_mut().unwrap() {
-                    if part["name"] == "profile" {
-                        continue;
-                    }
-                    part["count"] = Value::from(0);
-                    let path = part["path"].as_str().unwrap().to_owned();
-                    let mut document = json_of(&files, &path);
-                    document["records"] = serde_json::json!([]);
-                    files.insert(path, serde_json::to_vec_pretty(&document).unwrap());
-                }
-                manifest["attachments"] = serde_json::json!([]);
-                files.retain(|name, _| !name.starts_with("attachments/"));
-                files.insert(
-                    "manifest.json".to_owned(),
-                    serde_json::to_vec_pretty(&manifest).unwrap(),
-                );
-                zip_of(&files)
             }
 
             /// One case on a fresh copy: the answers of its `given` steps, by their `as`.
@@ -14647,6 +14689,940 @@ mod tests {
                     })
                     .collect();
                 assert!(missing.is_empty(), "no case for {missing:?}");
+            }
+        }
+
+        // The server's changes and records, applied verbatim (Task 6).
+
+        mod feed {
+            use super::*;
+
+            use serde_json::json;
+
+            use crate::archive_import::{self, ReadLimits, ReadMode};
+
+            /// Records the API's fixture holds (`tests/fixtures/archives/api-v1.zip`).
+            const ACCOUNT: &str = "00000005-0000-4000-8000-000000000001";
+            const TRANSACTION: &str = "00000011-0000-4000-8000-000000000001";
+            const TAG: &str = "00000003-0000-4000-8000-000000000001";
+            const OTHER_TAG: &str = "00000003-0000-4000-8000-000000000002";
+            const CARD: &str = "00000006-0000-4000-8000-000000000001";
+            const STATEMENT: &str = "00000007-0000-4000-8000-000000000001";
+            const CHARGE: &str = "00000011-0000-4000-8000-000000000010";
+            const LATER_CHARGE: &str = "00000011-0000-4000-8000-000000000011";
+            const TRANSFER: &str = "00000012-0000-4000-8000-000000000001";
+            const OUTBOUND: &str = "00000011-0000-4000-8000-000000000007";
+            const INBOUND: &str = "00000011-0000-4000-8000-000000000008";
+            const ATTACHMENT: &str = "00000019-0000-4000-8000-000000000001";
+            const OUTBOX_NOT_EMPTY_MESSAGE: &str =
+                "The changes waiting to be sent must reach the server first.";
+            const NOT_A_REPLICA_MESSAGE: &str = "This core does not hold a local copy.";
+
+            /// The record `id` of the fixture's `part`, in the archive's format.
+            fn record_of(part: &str, id: &str) -> Value {
+                json_of(&entries(&fixture()), &format!("data/{part}.json"))["records"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|record| record["publicId"] == id)
+                    .unwrap_or_else(|| panic!("{part} has no {id}"))
+                    .clone()
+            }
+
+            /// A change upserting `record` of `part`; the feed's version is its sequence.
+            fn upsert(part: &str, record: Value, version: i64) -> Value {
+                json!({"sequence": version, "resource": part, "id": record["publicId"].clone(),
+                    "kind": "upsert", "version": version, "record": record})
+            }
+
+            /// A change purging the record `id` of `part`.
+            fn purge(part: &str, id: &str, version: i64) -> Value {
+                json!({"sequence": version, "resource": part, "id": id, "kind": "purge",
+                    "version": version, "record": null})
+            }
+
+            fn page(changes: Vec<Value>, cursor: &str, has_more: bool) -> Value {
+                json!({"changes": changes, "rates": [], "cursor": cursor, "hasMore": has_more})
+            }
+
+            fn apply(token: &str, page: Value) -> Response {
+                call(
+                    fortuna_replica_changes,
+                    &json!({"token": token, "body": page}).to_string(),
+                )
+            }
+
+            fn apply_records(token: &str, records: Vec<Value>) -> Response {
+                call(
+                    fortuna_replica_records,
+                    &json!({"token": token, "body": {"records": records}}).to_string(),
+                )
+            }
+
+            fn assert_applied(response: &Response) {
+                assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+                let body = body_of(response);
+                assert_eq!(Value::Null, body["data"], "{}", response.body);
+                assert_eq!(true, body["success"]);
+            }
+
+            /// A stored row, every column but the owner's.
+            #[derive(Debug, Clone, PartialEq)]
+            struct Row {
+                rowid: i64,
+                resource: String,
+                body: Value,
+                deleted: bool,
+                created_at: String,
+                updated_at: String,
+                extra: Option<Value>,
+                version: Option<i64>,
+            }
+
+            fn rows_where(path: &Path, filter: &str, id: Option<&str>) -> Vec<Row> {
+                let connection = Connection::open(path).unwrap();
+                let mut statement = connection
+                    .prepare(&format!(
+                        "SELECT rowid, resource, body_json, is_deleted, created_at, updated_at,
+                                archive_extra_json, sync_version
+                         FROM native_offline_record WHERE {filter} ORDER BY rowid"
+                    ))
+                    .unwrap();
+                let read = |row: &rusqlite::Row<'_>| {
+                    Ok(Row {
+                        rowid: row.get(0)?,
+                        resource: row.get(1)?,
+                        body: serde_json::from_str(&row.get::<_, String>(2)?).unwrap(),
+                        deleted: row.get(3)?,
+                        created_at: row.get(4)?,
+                        updated_at: row.get(5)?,
+                        extra: row
+                            .get::<_, Option<String>>(6)?
+                            .map(|extra| serde_json::from_str(&extra).unwrap()),
+                        version: row.get(7)?,
+                    })
+                };
+                match id {
+                    Some(id) => statement.query_map([id], read),
+                    None => statement.query_map([], read),
+                }
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+            }
+
+            /// The stored row of `id`, if any.
+            fn row(path: &Path, id: &str) -> Option<Row> {
+                rows_where(path, "public_id = ?1", Some(id)).pop()
+            }
+
+            fn all_rows(path: &Path) -> Vec<Row> {
+                rows_where(path, "1 = 1", None)
+            }
+
+            /// Starts a copy of an account with nothing in it (cursor `c-1`, sequence 77).
+            fn start_empty_copy(path: &Path) -> LocalCopy {
+                assert_eq!(FORTUNA_STATUS_OK, initialize(path, true).status);
+                start_copy_of(&empty_archive_with_cursor("c-1", 77))
+            }
+
+            fn cursor_of(token: &str) -> Value {
+                let summary = state(token);
+                assert_eq!(FORTUNA_STATUS_OK, summary.status, "{}", summary.body);
+                body_of(&summary)["data"]["cursor"].clone()
+            }
+
+            /// Records a pending write: the fixture transaction's description edited.
+            fn edit_transaction(token: &str) {
+                let updated = call(
+                    fortuna_api_transactions_by_id_put,
+                    &json!({"token": token, "route": {"id": TRANSACTION},
+                        "body": {"direction": 1, "amount": "43", "occurredOn": "2026-07-28",
+                            "categoryId": "00000002-0000-4000-8000-000000000002",
+                            "description": "Weekly market, edited"}})
+                    .to_string(),
+                );
+                assert_eq!(FORTUNA_STATUS_OK, updated.status, "{}", updated.body);
+            }
+
+            /// The body, extra, deleted state and times the archive import derives for `id`
+            /// from the fixture.
+            fn archive_import_of(id: &str) -> (Value, Option<Value>, bool, String, String) {
+                let plan = archive_import::read(
+                    &archive_with_cursor("c-1", 77),
+                    &ReadLimits::DEFAULT,
+                    ReadMode::Replica,
+                )
+                .unwrap();
+                let record = plan
+                    .records
+                    .iter()
+                    .find(|record| record.body["id"] == id)
+                    .unwrap_or_else(|| panic!("the plan has no {id}"));
+                let body = &record.body;
+                (
+                    serde_json::from_str(&record.stored_body().unwrap()).unwrap(),
+                    record.extra.clone(),
+                    body["isDeleted"].as_bool().unwrap(),
+                    body["createdAt"].as_str().unwrap().to_owned(),
+                    body["updatedAt"].as_str().unwrap().to_owned(),
+                )
+            }
+
+            fn assert_as_the_archive_import(path: &Path, ids: &[&str]) {
+                for id in ids {
+                    let stored = row(path, id).unwrap_or_else(|| panic!("{id} is not stored"));
+                    assert_eq!(
+                        archive_import_of(id),
+                        (
+                            stored.body,
+                            stored.extra,
+                            stored.deleted,
+                            stored.created_at,
+                            stored.updated_at
+                        ),
+                        "{id}"
+                    );
+                }
+            }
+
+            #[test]
+            fn given_copy_when_a_page_upserts_a_changed_transaction_then_body_version_and_cursor_are_stored()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                let before = row(&path, TRANSACTION).unwrap();
+                let audited = rows(&path, "SELECT COUNT(*) FROM native_audit_entry");
+                let mut changed = record_of("transactions", TRANSACTION);
+                changed["description"] = json!("Weekly market, on the server");
+                changed["amount"] = json!("44.5");
+                changed["updatedAt"] = json!("2026-12-01T10:00:00+00:00");
+
+                let applied = apply(
+                    &copy.token,
+                    page(vec![upsert("transactions", changed, 90)], "c-2", false),
+                );
+
+                assert_applied(&applied);
+                let after = row(&path, TRANSACTION).unwrap();
+                assert_eq!("Weekly market, on the server", after.body["description"]);
+                assert_eq!(json!(44.5), after.body["amount"]);
+                assert_eq!("2026-12-01T10:00:00+00:00", after.updated_at);
+                assert_eq!("2026-12-01T10:00:00+00:00", after.body["updatedAt"]);
+                assert_eq!(Some(90), after.version);
+                // Re-inserted in its place: the listing order is the copy's own.
+                assert_eq!(before.rowid, after.rowid);
+                assert_eq!(json!("c-2"), cursor_of(&copy.token));
+                // Nothing a feed writes is a write of the owner's.
+                assert_eq!(0, rows(&path, "SELECT COUNT(*) FROM native_replica_outbox"));
+                assert_eq!(
+                    audited,
+                    rows(&path, "SELECT COUNT(*) FROM native_audit_entry")
+                );
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_copy_when_a_page_purges_a_record_then_it_is_gone() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                assert!(row(&path, OTHER_TAG).is_some());
+
+                let applied = apply(
+                    &copy.token,
+                    page(vec![purge("tags", OTHER_TAG, 91)], "c-2", false),
+                );
+
+                assert_applied(&applied);
+                assert_eq!(None, row(&path, OTHER_TAG));
+                assert!(row(&path, TAG).is_some());
+                assert_eq!(json!("c-2"), cursor_of(&copy.token));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_soft_deleted_record_in_page_then_it_reads_as_deleted_with_the_server_updated_at()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                let mut deleted = record_of("financial-accounts", ACCOUNT);
+                deleted["isDeleted"] = json!(true);
+                deleted["deletionCascadeId"] = json!("00000090-0000-4000-8000-000000000009");
+                deleted["updatedAt"] = json!("2026-12-02T08:30:00+00:00");
+
+                let applied = apply(
+                    &copy.token,
+                    page(
+                        vec![upsert("financial-accounts", deleted, 92)],
+                        "c-2",
+                        false,
+                    ),
+                );
+
+                assert_applied(&applied);
+                let live = call(
+                    fortuna_api_accounts_by_id_get,
+                    &routed(&copy.token, ACCOUNT),
+                );
+                assert_eq!(FORTUNA_STATUS_NOT_FOUND, live.status, "{}", live.body);
+                let read = call(
+                    fortuna_api_accounts_by_id_get,
+                    &json!({"token": copy.token, "route": {"id": ACCOUNT},
+                        "query": {"includeDeleted": true}})
+                    .to_string(),
+                );
+                assert_eq!(FORTUNA_STATUS_OK, read.status, "{}", read.body);
+                let account = body_of(&read)["data"].clone();
+                assert_eq!(true, account["isDeleted"]);
+                assert_eq!("2026-12-02T08:30:00+00:00", account["updatedAt"]);
+                let stored = row(&path, ACCOUNT).unwrap();
+                assert!(stored.deleted);
+                assert_eq!("2026-12-02T08:30:00+00:00", stored.updated_at);
+                // The deletion the server recorded is kept, as a restore keeps it.
+                assert_eq!(
+                    "00000090-0000-4000-8000-000000000009",
+                    stored.extra.unwrap()["deletionCascadeId"]
+                );
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_same_page_applied_twice_then_copy_is_unchanged() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                let mut changed = record_of("transactions", TRANSACTION);
+                changed["description"] = json!("Twice");
+                let mut statement = record_of("credit-card-statements", STATEMENT);
+                statement["purchaseTotal"] = json!("140.0");
+                statement["amountDue"] = json!("140.0");
+                let mut repeated = page(
+                    vec![
+                        upsert("transactions", changed, 93),
+                        upsert("credit-card-statements", statement, 94),
+                        purge("tags", OTHER_TAG, 95),
+                    ],
+                    "c-2",
+                    false,
+                );
+                repeated["rates"] = json!([{"baseCurrency": "USD", "quoteCurrency": "BRL",
+                    "rateDate": "2026-09-01", "source": "published", "rate": "5.25"}]);
+                assert_applied(&apply(&copy.token, repeated.clone()));
+                let once = all_rows(&path);
+
+                assert_applied(&apply(&copy.token, repeated));
+
+                assert_eq!(once, all_rows(&path));
+                assert_eq!(json!("c-2"), cursor_of(&copy.token));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_pending_entry_when_a_page_is_applied_then_409_outbox_not_empty_and_nothing_applied()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                edit_transaction(&copy.token);
+                let before = all_rows(&path);
+
+                let refused = apply(
+                    &copy.token,
+                    page(vec![purge("tags", OTHER_TAG, 96)], "c-2", false),
+                );
+
+                assert_refused(
+                    &refused,
+                    FORTUNA_STATUS_CONFLICT,
+                    "outbox-not-empty",
+                    OUTBOX_NOT_EMPTY_MESSAGE,
+                );
+                assert_eq!(before, all_rows(&path));
+                assert_eq!(json!("c-1"), cursor_of(&copy.token));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_page_with_an_import_job_change_then_400_naming_its_sequence_and_nothing_applied()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                let before = all_rows(&path);
+                let job =
+                    json_of(&entries(&fixture()), "data/import-jobs.json")["records"][0].clone();
+
+                let refused = apply(
+                    &copy.token,
+                    page(
+                        vec![purge("tags", OTHER_TAG, 97), upsert("import-jobs", job, 98)],
+                        "c-2",
+                        false,
+                    ),
+                );
+
+                assert_eq!(
+                    FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                    "{}",
+                    refused.body
+                );
+                let error = body_of(&refused)["errors"][0].as_str().unwrap().to_owned();
+                assert!(error.contains("98"), "{error}");
+                assert!(error.contains("import-jobs"), "{error}");
+                assert_eq!(before, all_rows(&path));
+                assert_eq!(json!("c-1"), cursor_of(&copy.token));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_page_with_a_malformed_change_then_400_naming_its_sequence_and_nothing_applied()
+            {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                let before = all_rows(&path);
+                let mut unknown_field = record_of("tags", TAG);
+                unknown_field["colour"] = json!("red");
+                let mut other_id = upsert("tags", record_of("tags", TAG), 104);
+                other_id["id"] = json!(OTHER_TAG);
+                let mut unknown_kind = purge("tags", TAG, 105);
+                unknown_kind["kind"] = json!("delete");
+                let refusals = [
+                    (upsert("tags", unknown_field, 103), "103"),
+                    (other_id, "104"),
+                    (unknown_kind, "105"),
+                    (purge("audit-entries", TAG, 106), "106"),
+                ];
+
+                for (change, sequence) in refusals {
+                    let refused = apply(
+                        &copy.token,
+                        page(vec![purge("tags", OTHER_TAG, 102), change], "c-2", false),
+                    );
+                    assert_eq!(
+                        FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                        "{}",
+                        refused.body
+                    );
+                    let error = body_of(&refused)["errors"][0].as_str().unwrap().to_owned();
+                    assert!(error.contains(sequence), "{error}");
+                }
+                assert_eq!(before, all_rows(&path));
+                assert_eq!(json!("c-1"), cursor_of(&copy.token));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_profile_change_then_display_name_and_currency_are_the_servers() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                let profile = |version: i64, record: Value| {
+                    json!({"sequence": version, "resource": "profile",
+                        "id": "00000001-0000-4000-8000-000000000001", "kind": "upsert",
+                        "version": version, "record": record})
+                };
+                let me = || {
+                    let read = call(
+                        fortuna_api_me_get,
+                        &json!({"token": copy.token}).to_string(),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, read.status, "{}", read.body);
+                    body_of(&read)["data"].clone()
+                };
+                let updated_at = me()["updatedAt"].clone();
+
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![profile(
+                            99,
+                            json!({"displayName": "Ana on the server", "displayCurrency": "USD"}),
+                        )],
+                        "c-2",
+                        false,
+                    ),
+                ));
+                let renamed = me();
+                assert_eq!("Ana on the server", renamed["displayName"]);
+                assert_eq!("USD", renamed["displayCurrency"]);
+                assert_eq!(updated_at, renamed["updatedAt"]);
+
+                // A null or blank name keeps the copy's.
+                for name in [Value::Null, json!("  ")] {
+                    assert_applied(&apply(
+                        &copy.token,
+                        page(
+                            vec![profile(
+                                100,
+                                json!({"displayName": name, "displayCurrency": "EUR"}),
+                            )],
+                            "c-3",
+                            false,
+                        ),
+                    ));
+                    let kept = me();
+                    assert_eq!("Ana on the server", kept["displayName"]);
+                    assert_eq!("EUR", kept["displayCurrency"]);
+                }
+
+                // A currency the core doesn't know is refused, naming the change.
+                let refused = apply(
+                    &copy.token,
+                    page(
+                        vec![profile(
+                            101,
+                            json!({"displayName": "Other", "displayCurrency": "QQQ"}),
+                        )],
+                        "c-4",
+                        false,
+                    ),
+                );
+                assert_eq!(
+                    FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                    "{}",
+                    refused.body
+                );
+                assert!(
+                    body_of(&refused)["errors"][0]
+                        .as_str()
+                        .unwrap()
+                        .contains("101")
+                );
+                assert_eq!("EUR", me()["displayCurrency"]);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_rates_in_page_then_published_and_manual_rates_are_stored_and_used_by_convert()
+            {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                let rate = |base: &str, date: &str, source: &str, rate: &str| {
+                    json!({"baseCurrency": base, "quoteCurrency": "BRL", "rateDate": date,
+                        "source": source, "rate": rate})
+                };
+                let mut rates = page(Vec::new(), "c-2", false);
+                rates["rates"] = json!([
+                    rate("USD", "2026-09-01", "published", "5.1"),
+                    rate("EUR", "2026-09-02", "manual", "6.5"),
+                ]);
+                assert_applied(&apply(&copy.token, rates));
+                // The same keys again replace their rates.
+                let mut replaced = page(Vec::new(), "c-3", false);
+                replaced["rates"] = json!([
+                    rate("USD", "2026-09-01", "published", "5.12345678"),
+                    rate("EUR", "2026-09-02", "manual", "6.25"),
+                ]);
+
+                assert_applied(&apply(&copy.token, replaced));
+
+                let stored = rows_where(&path, "resource = 'exchange-rates'", None);
+                assert_eq!(2, stored.len(), "{stored:?}");
+                let converted = call(
+                    fortuna_api_exchange_rates_convert_post,
+                    &json!({"token": copy.token, "body": {
+                        "amounts": [{"amount": "10", "currencyCode": "USD"},
+                            {"amount": "2", "currencyCode": "EUR"}],
+                        "displayCurrencyCode": "BRL", "figureDate": "2026-09-09"}})
+                    .to_string(),
+                );
+                assert_eq!(FORTUNA_STATUS_OK, converted.status, "{}", converted.body);
+                let data = body_of(&converted)["data"].clone();
+                assert_eq!(true, data["isFullyConverted"], "{data}");
+                let group = |code: &str| {
+                    data["groups"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|group| group["sourceCurrencyCode"] == code)
+                        .unwrap()
+                        .clone()
+                };
+                let decimal = |value: &Value| crate::operation::value_decimal(value).unwrap();
+                let exact = |text: &str| rust_decimal::Decimal::from_str_exact(text).unwrap();
+                assert_eq!(exact("5.12345678"), decimal(&group("USD")["appliedRate"]));
+                assert_eq!(1, group("USD")["rateSource"]);
+                assert_eq!("2026-09-01", group("USD")["rateDate"]);
+                assert_eq!(exact("6.25"), decimal(&group("EUR")["appliedRate"]));
+                assert_eq!(2, group("EUR")["rateSource"]);
+                assert_eq!(exact("63.73"), decimal(&data["total"]));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_transfer_before_its_legs_across_two_pages_then_figures_and_leg_markers_match_the_archive_import()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_empty_copy(&path);
+
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![upsert("transfers", record_of("transfers", TRANSFER), 80)],
+                        "c-2",
+                        true,
+                    ),
+                ));
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![
+                            upsert("transactions", record_of("transactions", OUTBOUND), 81),
+                            upsert("transactions", record_of("transactions", INBOUND), 82),
+                        ],
+                        "c-3",
+                        false,
+                    ),
+                ));
+
+                assert_as_the_archive_import(&path, &[TRANSFER, OUTBOUND, INBOUND]);
+                let transfer = row(&path, TRANSFER).unwrap().body;
+                assert_eq!(ACCOUNT, transfer["originFinancialAccountId"]);
+                assert_eq!(true, row(&path, OUTBOUND).unwrap().body["isTransfer"]);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_legs_before_their_transfer_across_two_pages_then_leg_markers_match_the_archive_import()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_empty_copy(&path);
+
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![
+                            upsert("transactions", record_of("transactions", OUTBOUND), 81),
+                            upsert("transactions", record_of("transactions", INBOUND), 82),
+                        ],
+                        "c-2",
+                        true,
+                    ),
+                ));
+                assert_eq!(None, row(&path, OUTBOUND).unwrap().body.get("isTransfer"));
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![upsert("transfers", record_of("transfers", TRANSFER), 83)],
+                        "c-3",
+                        false,
+                    ),
+                ));
+
+                assert_as_the_archive_import(&path, &[TRANSFER, OUTBOUND, INBOUND]);
+                assert_eq!(TRANSFER, row(&path, INBOUND).unwrap().body["transferId"]);
+
+                // Its transfer purged, a leg is no transfer's any more.
+                assert_applied(&apply(
+                    &copy.token,
+                    page(vec![purge("transfers", TRANSFER, 84)], "c-4", false),
+                ));
+                let leg = row(&path, OUTBOUND).unwrap().body;
+                assert_eq!(None, leg.get("isTransfer"), "{leg}");
+                assert_eq!(None, leg.get("transferId"), "{leg}");
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_statement_and_its_charges_across_pages_when_the_last_page_arrives_then_totals_equal_the_server_figures()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_empty_copy(&path);
+                // The server's figures: purchases it knows of beyond the two charges, and an
+                // entry of its own.
+                let mut statement = record_of("credit-card-statements", STATEMENT);
+                statement["purchaseTotal"] = json!("300.0");
+                statement["otherEntries"] = json!("20.0");
+                statement["amountDue"] = json!("320.0");
+                let mut later = record_of("transactions", LATER_CHARGE);
+                later["statementId"] = json!(STATEMENT);
+
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![
+                            upsert("credit-cards", record_of("credit-cards", CARD), 85),
+                            upsert("credit-card-statements", statement, 86),
+                        ],
+                        "c-2",
+                        true,
+                    ),
+                ));
+                assert_eq!(
+                    1,
+                    rows(&path, "SELECT COUNT(*) FROM native_replica_dirty_statement")
+                );
+                let updated_at = row(&path, STATEMENT).unwrap().updated_at;
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![
+                            upsert("transactions", record_of("transactions", CHARGE), 87),
+                            upsert("transactions", later, 88),
+                        ],
+                        "c-3",
+                        false,
+                    ),
+                ));
+
+                let served = statement_of(&copy.token, STATEMENT);
+                let figure = |name: &str| crate::operation::value_decimal(&served[name]).unwrap();
+                assert_eq!(rust_decimal::Decimal::from(300), figure("purchaseTotal"));
+                assert_eq!(rust_decimal::Decimal::from(320), figure("amountDue"));
+                assert_eq!(updated_at, row(&path, STATEMENT).unwrap().updated_at);
+                assert_eq!(
+                    0,
+                    rows(&path, "SELECT COUNT(*) FROM native_replica_dirty_statement")
+                );
+
+                // A charge purged later moves the derived figures, not the server's.
+                assert_applied(&apply(
+                    &copy.token,
+                    page(vec![purge("transactions", LATER_CHARGE, 89)], "c-4", false),
+                ));
+                let served = statement_of(&copy.token, STATEMENT);
+                assert_eq!(
+                    rust_decimal::Decimal::from(300),
+                    crate::operation::value_decimal(&served["purchaseTotal"]).unwrap()
+                );
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_attachment_redelivered_then_its_file_is_kept_unless_its_size_changed() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                let content = row(&path, ATTACHMENT).unwrap().body["content"].clone();
+                assert!(content.is_string());
+                let mut renamed = record_of("attachments", ATTACHMENT);
+                renamed["fileName"] = json!("renamed.pdf");
+                renamed["archivePath"] = Value::Null;
+
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![upsert("attachments", renamed.clone(), 107)],
+                        "c-2",
+                        false,
+                    ),
+                ));
+                let kept = row(&path, ATTACHMENT).unwrap().body;
+                assert_eq!("renamed.pdf", kept["fileName"]);
+                assert_eq!(content, kept["content"]);
+
+                renamed["sizeInBytes"] = json!(99);
+                assert_applied(&apply(
+                    &copy.token,
+                    page(vec![upsert("attachments", renamed, 108)], "c-3", false),
+                ));
+                assert_eq!(None, row(&path, ATTACHMENT).unwrap().body.get("content"));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_copy_not_ready_when_changes_or_records_are_applied_then_409_not_a_replica() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let token = create_local_user(&path);
+                let connection = Connection::open(&path).unwrap();
+                let user: String = connection
+                    .query_row("SELECT public_id FROM native_user_profile", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO native_replica(singleton, user_id, server_address, subject,
+                             cursor, device_key_hash, import_job_id, ready, started_at)
+                         VALUES (1, ?1, 'https://fortuna.example', 'sub-1', NULL, zeroblob(32),
+                             ?2, 0, 't')",
+                        params![user, Uuid::new_v4().to_string()],
+                    )
+                    .unwrap();
+                drop(connection);
+
+                for refused in [
+                    apply(&token, page(Vec::new(), "c-2", false)),
+                    apply_records(&token, Vec::new()),
+                ] {
+                    assert_refused(
+                        &refused,
+                        FORTUNA_STATUS_CONFLICT,
+                        "not-a-replica",
+                        NOT_A_REPLICA_MESSAGE,
+                    );
+                }
+                assert_eq!(
+                    0,
+                    rows(
+                        &path,
+                        "SELECT COUNT(*) FROM native_replica WHERE cursor IS NOT NULL"
+                    )
+                );
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_records_named_by_a_pending_entry_then_409_outbox_not_empty() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                edit_transaction(&copy.token);
+                let before = all_rows(&path);
+                let mut server = record_of("transactions", TRANSACTION);
+                server["description"] = json!("The server's");
+
+                let refused = apply_records(
+                    &copy.token,
+                    vec![
+                        purge("tags", OTHER_TAG, 0),
+                        upsert("transactions", server, 120),
+                    ],
+                );
+
+                assert_refused(
+                    &refused,
+                    FORTUNA_STATUS_CONFLICT,
+                    "outbox-not-empty",
+                    OUTBOX_NOT_EMPTY_MESSAGE,
+                );
+                assert_eq!(before, all_rows(&path));
+                // A record no entry names is applied, the entry pending.
+                assert_applied(&apply_records(
+                    &copy.token,
+                    vec![purge("tags", OTHER_TAG, 0)],
+                ));
+                assert_eq!(None, row(&path, OTHER_TAG));
+                assert_eq!(json!("c-1"), cursor_of(&copy.token));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_purge_with_null_resource_in_records_then_the_record_is_removed() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                let mut unknown = purge("tags", OTHER_TAG, 0);
+                unknown["resource"] = Value::Null;
+                let mut charge = purge("transactions", CHARGE, 0);
+                charge["resource"] = Value::Null;
+                let due_before = crate::operation::value_decimal(
+                    &statement_of(&copy.token, STATEMENT)["amountDue"],
+                )
+                .unwrap();
+
+                let applied = apply_records(&copy.token, vec![unknown, charge]);
+
+                assert_applied(&applied);
+                assert_eq!(None, row(&path, OTHER_TAG));
+                assert_eq!(None, row(&path, CHARGE));
+                // The statement it was a charge of is recomputed at once: the server's
+                // figures stand.
+                assert_eq!(
+                    due_before,
+                    crate::operation::value_decimal(
+                        &statement_of(&copy.token, STATEMENT)["amountDue"]
+                    )
+                    .unwrap()
+                );
+                assert_eq!(
+                    0,
+                    rows(&path, "SELECT COUNT(*) FROM native_replica_dirty_statement")
+                );
+                // An upsert without a resource names no part: refused.
+                let mut nameless = upsert("tags", record_of("tags", TAG), 121);
+                nameless["resource"] = Value::Null;
+                let refused = apply_records(&copy.token, vec![nameless]);
+                assert_eq!(
+                    FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                    "{}",
+                    refused.body
+                );
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_ids_to_refresh_when_records_apply_some_then_only_those_leave_to_refresh() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                let connection = Connection::open(&path).unwrap();
+                for id in [TRANSACTION, OTHER_TAG, ACCOUNT] {
+                    connection
+                        .execute(
+                            "INSERT INTO native_replica_refresh(record_id) VALUES (?1)",
+                            [id],
+                        )
+                        .unwrap();
+                }
+                drop(connection);
+                let mut server = record_of("transactions", TRANSACTION);
+                server["description"] = json!("The server's");
+
+                let applied = apply_records(
+                    &copy.token,
+                    vec![
+                        upsert("transactions", server, 122),
+                        purge("tags", OTHER_TAG, 0),
+                    ],
+                );
+
+                assert_applied(&applied);
+                let summary = state(&copy.token);
+                assert_eq!(
+                    json!([ACCOUNT]),
+                    body_of(&summary)["data"]["toRefresh"],
+                    "{}",
+                    summary.body
+                );
+                let stored = row(&path, TRANSACTION).unwrap();
+                assert_eq!("The server's", stored.body["description"]);
+                assert_eq!(Some(122), stored.version);
+                assert_eq!(json!("c-1"), cursor_of(&copy.token));
+                stop();
+                let _ = std::fs::remove_file(path);
             }
         }
     }

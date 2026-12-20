@@ -176,6 +176,37 @@ int fortuna_replica_open(const char *request_json, char **response_json);
 int fortuna_replica_outbox(const char *request_json, char **response_json);
 
 /**
+ * `POST /api/replica/changes`, core-only (not in `fortuna_capabilities`): applies a page of the
+ * server's feed to the local copy, verbatim, and stores its cursor, in one transaction.
+ *
+ * Request: `{"token":"...","body":{"changes":[Change],"rates":[Rate],"cursor":"...",
+ * "hasMore":false}}`, a page of `GET /api/sync/changes`. Each change upserts or purges one record
+ * in the archive's format; rates are upserted by pair, date and source. On the last page
+ * (`hasMore: false`) the statements whose records or charges a catch-up changed are reconciled
+ * with the server's figures. Answers 200 with `data: null`; 400 naming the change at fault (and
+ * applying nothing); 409 `outbox-not-empty` while a write waits for the server; 409
+ * `not-a-replica` in a core without a ready copy; 401 for a token that is not the copy's owner's.
+ * Nothing it writes is an outbox or audit entry. The response is library-owned and must be
+ * released with `fortuna_string_free`.
+ */
+int fortuna_replica_changes(const char *request_json, char **response_json);
+
+/**
+ * `POST /api/replica/records`, core-only (not in `fortuna_capabilities`): applies records the
+ * app read from the server by id, verbatim, in one transaction, and removes them from the ids to
+ * refresh.
+ *
+ * Request: `{"token":"...","body":{"records":[Change]}}`, the answer of `GET /api/sync/records`:
+ * a `purge` without a `resource` removes the record of that id whatever its resource. The
+ * statements they touch are reconciled at once; the cursor is untouched. Answers 200 with
+ * `data: null`; 400 naming the record at fault (and applying nothing); 409 `outbox-not-empty`
+ * when a waiting write names one of the ids; 409 `not-a-replica` in a core without a ready copy;
+ * 401 for a token that is not the copy's owner's. The response is library-owned and must be
+ * released with `fortuna_string_free`.
+ */
+int fortuna_replica_records(const char *request_json, char **response_json);
+
+/**
  * Mirror `GET /api/accounts/{id}` for the authenticated native local account.
  *
  * Transport metadata and route values are carried in one JSON object:

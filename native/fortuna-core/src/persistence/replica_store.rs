@@ -1,15 +1,24 @@
 //! The local copy's marker, summary and outbox (`native_replica` and its outbox, conflict and
-//! refresh tables, schema version 11).
+//! refresh tables, schema version 11), and the server's records applied to it.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
 
+use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde_json::{Value, json};
+use rust_decimal::Decimal;
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{DATA_IMPORT, NativeStore, StoreError};
+use crate::archive_format::{self, RESTORED_PARTS, canonical_uuid};
+use crate::archive_import::{
+    self, DeriveSource, NOT_REPLICATED, SYNCED_AMOUNT_DUE, SYNCED_PURCHASE_TOTAL,
+};
 use crate::capture::{CallCapture, WriteNotes};
-use crate::operation::DEFAULT_CURRENCY;
+use crate::operation::{DEFAULT_CURRENCY, currency_supported, decimal_number, value_decimal};
+use crate::replica::{Change, FeedPage, Rate};
 
 /// The display name a copy's profile has until its archive's profile is restored.
 const STARTING_DISPLAY_NAME: &str = "Fortuna";
@@ -71,14 +80,13 @@ impl OutboxEntry {
 /// one is among the ids it assigned, the records it touched, or its target. The upload is not
 /// read: base64 has no `-`, so it never holds a hyphenated id. `records` refuses to apply what a
 /// pending entry names, and a refused entry takes the later entries naming its records with it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "`records` (outbox-not-empty) and `refuse` (its dependants) call it next"
-    )
-)]
-pub(crate) fn entry_names_any(entry: &OutboxEntry, ids: &BTreeSet<Uuid>) -> bool {
+///
+/// Its assigned ids and touched records are read as the JSON they were written as: an entry
+/// whose columns do not parse is a [`StoreError`], never an entry that names nothing.
+pub(crate) fn entry_names_any(
+    entry: &OutboxEntry,
+    ids: &BTreeSet<Uuid>,
+) -> Result<bool, StoreError> {
     let text = [
         Some(entry.route.as_str()),
         Some(entry.query_json.as_str()),
@@ -91,15 +99,16 @@ pub(crate) fn entry_names_any(entry: &OutboxEntry, ids: &BTreeSet<Uuid>) -> bool
     .to_lowercase();
     let parsed = |text: &str| Uuid::parse_str(text).ok();
     let assigned = serde_json::from_str::<BTreeMap<String, String>>(&entry.assigned_ids_json)
-        .unwrap_or_default();
-    let touched = serde_json::from_str::<Vec<String>>(&entry.touched_json).unwrap_or_default();
-    ids.iter().any(|id| text.contains(&id.to_string()))
+        .map_err(|_| StoreError)?;
+    let touched =
+        serde_json::from_str::<Vec<String>>(&entry.touched_json).map_err(|_| StoreError)?;
+    Ok(ids.iter().any(|id| text.contains(&id.to_string()))
         || assigned
             .values()
             .chain(&touched)
             .chain(&entry.target_id)
             .filter_map(|id| parsed(id))
-            .any(|id| ids.contains(&id))
+            .any(|id| ids.contains(&id)))
 }
 
 /// The owner's version of record `id` on the server: its `sync_version`, or 0 when it has none
@@ -413,6 +422,778 @@ impl NativeStore {
     }
 }
 
+/// What applying the server's records to the copy did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApplyOutcome {
+    /// Every change was applied.
+    Applied,
+    /// A write waits for the server (any, for a feed page; one naming a record, for records):
+    /// nothing was applied.
+    OutboxNotEmpty,
+    /// A change or rate was refused, for the reason given: nothing was applied.
+    Refused(String),
+}
+
+/// Why applying stopped: a refusal (answered, nothing applied) or a storage failure.
+enum Stop {
+    Refused(String),
+    Store,
+}
+
+impl From<StoreError> for Stop {
+    fn from(_: StoreError) -> Self {
+        Self::Store
+    }
+}
+
+impl From<rusqlite::Error> for Stop {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Store
+    }
+}
+
+/// The outcome of applying in `transaction`, committed only when everything was applied.
+fn settled(
+    transaction: rusqlite::Transaction<'_>,
+    applied: Result<ApplyOutcome, Stop>,
+) -> Result<ApplyOutcome, StoreError> {
+    match applied {
+        Ok(ApplyOutcome::Applied) => {
+            transaction.commit().map_err(|_| StoreError)?;
+            Ok(ApplyOutcome::Applied)
+        }
+        Ok(outcome) => Ok(outcome),
+        Err(Stop::Refused(reason)) => Ok(ApplyOutcome::Refused(reason)),
+        Err(Stop::Store) => Err(StoreError),
+    }
+}
+
+const UPSERT: &str = "upsert";
+const PURGE: &str = "purge";
+const TRANSACTIONS: &str = "transactions";
+const TRANSFERS: &str = "transfers";
+const STATEMENTS: &str = "statements";
+const ATTACHMENTS: &str = "attachments";
+const EXCHANGE_RATES: &str = "exchange-rates";
+const LEG_SIDES: [&str; 2] = ["outboundTransactionId", "inboundTransactionId"];
+
+/// What applying records changed that other records derive from.
+#[derive(Default)]
+struct Applied {
+    /// The ids applied, upserted or purged.
+    ids: BTreeSet<String>,
+    /// Transactions upserted or purged: each is re-marked as a leg, and the transfers naming it
+    /// take its figures again.
+    transactions: BTreeSet<String>,
+    /// Transfers upserted, whose figures are derived from their legs.
+    transfers: BTreeSet<String>,
+    /// The legs a transfer upserted or purged names, before and after: re-marked.
+    legs: BTreeSet<String>,
+    /// Statements upserted or purged, and those a transaction upserted or purged named before
+    /// and after: their offsets are recomputed.
+    statements: BTreeSet<String>,
+}
+
+impl Applied {
+    /// Notes the record `id` of `resource`, as it was `before` and is `after` (`None` when
+    /// absent).
+    fn note(&mut self, resource: &str, id: &str, before: Option<&Value>, after: Option<&Value>) {
+        self.ids.insert(id.to_owned());
+        let named = |field: &str| {
+            [before, after]
+                .into_iter()
+                .flatten()
+                .filter_map(|body| body[field].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        match resource {
+            TRANSACTIONS => {
+                self.transactions.insert(id.to_owned());
+                self.statements.extend(named("statementId"));
+            }
+            TRANSFERS => {
+                if after.is_some() {
+                    self.transfers.insert(id.to_owned());
+                }
+                for side in LEG_SIDES {
+                    self.legs.extend(named(side));
+                }
+            }
+            STATEMENTS => {
+                self.statements.insert(id.to_owned());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The owner of the ready copy.
+fn ready_owner(connection: &Connection) -> rusqlite::Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT user_id FROM native_replica WHERE singleton = 1 AND ready = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+/// Whether a local copy holds records of the archive's `part`: the contract's resources, the
+/// imports excepted.
+fn synced(part: &str) -> bool {
+    RESTORED_PARTS.contains(&part) && !NOT_REPLICATED.contains(&part)
+}
+
+/// Applies `changes` in order, verbatim. `nameless_purge` accepts a purge without a resource
+/// (`GET /api/sync/records` names no resource for an id the account doesn't have).
+fn apply_rows(
+    connection: &Connection,
+    user: &str,
+    changes: &[Change],
+    nameless_purge: bool,
+) -> Result<Applied, Stop> {
+    let mut applied = Applied::default();
+    for change in changes {
+        apply_change(connection, user, change, nameless_purge, &mut applied)?;
+    }
+    Ok(applied)
+}
+
+fn apply_change(
+    connection: &Connection,
+    user: &str,
+    change: &Change,
+    nameless_purge: bool,
+    applied: &mut Applied,
+) -> Result<(), Stop> {
+    let refused = |reason: &str| Stop::Refused(format!("Change {}: {reason}", change.sequence));
+    let kind = change.kind.as_str();
+    if kind != UPSERT && kind != PURGE {
+        return Err(refused("its kind is neither upsert nor purge."));
+    }
+    let part = match change.resource.as_deref() {
+        None if kind == PURGE && nameless_purge => None,
+        None => return Err(refused("it names no resource.")),
+        Some(part) if synced(part) => Some(part),
+        Some(part) => return Err(refused(&format!("{part} is not a synced resource."))),
+    };
+    let id = canonical_uuid(&change.id).ok_or_else(|| refused("its id is not a GUID."))?;
+    if kind == PURGE {
+        return purge_row(connection, user, part, &id, applied);
+    }
+    let (Some(part), Some(record)) = (part, change.record.as_ref()) else {
+        return Err(refused("an upsert carries its record."));
+    };
+    if part == "profile" {
+        let profile = profile_of(record).map_err(|reason| refused(&reason))?;
+        apply_profile(connection, user, profile)?;
+        applied.ids.insert(id);
+        return Ok(());
+    }
+    let mapped = archive_format::from_archive_record_at(part, record, None)
+        .map_err(|error| refused(&format!("{error}.")))?;
+    if mapped.1["id"].as_str() != Some(id.as_str()) {
+        return Err(refused("its record's publicId is not its id."));
+    }
+    upsert_row(connection, user, mapped, record, change.version, applied)
+}
+
+/// A record mapped from the archive's format: the core's resource, body and kept-aside fields.
+type Mapped = (String, Value, Option<Value>);
+
+/// The feed's profile record, `{displayName, displayCurrency}` (contract section 1): its
+/// currency, and its name unless null or blank; or why it is refused.
+fn profile_of(record: &Value) -> Result<(Option<&str>, &str), String> {
+    let object = record
+        .as_object()
+        .ok_or("profile: the record is not an object.")?;
+    if let Some(unknown) = object
+        .keys()
+        .find(|name| !matches!(name.as_str(), "displayName" | "displayCurrency"))
+    {
+        return Err(format!("profile: {unknown} is not a field of the record."));
+    }
+    let currency = object
+        .get("displayCurrency")
+        .and_then(Value::as_str)
+        .filter(|code| currency_supported(code))
+        .ok_or("profile: displayCurrency is not a currency this core knows.")?;
+    let name = match object.get("displayName") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.as_str()).filter(|name| !name.trim().is_empty()),
+        Some(_) => return Err("profile: displayName is not a string.".to_owned()),
+    };
+    Ok((name, currency))
+}
+
+/// Stores the feed's `profile` (see [`profile_of`]) as the copy owner's, its time untouched.
+fn apply_profile(
+    connection: &Connection,
+    user: &str,
+    (name, currency): (Option<&str>, &str),
+) -> Result<(), Stop> {
+    connection.execute(
+        "UPDATE native_user_profile
+         SET display_currency = ?1, display_name = COALESCE(?2, display_name)
+         WHERE public_id = ?3",
+        params![currency, name, user],
+    )?;
+    Ok(())
+}
+
+/// Removes the owner's record `id` of `part`, or of any resource when `part` is `None`. The
+/// profile is the copy's owner, never removed.
+fn purge_row(
+    connection: &Connection,
+    user: &str,
+    part: Option<&str>,
+    id: &str,
+    applied: &mut Applied,
+) -> Result<(), Stop> {
+    let resource = match part {
+        Some("profile") => {
+            applied.ids.insert(id.to_owned());
+            return Ok(());
+        }
+        Some(part) => Some(archive_format::resource_of(part).ok_or(Stop::Store)?),
+        None => None,
+    };
+    let stored = {
+        let mut statement = connection.prepare(
+            "SELECT resource, body_json FROM native_offline_record
+             WHERE user_id = ?1 AND public_id = ?2 AND (?3 IS NULL OR resource = ?3)",
+        )?;
+        statement
+            .query_map(params![user, id, resource], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (resource, body) in stored {
+        let before: Value = serde_json::from_str(&body).map_err(|_| Stop::Store)?;
+        connection.execute(
+            "DELETE FROM native_offline_record
+             WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+            params![user, resource, id],
+        )?;
+        applied.note(&resource, id, Some(&before), None);
+    }
+    applied.ids.insert(id.to_owned());
+    Ok(())
+}
+
+/// Stores the server's `record`, `mapped` into the core's resource, body and kept-aside fields,
+/// at `version`: the owner's row is deleted and inserted again in its place, as an `UPDATE` of
+/// `is_deleted` would let the lifecycle trigger drop the record's kept deletion cascade. An
+/// attachment keeps the file the copy downloaded while its size is the same; a statement keeps
+/// the server's totals aside.
+fn upsert_row(
+    connection: &Connection,
+    user: &str,
+    (resource, mut body, mut extra): Mapped,
+    record: &Value,
+    version: i64,
+    applied: &mut Applied,
+) -> Result<(), Stop> {
+    let resource = resource.as_str();
+    let id = body["id"].as_str().ok_or(Stop::Store)?.to_owned();
+    let previous = connection
+        .query_row(
+            "SELECT rowid, body_json FROM native_offline_record
+             WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+            params![user, resource, id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .map(|(rowid, body)| serde_json::from_str::<Value>(&body).map(|body| (rowid, body)))
+        .transpose()
+        .map_err(|_| Stop::Store)?;
+    if let (ATTACHMENTS, Some((_, before)), Some(object)) =
+        (resource, &previous, body.as_object_mut())
+        && before["sizeInBytes"] == object["sizeInBytes"]
+        && let Some(content) = before.get("content").filter(|content| content.is_string())
+    {
+        object.insert("content".to_owned(), content.clone());
+    }
+    if resource == STATEMENTS {
+        let figure = |name: &str| value_decimal(&record[name]).unwrap_or(Decimal::ZERO);
+        let kept = extra.get_or_insert_with(|| Value::Object(Map::new()));
+        if let Some(kept) = kept.as_object_mut() {
+            for (name, archived) in [
+                (SYNCED_PURCHASE_TOTAL, "purchaseTotal"),
+                (SYNCED_AMOUNT_DUE, "amountDue"),
+            ] {
+                kept.insert(
+                    name.to_owned(),
+                    Value::Number(decimal_number(figure(archived))),
+                );
+            }
+        }
+    }
+    let text = |name: &str| body[name].as_str().map(str::to_owned).ok_or(Stop::Store);
+    let (created_at, updated_at) = (text("createdAt")?, text("updatedAt")?);
+    connection.execute(
+        "DELETE FROM native_offline_record
+         WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+        params![user, resource, id],
+    )?;
+    connection.execute(
+        "INSERT INTO native_offline_record(
+             rowid, public_id, user_id, resource, body_json, is_deleted, created_at, updated_at,
+             archive_extra_json, sync_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            previous.as_ref().map(|(rowid, _)| *rowid),
+            id,
+            user,
+            resource,
+            serde_json::to_string(&body).map_err(|_| Stop::Store)?,
+            body["isDeleted"].as_bool().unwrap_or(false),
+            created_at,
+            updated_at,
+            extra.as_ref().map(Value::to_string),
+            version,
+        ],
+    )?;
+    applied.note(
+        resource,
+        &id,
+        previous.as_ref().map(|(_, before)| before),
+        Some(&body),
+    );
+    Ok(())
+}
+
+/// Upserts the server's `rate` (the `position`th of its page) into the owner's exchange rates,
+/// by pair, date and source, as `record_manual_rate` stores one: a new rate is created at
+/// `timestamp`, a known one keeps its identity and times.
+fn upsert_rate(
+    connection: &Connection,
+    user: &str,
+    position: usize,
+    rate: &Rate,
+    timestamp: &str,
+) -> Result<(), Stop> {
+    let refused = |reason: &str| Stop::Refused(format!("Rate {position}: {reason}"));
+    let source = match rate.source.as_str() {
+        "published" => 1,
+        "manual" => 2,
+        _ => return Err(refused("its source is neither published nor manual.")),
+    };
+    if !currency_supported(&rate.base_currency)
+        || !currency_supported(&rate.quote_currency)
+        || rate.base_currency == rate.quote_currency
+    {
+        return Err(refused("its currencies are invalid or unsupported."));
+    }
+    if rate.rate_date.len() != 10 || NaiveDate::parse_from_str(&rate.rate_date, "%Y-%m-%d").is_err()
+    {
+        return Err(refused("its rateDate is not a date."));
+    }
+    let value = Decimal::from_str(rate.rate.trim())
+        .ok()
+        .filter(|value| *value > Decimal::ZERO)
+        .ok_or_else(|| refused("its rate is not a positive decimal."))?;
+    let key = json!({
+        "baseCurrencyCode": rate.base_currency,
+        "quoteCurrencyCode": rate.quote_currency,
+        "rate": decimal_number(value),
+        "rateDate": rate.rate_date,
+        "source": source,
+    });
+    let known = connection
+        .query_row(
+            "SELECT public_id, body_json FROM native_offline_record
+             WHERE user_id = ?1 AND resource = ?2
+               AND json_extract(body_json, '$.baseCurrencyCode') = ?3
+               AND json_extract(body_json, '$.quoteCurrencyCode') = ?4
+               AND json_extract(body_json, '$.rateDate') = ?5
+               AND json_extract(body_json, '$.source') = ?6
+             ORDER BY rowid LIMIT 1",
+            params![
+                user,
+                EXCHANGE_RATES,
+                rate.base_currency,
+                rate.quote_currency,
+                rate.rate_date,
+                source
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    match known {
+        Some((id, body)) => {
+            let mut body: Value = serde_json::from_str(&body).map_err(|_| Stop::Store)?;
+            let object = body.as_object_mut().ok_or(Stop::Store)?;
+            object.insert("rate".to_owned(), key["rate"].clone());
+            connection.execute(
+                "UPDATE native_offline_record SET body_json = ?1
+                 WHERE user_id = ?2 AND resource = ?3 AND public_id = ?4",
+                params![body.to_string(), user, EXCHANGE_RATES, id],
+            )?;
+        }
+        None => {
+            let id = Uuid::new_v4().to_string();
+            let mut body = key;
+            let object = body.as_object_mut().ok_or(Stop::Store)?;
+            object.insert("id".to_owned(), Value::String(id.clone()));
+            object.insert("createdAt".to_owned(), Value::from(timestamp));
+            object.insert("updatedAt".to_owned(), Value::from(timestamp));
+            object.insert("isDeleted".to_owned(), Value::Bool(false));
+            connection.execute(
+                "INSERT INTO native_offline_record(
+                     public_id, user_id, resource, body_json, is_deleted, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
+                params![id, user, EXCHANGE_RATES, body.to_string(), timestamp],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The owner's stored records, read for a derivation inside the applying transaction. A read
+/// that fails is remembered, so the derivation it fed is not written: see [`Self::finish`].
+struct StoredSource<'a> {
+    connection: &'a Connection,
+    user: &'a str,
+    failed: Cell<bool>,
+}
+
+impl<'a> StoredSource<'a> {
+    fn new(connection: &'a Connection, user: &'a str) -> Self {
+        Self {
+            connection,
+            user,
+            failed: Cell::new(false),
+        }
+    }
+
+    fn read<T>(&self, read: rusqlite::Result<Option<T>>) -> Option<T> {
+        read.unwrap_or_else(|_| {
+            self.failed.set(true);
+            None
+        })
+    }
+
+    /// The id of the owner's first record of `resource` whose body's `field` is `value`.
+    fn named_by(&self, resource: &str, fields: &[&str], value: &str) -> Option<Value> {
+        let condition = fields
+            .iter()
+            .map(|field| format!("json_extract(body_json, '$.{field}') = ?3"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        self.read(
+            self.connection
+                .query_row(
+                    &format!(
+                        "SELECT public_id FROM native_offline_record
+                         WHERE user_id = ?1 AND resource = ?2 AND ({condition})
+                         ORDER BY rowid LIMIT 1"
+                    ),
+                    params![self.user, resource, value],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional(),
+        )
+        .map(Value::String)
+    }
+
+    fn finish(self) -> Result<(), StoreError> {
+        if self.failed.get() {
+            Err(StoreError)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl DeriveSource for StoredSource<'_> {
+    fn record(&self, resource: &str, id: &str) -> Option<Value> {
+        self.read(
+            stored_body(self.connection, self.user, resource, id)
+                .map(|stored| stored.and_then(|body| serde_json::from_str(&body).ok())),
+        )
+    }
+
+    fn transfer_of_leg(&self, transaction: &str) -> Option<Value> {
+        self.named_by(TRANSFERS, &LEG_SIDES, transaction)
+    }
+
+    fn statement_settled_by(&self, transaction: &str) -> Option<Value> {
+        self.named_by(STATEMENTS, &["settlementTransactionId"], transaction)
+    }
+}
+
+fn stored_body(
+    connection: &Connection,
+    user: &str,
+    resource: &str,
+    id: &str,
+) -> rusqlite::Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT body_json FROM native_offline_record
+             WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+            params![user, resource, id],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+/// A stored record's body and kept-aside fields.
+type Stored = (Map<String, Value>, Option<Value>);
+
+/// The owner's record `id` of `resource` as stored: its body and kept-aside fields.
+fn stored(
+    connection: &Connection,
+    user: &str,
+    resource: &str,
+    id: &str,
+) -> Result<Option<Stored>, StoreError> {
+    connection
+        .query_row(
+            "SELECT body_json, archive_extra_json FROM native_offline_record
+             WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+            params![user, resource, id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(|_| StoreError)?
+        .map(|(body, extra)| {
+            let body = serde_json::from_str::<Map<String, Value>>(&body).map_err(|_| StoreError)?;
+            let extra = extra
+                .map(|extra| serde_json::from_str::<Value>(&extra))
+                .transpose()
+                .map_err(|_| StoreError)?;
+            Ok((body, extra))
+        })
+        .transpose()
+}
+
+/// Rewrites the body of the owner's record `id` of `resource`, nothing else: its times, its
+/// deleted state and its kept-aside fields stay.
+fn store_body(
+    connection: &Connection,
+    user: &str,
+    resource: &str,
+    id: &str,
+    body: &Map<String, Value>,
+) -> Result<(), StoreError> {
+    let json = serde_json::to_string(body).map_err(|_| StoreError)?;
+    connection
+        .execute(
+            "UPDATE native_offline_record SET body_json = ?1
+             WHERE user_id = ?2 AND resource = ?3 AND public_id = ?4",
+            params![json, user, resource, id],
+        )
+        .map_err(|_| StoreError)?;
+    Ok(())
+}
+
+/// What the archive import derives, derived again from the stored records for what `applied`
+/// changed: the figures of the transfers it upserted or whose legs it changed, then the leg
+/// markers of the transactions it upserted and of the legs its transfers name. A feed is ordered
+/// by sequence, not by dependency, so a leg may come before its transfer, or after.
+fn derive_applied(
+    connection: &Connection,
+    user: &str,
+    applied: &Applied,
+) -> Result<(), StoreError> {
+    let source = StoredSource::new(connection, user);
+    let mut transfers = applied.transfers.clone();
+    for transaction in &applied.transactions {
+        let mut statement = connection
+            .prepare(
+                "SELECT public_id FROM native_offline_record
+                 WHERE user_id = ?1 AND resource = ?2
+                   AND (json_extract(body_json, '$.outboundTransactionId') = ?3
+                        OR json_extract(body_json, '$.inboundTransactionId') = ?3)",
+            )
+            .map_err(|_| StoreError)?;
+        let naming = statement
+            .query_map(params![user, TRANSFERS, transaction], |row| row.get(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<String>>>)
+            .map_err(|_| StoreError)?;
+        transfers.extend(naming);
+    }
+    for id in &transfers {
+        if let Some((mut body, extra)) = stored(connection, user, TRANSFERS, id)? {
+            archive_import::derive_transfer(&mut body, extra.as_ref(), &source);
+            store_body(connection, user, TRANSFERS, id, &body)?;
+        }
+    }
+    for id in applied.transactions.union(&applied.legs) {
+        if let Some((mut body, _)) = stored(connection, user, TRANSACTIONS, id)? {
+            archive_import::derive_leg(&mut body, &source);
+            store_body(connection, user, TRANSACTIONS, id, &body)?;
+        }
+    }
+    source.finish()
+}
+
+/// Sets the offsets of each of `statements` still stored with the server's totals (its
+/// `syncedPurchaseTotal` and `syncedAmountDue`), so the statement serves those totals over the
+/// charges the copy holds now: the offsets are its kept-aside fields, its body and `updatedAt`
+/// stay. A statement this device created has no server totals and is left alone.
+fn recompute_statements<'a>(
+    connection: &Connection,
+    user: &str,
+    statements: impl IntoIterator<Item = &'a String>,
+) -> Result<(), StoreError> {
+    for id in statements {
+        let Some((body, Some(Value::Object(mut extra)))) =
+            stored(connection, user, STATEMENTS, id)?
+        else {
+            continue;
+        };
+        let (Some(purchases), Some(due)) = (
+            extra.get(SYNCED_PURCHASE_TOTAL).cloned(),
+            extra.get(SYNCED_AMOUNT_DUE).cloned(),
+        ) else {
+            continue;
+        };
+        let mut figures = body;
+        figures.insert("purchaseTotal".to_owned(), purchases);
+        figures.insert("amountDue".to_owned(), due);
+        let charges = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT body_json FROM native_offline_record
+                     WHERE user_id = ?1 AND resource = ?2 AND is_deleted = 0
+                       AND json_extract(body_json, '$.statementId') = ?3",
+                )
+                .map_err(|_| StoreError)?;
+            statement
+                .query_map(params![user, TRANSACTIONS, id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                .map_err(|_| StoreError)?
+                .iter()
+                .map(|body| serde_json::from_str::<Value>(body).map_err(|_| StoreError))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (name, offset) in archive_import::statement_offsets(&Value::Object(figures), &charges) {
+            if offset.is_zero() {
+                extra.remove(name);
+            } else {
+                extra.insert(name.to_owned(), Value::Number(decimal_number(offset)));
+            }
+        }
+        connection
+            .execute(
+                "UPDATE native_offline_record SET archive_extra_json = ?1
+                 WHERE user_id = ?2 AND resource = ?3 AND public_id = ?4",
+                params![Value::Object(extra).to_string(), user, STATEMENTS, id],
+            )
+            .map_err(|_| StoreError)?;
+    }
+    Ok(())
+}
+
+/// Applies `records`, read from the server by id, verbatim in `connection`'s transaction, for
+/// the copy of `user`: each record is stored at its own version (a purge without a resource
+/// removes that id in whatever resource), what derives from them is derived again, the
+/// statements they touched are recomputed at once, and their ids leave the ids to refresh. The
+/// outbox is not consulted: `records` and a settlement check it, each its own way. Answers
+/// [`ApplyOutcome::Applied`] or [`ApplyOutcome::Refused`], after which the caller must not commit.
+pub(crate) fn apply_records_on(
+    connection: &Connection,
+    user: &str,
+    records: &[Change],
+) -> Result<ApplyOutcome, StoreError> {
+    let applied = match apply_rows(connection, user, records, true) {
+        Ok(applied) => applied,
+        Err(Stop::Refused(reason)) => return Ok(ApplyOutcome::Refused(reason)),
+        Err(Stop::Store) => return Err(StoreError),
+    };
+    derive_applied(connection, user, &applied)?;
+    recompute_statements(connection, user, &applied.statements)?;
+    for id in &applied.ids {
+        connection
+            .execute(
+                "DELETE FROM native_replica_refresh WHERE record_id = ?1",
+                [id],
+            )
+            .map_err(|_| StoreError)?;
+    }
+    Ok(ApplyOutcome::Applied)
+}
+
+impl NativeStore {
+    /// Applies a page of the server's feed to the ready copy, in one transaction, all or
+    /// nothing: refused while any write waits for the server. Each change is stored verbatim at
+    /// its version and the rates are upserted; what derives from the changed records is derived
+    /// again; the statements they touched wait in `native_replica_dirty_statement` until the
+    /// catch-up's last page (`hasMore: false`) recomputes them; and the page's cursor is stored.
+    pub(crate) fn apply_changes(&self, page: &FeedPage) -> Result<ApplyOutcome, StoreError> {
+        let timestamp = crate::wire_timestamp(chrono::Utc::now());
+        let mut connection = self.open()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| StoreError)?;
+        let applied = (|| {
+            let user = ready_owner(&transaction)?.ok_or(Stop::Store)?;
+            if count(&transaction, "SELECT COUNT(*) FROM native_replica_outbox")? > 0 {
+                return Ok(ApplyOutcome::OutboxNotEmpty);
+            }
+            let applied = apply_rows(&transaction, &user, &page.changes, false)?;
+            for (index, rate) in page.rates.iter().enumerate() {
+                upsert_rate(&transaction, &user, index + 1, rate, &timestamp)?;
+            }
+            derive_applied(&transaction, &user, &applied)?;
+            for statement in &applied.statements {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO native_replica_dirty_statement(statement_id)
+                     VALUES (?1)",
+                    [statement],
+                )?;
+            }
+            transaction.execute(
+                "UPDATE native_replica SET cursor = ?1 WHERE singleton = 1",
+                [&page.cursor],
+            )?;
+            if !page.has_more {
+                let dirty = {
+                    let mut statement = transaction
+                        .prepare("SELECT statement_id FROM native_replica_dirty_statement")?;
+                    statement
+                        .query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                recompute_statements(&transaction, &user, &dirty)?;
+                transaction.execute("DELETE FROM native_replica_dirty_statement", [])?;
+            }
+            Ok(ApplyOutcome::Applied)
+        })();
+        settled(transaction, applied)
+    }
+
+    /// Applies records the app read from the server by id to the ready copy, in one transaction,
+    /// all or nothing: refused when a waiting write names one of their ids, its own edit not
+    /// sent yet. See [`apply_records_on`]; the cursor is untouched.
+    pub(crate) fn apply_records(&self, records: &[Change]) -> Result<ApplyOutcome, StoreError> {
+        let mut connection = self.open()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| StoreError)?;
+        let applied = (|| {
+            let user = ready_owner(&transaction)?.ok_or(Stop::Store)?;
+            let ids: BTreeSet<Uuid> = records
+                .iter()
+                .filter_map(|record| Uuid::parse_str(&record.id).ok())
+                .collect();
+            for entry in outbox_on(&transaction, None)? {
+                if entry_names_any(&entry, &ids)? {
+                    return Ok(ApplyOutcome::OutboxNotEmpty);
+                }
+            }
+            Ok(apply_records_on(&transaction, &user, records)?)
+        })();
+        settled(transaction, applied)
+    }
+}
+
 /// See [`NativeStore::discard_replica_start`]: the rows a start, and a restore that did not
 /// roll back, wrote for `user`, children first.
 fn discard_start_on(connection: &Connection, user: &str) -> rusqlite::Result<()> {
@@ -469,7 +1250,7 @@ mod tests {
     }
 
     fn names(entry: &OutboxEntry) -> bool {
-        entry_names_any(entry, &BTreeSet::from([Uuid::parse_str(NAMED).unwrap()]))
+        entry_names_any(entry, &BTreeSet::from([Uuid::parse_str(NAMED).unwrap()])).unwrap()
     }
 
     #[test]
@@ -493,6 +1274,19 @@ mod tests {
             assert!(names(named), "{:?}", named.route);
         }
         assert!(!names(&entry()));
+    }
+
+    #[test]
+    fn given_an_entry_whose_ids_are_malformed_json_then_asking_what_it_names_is_a_store_error() {
+        let ids = BTreeSet::from([Uuid::parse_str(NAMED).unwrap()]);
+        let mut assigned = entry();
+        assigned.assigned_ids_json = "{not json".to_owned();
+        let mut touched = entry();
+        touched.touched_json = json!({"id": NAMED}).to_string();
+
+        for malformed in [assigned, touched] {
+            assert!(entry_names_any(&malformed, &ids).is_err(), "{malformed:?}");
+        }
     }
 
     #[test]
