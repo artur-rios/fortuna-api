@@ -144,7 +144,7 @@ pub(crate) struct PersonalDataSnapshot {
     pub(crate) local_account: Option<Value>,
     pub(crate) records: BTreeMap<String, Vec<StoredRecord>>,
     pub(crate) audit_entries: Vec<Value>,
-    pub(crate) import_jobs: Vec<Value>,
+    pub(crate) import_jobs: Vec<StoredRecord>,
     pub(crate) export_history: Vec<Value>,
 }
 
@@ -179,7 +179,9 @@ pub(crate) fn build(
             "import-jobs" => snapshot
                 .import_jobs
                 .iter()
-                .map(|job| archive_format::to_archive_record("import-jobs", job, None))
+                .map(|job| {
+                    archive_format::to_archive_record("import-jobs", &job.body, job.extra.as_ref())
+                })
                 .collect::<Result<_, _>>()?,
             "audit-entries" => snapshot.audit_entries.iter().map(audit_record).collect(),
             "export-history" => snapshot
@@ -366,10 +368,10 @@ fn derive(snapshot: &mut PersonalDataSnapshot) -> HashMap<String, Vec<u8>> {
         }
     }
     for job in &mut snapshot.import_jobs {
-        let id = job["id"].as_str().unwrap_or_default().to_lowercase();
+        let id = job.body["id"].as_str().unwrap_or_default().to_lowercase();
         let count = |outcome: i64| counts.get(&(id.clone(), outcome)).copied().unwrap_or(0);
         let (imported, duplicate, rejected) = (count(1), count(2), count(3));
-        if let Some(object) = job.as_object_mut() {
+        if let Some(object) = job.body.as_object_mut() {
             object.insert("importedCount".to_owned(), Value::from(imported));
             object.insert("duplicateCount".to_owned(), Value::from(duplicate));
             object.insert("rejectedCount".to_owned(), Value::from(rejected));
@@ -526,6 +528,7 @@ mod tests {
     use zip::ZipArchive;
 
     use super::safe_file_name;
+    use crate::archive_format;
     use crate::persistence::NativeStore;
 
     /// The committed archive the seeded core writes (`FORTUNA_WRITE_ARCHIVE_FIXTURES=1` writes it
@@ -604,7 +607,8 @@ mod tests {
     /// The core's records as its operations store them, with fixed identifiers and times. It
     /// holds what the API fixture covers wherever the core can: a soft-deleted transaction, a
     /// live transaction whose category is soft-deleted, two attachments named `receipt.pdf`,
-    /// installment plans, transfers, recurring rules, a restored cascade over a transfer and
+    /// installment plans, transfers (one from an account to an investment, restored with its
+    /// movement kept aside), recurring rules, a restored cascade over a transfer and
     /// its legs, a cascade the core made itself, an attachment restored without its file, and
     /// at least two records of every part the core serves.
     fn records() -> Vec<Seed> {
@@ -905,6 +909,18 @@ mod tests {
                         "isPossibleDuplicate": true, "isManuallyCorrected": true}),
                 ),
             ),
+            // The outbound leg of an account-to-investment transfer, restored: the movement it
+            // funded is the transfer's kept-aside inbound side.
+            restored(
+                "transactions",
+                transaction(
+                    15,
+                    json!({"amount": 1000, "categoryId": id(2, 4), "occurredOn": "2026-08-01",
+                        "isTransfer": true, "transferId": id(12, 3),
+                        "createdAt": at(8, 1), "updatedAt": at(8, 1)}),
+                ),
+                json!({"deletionCascadeId": null}),
+            ),
             seed(
                 "transfers",
                 json!({"id": id(12, 1), "outboundTransactionId": id(11, 5),
@@ -921,6 +937,13 @@ mod tests {
                     "inboundTransactionId": id(11, 8), "appliedRate": null, "rateDate": null,
                     "isDeleted": true, "createdAt": at(8, 30), "updatedAt": at(9, 2)}),
                 json!({"deletionCascadeId": cascade, "inboundInvestmentMovementId": null}),
+            ),
+            restored(
+                "transfers",
+                json!({"id": id(12, 3), "outboundTransactionId": id(11, 15),
+                    "inboundTransactionId": null, "appliedRate": null, "rateDate": null,
+                    "isDeleted": false, "createdAt": at(8, 1), "updatedAt": at(8, 1)}),
+                json!({"deletionCascadeId": null, "inboundInvestmentMovementId": id(9, 1)}),
             ),
             seed(
                 "budgets",
@@ -1033,26 +1056,7 @@ mod tests {
                 params![id(21, 1), owner, at(6, 12)],
             )
             .unwrap();
-        for record in records() {
-            connection
-                .execute(
-                    "INSERT INTO native_offline_record(
-                         public_id, user_id, resource, body_json, is_deleted, created_at, updated_at,
-                         archive_extra_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![
-                        record.body["id"].as_str().unwrap(),
-                        owner,
-                        record.resource,
-                        record.body.to_string(),
-                        record.body["isDeleted"].as_bool().unwrap(),
-                        record.body["createdAt"].as_str().unwrap(),
-                        record.body["updatedAt"].as_str().unwrap(),
-                        record.extra.map(|extra| extra.to_string()),
-                    ],
-                )
-                .unwrap();
-        }
+        insert_seeds(&connection, &owner, records());
         let jobs = [
             (
                 id(18, 1),
@@ -1138,6 +1142,277 @@ mod tests {
         drop(store);
         remove_database(&path);
         content
+    }
+
+    /// Stores `seeds` as the owner's records, through the test's own connection.
+    fn insert_seeds(connection: &Connection, owner: &str, seeds: Vec<Seed>) {
+        for record in seeds {
+            connection
+                .execute(
+                    "INSERT INTO native_offline_record(
+                         public_id, user_id, resource, body_json, is_deleted, created_at, updated_at,
+                         archive_extra_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        record.body["id"].as_str().unwrap(),
+                        owner,
+                        record.resource,
+                        record.body.to_string(),
+                        record.body["isDeleted"].as_bool().unwrap(),
+                        record.body["createdAt"].as_str().unwrap(),
+                        record.body["updatedAt"].as_str().unwrap(),
+                        record.extra.map(|extra| extra.to_string()),
+                    ],
+                )
+                .unwrap();
+        }
+    }
+
+    /// A store holding the owner's profile, `seeds` and a queued export job: the store, the
+    /// owner and the job.
+    fn small_store(seeds: Vec<Seed>) -> (PathBuf, NativeStore, Uuid, Uuid) {
+        let path = temp_database();
+        let store = NativeStore::initialize(path.clone()).unwrap();
+        let owner = id(1, 1);
+        let export = id(24, 1);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO native_user_profile(public_id, display_name, display_currency, created_at, updated_at)
+                 VALUES (?1, 'Owner', 'BRL', ?2, ?2)",
+                params![owner, at(6, 12)],
+            )
+            .unwrap();
+        insert_seeds(&connection, &owner, seeds);
+        connection
+            .execute(
+                "INSERT INTO native_operation_job(public_id, user_id, kind, status, progress,
+                     request_json, created_at, updated_at)
+                 VALUES (?1, ?2, '/api/me/data-export', 1, 0, ?3, ?4, ?4)",
+                params![
+                    export,
+                    owner,
+                    json!({"expiresAt": EXPIRES_AT}).to_string(),
+                    at(9, 10)
+                ],
+            )
+            .unwrap();
+        let owner = Uuid::parse_str(&owner).unwrap();
+        let export = Uuid::parse_str(&export).unwrap();
+        (path, store, owner, export)
+    }
+
+    /// The archive `export` of `owner`, unpacked.
+    fn archive_of(store: &NativeStore, owner: Uuid, export: Uuid) -> BTreeMap<String, Vec<u8>> {
+        store
+            .generate_personal_archive(owner, export, GENERATED_AT, EXPIRES_AT)
+            .unwrap();
+        let state = store.get_personal_archive(owner, export).unwrap().unwrap();
+        assert_eq!(3, state.status, "{:?}", state.failure_reason);
+        entries(&state.content.unwrap())
+    }
+
+    /// The record `publicId` of the archive's `part`.
+    fn record_in(archive: &BTreeMap<String, Vec<u8>>, part: &str, public_id: &str) -> Value {
+        json_of(archive, &format!("data/{part}.json"))["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["publicId"] == public_id)
+            .unwrap_or_else(|| panic!("{part} has no {public_id}"))
+            .clone()
+    }
+
+    fn named(n: u32, name: &str, deleted: bool) -> Value {
+        json!({"id": id(2, n), "name": name, "parentId": null, "isDeleted": deleted,
+            "createdAt": at(6, 12), "updatedAt": at(8, 17)})
+    }
+
+    #[test]
+    fn given_restored_record_with_a_cascade_when_the_core_deletes_it_again_then_it_carries_its_own_id()
+     {
+        let cascade = id(90, 7);
+        let kept = |name: &str| json!({"deletionCascadeId": cascade, "normalizedName": name});
+        let (path, store, owner, export) = small_store(vec![
+            restored("categories", named(1, "Groceries", true), kept("GROCERIES")),
+            restored("categories", named(2, "Fuel", true), kept("FUEL")),
+        ]);
+        let first = Uuid::parse_str(&id(2, 1)).unwrap();
+        let extra_of = |n: u32| -> Value {
+            let connection = Connection::open(&path).unwrap();
+            let json: String = connection
+                .query_row(
+                    "SELECT archive_extra_json FROM native_offline_record WHERE public_id = ?1",
+                    [id(2, n)],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&json).unwrap()
+        };
+
+        // Restored, then deleted again: through the lifecycle routes' store call...
+        store
+            .set_deleted(owner, "categories", first, false, false, &at(9, 3))
+            .unwrap();
+        assert_eq!(json!({"normalizedName": "GROCERIES"}), extra_of(1));
+        store
+            .set_deleted(owner, "categories", first, true, false, &at(9, 4))
+            .unwrap();
+        // ...and through a rewrite, as a cascade deletes the records it reaches.
+        for deleted in [false, true] {
+            store
+                .write(owner, &at(9, 4), |records| {
+                    records.rewrite("categories", &named(2, "Fuel", deleted))
+                })
+                .unwrap();
+        }
+        assert_eq!(json!({"normalizedName": "FUEL"}), extra_of(2));
+
+        let archive = archive_of(&store, owner, export);
+        for n in [1, 2] {
+            let record = record_in(&archive, "categories", &id(2, n));
+            assert_eq!(true, record["isDeleted"]);
+            assert_eq!(id(2, n), record["deletionCascadeId"], "{record}");
+        }
+        drop(store);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_record_with_a_bad_value_when_archived_then_the_job_fails_naming_record_and_field() {
+        let mut tag = json!({"id": id(3, 1), "name": "Food", "isDeleted": false,
+            "createdAt": at(6, 12), "updatedAt": at(6, 12)});
+        tag["name"] = json!({"secret": "correct-horse-battery-staple"});
+        let (path, store, owner, export) = small_store(vec![seed("tags", tag)]);
+
+        store
+            .generate_personal_archive(owner, export, GENERATED_AT, EXPIRES_AT)
+            .unwrap();
+
+        let state = store.get_personal_archive(owner, export).unwrap().unwrap();
+        assert_eq!(4, state.status);
+        assert_eq!(None, state.content);
+        let reason = state.failure_reason.unwrap();
+        assert!(reason.contains("tags"), "{reason}");
+        assert!(reason.contains(&id(3, 1)), "{reason}");
+        assert!(reason.contains("name"), "{reason}");
+        assert!(!reason.contains("correct-horse"), "{reason}");
+        drop(store);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_restored_statement_with_totals_when_charges_change_then_archive_derives_them() {
+        let statement = json!({"id": id(7, 1), "creditCardId": id(6, 1),
+            "periodStart": "2026-08-11", "periodEnd": "2026-09-10", "closingDate": "2026-09-10",
+            "dueDate": "2026-09-20", "previousBalance": 10, "paymentsReceived": 0,
+            "foreignTaxTotal": 0, "otherEntries": 0, "status": 1,
+            "settlementTransactionId": null, "isDeleted": false,
+            "createdAt": at(8, 11), "updatedAt": at(8, 11)});
+        let charge = |n: u32, amount: u32, deleted: bool| {
+            json!({"id": id(11, n), "financialAccountId": null, "creditCardId": id(6, 1),
+                "categoryId": id(2, 1), "direction": 1, "description": null,
+                "counterparty": null, "counterpartyId": null, "tags": [], "sourceType": 1,
+                "amount": amount, "currencyCode": "BRL", "occurredOn": "2026-08-20",
+                "statementId": id(7, 1), "isDeleted": deleted,
+                "createdAt": at(8, 20), "updatedAt": at(8, 20)})
+        };
+        let (path, store, owner, export) = small_store(vec![
+            restored(
+                "statements",
+                statement,
+                json!({"deletionCascadeId": null, "purchaseTotal": "999", "amountDue": "1009"}),
+            ),
+            seed("transactions", charge(1, 100, false)),
+            seed("transactions", charge(2, 50, true)),
+        ]);
+
+        let archive = archive_of(&store, owner, export);
+
+        let record = record_in(&archive, "credit-card-statements", &id(7, 1));
+        assert_eq!("100", record["purchaseTotal"], "{record}");
+        assert_eq!("110", record["amountDue"], "{record}");
+        drop(store);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_restored_import_job_when_archived_then_kept_aside_fields_are_written_back() {
+        let (path, store, owner, export) = small_store(vec![]);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO native_operation_job(public_id, user_id, kind, status, progress,
+                     request_json, created_at, updated_at, archive_extra_json)
+                 VALUES (?1, ?2, '/api/imports/pluggy', 3, 100, '{}', ?3, ?3, ?4)",
+                params![
+                    id(18, 1),
+                    owner.to_string(),
+                    at(7, 27),
+                    json!({"connectionId": null, "importedCount": 7, "duplicateCount": 1,
+                        "rejectedCount": 2, "sourceType": "Pluggy"})
+                    .to_string()
+                ],
+            )
+            .unwrap();
+        drop(connection);
+
+        let archive = archive_of(&store, owner, export);
+
+        let job = record_in(&archive, "import-jobs", &id(18, 1));
+        assert_eq!(7, job["importedCount"], "{job}");
+        assert_eq!(1, job["duplicateCount"], "{job}");
+        assert_eq!(2, job["rejectedCount"], "{job}");
+        assert_eq!("Pluggy", job["sourceType"], "{job}");
+        drop(store);
+        remove_database(&path);
+    }
+
+    /// Task 6 compares an archive the API wrote with the core's archive of its restore. The core
+    /// derives statement totals from the charges, so they must agree with the API's stored ones
+    /// for the API's fixture.
+    #[test]
+    fn given_api_fixture_when_statement_totals_derived_from_charges_then_they_equal_its_own() {
+        let api = entries(&std::fs::read(API_FIXTURE).unwrap());
+        let records = |part: &str| -> Vec<Value> {
+            json_of(&api, &format!("data/{part}.json"))["records"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let charges: Vec<Value> = records("transactions")
+            .iter()
+            .map(|record| {
+                archive_format::from_archive_record("transactions", record)
+                    .unwrap()
+                    .1
+            })
+            .filter(|body| body["isDeleted"] == false)
+            .collect();
+        let statements = records("credit-card-statements");
+        assert!(!statements.is_empty());
+        for statement in statements {
+            let id = statement["publicId"].as_str().unwrap();
+            let own: Vec<Value> = charges
+                .iter()
+                .filter(|charge| charge["statementId"] == id)
+                .cloned()
+                .collect();
+            let number = |name: &str| {
+                statement[name]
+                    .as_str()
+                    .unwrap()
+                    .parse::<rust_decimal::Decimal>()
+                    .unwrap()
+            };
+            let purchases = crate::statement::purchase_total(&own);
+            let due = number("previousBalance") - number("paymentsReceived")
+                + purchases
+                + number("foreignTaxTotal")
+                + number("otherEntries");
+            assert_eq!(number("purchaseTotal"), purchases, "{statement}");
+            assert_eq!(number("amountDue"), due, "{statement}");
+        }
     }
 
     fn entries(content: &[u8]) -> BTreeMap<String, Vec<u8>> {
@@ -1320,6 +1595,9 @@ mod tests {
         for record in deleted {
             assert!(record["deletionCascadeId"].is_string(), "{record}");
         }
+        let to_investment = record_in(&archive, "transfers", &id(12, 3));
+        assert_eq!(id(9, 1), to_investment["inboundInvestmentMovementId"]);
+        assert_eq!(Value::Null, to_investment["inboundTransactionId"]);
         let text = archive
             .values()
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned())

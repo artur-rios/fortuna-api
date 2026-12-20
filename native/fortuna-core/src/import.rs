@@ -846,7 +846,9 @@ fn apply_invoice(
     let number = |value: Decimal| Value::Number(decimal_number(value));
     if !late {
         // `CreditCardStatement.TryApplyImportedSummary`.
-        let currency = card["currencyCode"].as_str().unwrap_or("BRL");
+        let currency = card["currencyCode"]
+            .as_str()
+            .unwrap_or(crate::operation::DEFAULT_CURRENCY);
         let minor_unit = Decimal::new(1, currency_minor_units(currency));
         let calculated = invoice.previous_balance - invoice.payments_received
             + invoice.purchase_total

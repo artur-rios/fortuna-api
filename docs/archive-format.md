@@ -48,7 +48,11 @@ Never restored, but written (the core writes every part, empty when it holds non
   refuses the restore. The API's `currencyId`/`displayCurrencyId` never appear.
 - **Money and rates** are invariant decimal strings (`"42.1"`, `"5000.0"`, `"0.0001"`); the
   trailing zeros carry no meaning and a reader accepts any form of the same number. The core
-  stores JSON numbers and writes them as strings. Never a float.
+  stores JSON numbers and writes them as strings. Never a float. The API stores amounts at 4
+  decimal places and rates (`appliedRate`) at 8 (`numeric(19,4)`, `numeric(19,8)`), and its
+  restore refuses finer values. Some core fields do not bound their scale, so a value finer
+  than the API's scale is rounded half away from zero when the core writes it (amounts to 4
+  places, rates to 8). A core→archive→core round trip therefore changes such a value.
 - **Dates** are `yyyy-MM-dd`; **instants** are ISO 8601 with an offset (`+00:00` or `Z`) and
   compare as instants. The restore writes `createdAt` and `updatedAt` as given and does not
   stamp the records, so a round trip keeps them.
@@ -90,9 +94,13 @@ Never restored, but written (the core writes every part, empty when it holds non
   table; its output schema is `docs/openapi/fortuna.json`, its stored shape is built in
   `native/fortuna-core/src`). A restore writes that field from the archive field.
 - ***kept aside*** is an archive field the core has no field of its own for, or computes. The
-  core stores the archive's value in `archive_extra_json` and writes it back verbatim; it
-  computes the field only for records it created itself. The API restorer reads such a field
-  only where a note says so.
+  core stores the archive's value in `archive_extra_json` (a column of the record, or of the
+  import job's `native_operation_job` row) and writes it back verbatim; it computes the field
+  only for records it created itself. The API restorer reads such a field only where a note
+  says so.
+- ***derived*** is an archive field the core computes from other records each time it writes
+  the archive, restored records included, as the API refreshes it. A restore checks it and does
+  not store it.
 - ***owner, not restored*** is a field that names the owner or the account (`userId`, and the
   profile's `publicId`, `email`, `externalSubject`, `createdAt`, `updatedAt`, `isDeleted`,
   `deletionCascadeId`). A restore ignores the archive's value, and the core writes its own,
@@ -113,7 +121,7 @@ Never restored, but written (the core writes every part, empty when it holds non
 | `publicId` | `id` | identity kept |
 | `createdAt`, `updatedAt` | same | written as given |
 | `isDeleted` | `isDeleted` | written as given |
-| `deletionCascadeId` | *kept aside* | preserved exactly by both sides: the API restorer writes it as given; the core keeps it in `archive_extra_json` and writes it back. A record the core soft-deleted itself gets a non-null id (its own id, a cascade of one), so `isDeleted: true` never carries `null` |
+| `deletionCascadeId` | *kept aside* | preserved exactly by both sides: the API restorer writes it as given; the core keeps it in `archive_extra_json` and writes it back. Once the core restores the record or deletes it again, it drops the kept value: the deletion is then its own. A record the core soft-deleted itself gets a non-null id (its own id, a cascade of one), so `isDeleted: true` never carries `null` |
 | `userId` | *owner, not restored* | the owner: restore ignores the archive's value and attaches every record to the restoring user; the core writes its own user id, never the archive's |
 | `normalizedName`, `normalizedInstrument` | *kept aside* | the name upper-cased for uniqueness checks (API: `ToUpperInvariant`; core: trimmed, upper-cased); the core stores the archive's value, computing it only for records it created |
 
@@ -190,7 +198,7 @@ Core resource: statements (child of credit-cards).
 
 | Archive field | Type | Core field | Notes |
 |---|---|---|---|
-| `amountDue` | decimal string | *kept aside* | as `purchaseTotal` (computed as `previousBalance - paymentsReceived + purchaseTotal + foreignTaxTotal + otherEntries` for statements the core created) |
+| `amountDue` | decimal string | *derived* | `previousBalance - paymentsReceived + purchaseTotal + foreignTaxTotal + otherEntries`, computed by the core for every statement, restored ones included |
 | `closingDate` | date | `closingDate` |  |
 | `createdAt` | date-time | `createdAt` | written as given; restore does not stamp it |
 | `creditCardId` | uuid | `creditCardId` |  |
@@ -204,7 +212,7 @@ Core resource: statements (child of credit-cards).
 | `periodStart` | date | `periodStart` |  |
 | `previousBalance` | decimal string | `previousBalance` |  |
 | `publicId` | uuid | `id` | identity kept: restore stores the archive id as the record id |
-| `purchaseTotal` | decimal string | *kept aside* | the core stores the archive's value and writes it back; it computes it (from the charges with this `statementId`) only for statements it created |
+| `purchaseTotal` | decimal string | *derived* | the live charges with this `statementId`, expenses less earnings, computed by the core for every statement, restored ones included, as the API refreshes it |
 | `settlementTransactionId` | uuid, nullable | `settlementTransactionId` |  |
 | `status` | enum name | `status` | enum, see Encodings |
 | `updatedAt` | date-time | `updatedAt` | written as given; restore does not stamp it (soft-deleted records keep their `updatedAt`) |
@@ -573,9 +581,14 @@ Core fields not in the archive (*derived, not archived*):
    mark. The legs are archived as ordinary transactions in `transactions`.
 5. **Counterparty names.** A transaction or rule is archived with `counterpartyId` only; the name
    is derived from the counterparty record, never archived and never restored.
-6. **Totals and counts** (`purchaseTotal`, `amountDue` of a statement, the counts of an import
-   job) are *kept aside*: the core stores and writes back the archive's values, and computes them
-   only for records it created. The API restorer writes the archive's values too.
+6. **Totals and counts.** A statement's `purchaseTotal` and `amountDue` are *derived*: the core
+   computes them from the statement's live charges every time it writes the archive, for
+   restored statements too, so a restored open statement that gains charges in the core never
+   carries frozen totals. An archive whose totals agree with its charges (any archive the API
+   wrote from consistent data) round-trips unchanged; one whose totals disagree is corrected on
+   the core's next export. The counts of an import job are *kept aside*: the core stores and
+   writes back the archive's values, and counts the job's records only for jobs it created. The
+   API restorer writes the archive's values for both.
 7. **Never re-run.** An import job in an archive (`Pending`, `Running`, `Pluggy`, `Manual`
    included) is restored as a record and never executed again.
 8. **Missing attachments.** An attachment listed in `missingAttachments` restores without a

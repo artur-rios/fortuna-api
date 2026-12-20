@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -816,8 +816,15 @@ impl NativeStore {
         })?;
 
         let snapshot = self.personal_data_snapshot(user_id)?;
-        let content =
-            personal_archive::build(snapshot, generated_at, expires_at).map_err(|_| StoreError)?;
+        let content = match personal_archive::build(snapshot, generated_at, expires_at) {
+            Ok(content) => content,
+            // A record the archive cannot hold fails the job with a reason that names its part,
+            // id and field (never its values), so the owner can find and fix it.
+            Err(error) => {
+                let reason = format!("{ARCHIVE_FAILED} {error}.");
+                return self.record_personal_archive_failure(user_id, id, generated_at, &reason);
+            }
+        };
         let mut connection = self.open()?;
         let transaction = connection.transaction().map_err(|_| StoreError)?;
         transaction
@@ -844,14 +851,22 @@ impl NativeStore {
         id: Uuid,
         timestamp: &str,
     ) -> Result<(), StoreError> {
+        self.record_personal_archive_failure(user_id, id, timestamp, ARCHIVE_FAILED)
+    }
+
+    fn record_personal_archive_failure(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+        timestamp: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
         self.with_connection(|connection| {
             connection.execute(
                 "UPDATE native_operation_job
-                     SET status = 4, progress = 100,
-                         failure_reason = 'The personal data archive could not be generated.',
-                         updated_at = ?1
-                     WHERE user_id = ?2 AND public_id = ?3 AND kind = '/api/me/data-export'",
-                params![timestamp, user_id.to_string(), id.to_string()],
+                     SET status = 4, progress = 100, failure_reason = ?1, updated_at = ?2
+                     WHERE user_id = ?3 AND public_id = ?4 AND kind = '/api/me/data-export'",
+                params![reason, timestamp, user_id.to_string(), id.to_string()],
             )?;
             Ok(())
         })
@@ -960,6 +975,24 @@ impl NativeStore {
 
         let audit_entries = audit_entries_on(&connection, user_id)?;
         let jobs = list_jobs_on(&connection, user_id)?;
+        let mut job_extras = HashMap::new();
+        let mut statement = connection
+            .prepare(
+                "SELECT public_id, archive_extra_json FROM native_operation_job
+                 WHERE user_id = ?1 AND archive_extra_json IS NOT NULL",
+            )
+            .map_err(|_| StoreError)?;
+        let rows = statement
+            .query_map(params![user], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|_| StoreError)?;
+        for row in rows {
+            let (job, extra) = row.map_err(|_| StoreError)?;
+            let extra: Value = serde_json::from_str(&extra).map_err(|_| StoreError)?;
+            job_extras.insert(job.to_lowercase(), extra);
+        }
+        drop(statement);
         let import_jobs = jobs
             .iter()
             .filter(|job| {
@@ -967,7 +1000,12 @@ impl NativeStore {
                     .as_str()
                     .is_some_and(|kind| kind.starts_with("/api/imports/"))
             })
-            .cloned()
+            .map(|job| StoredRecord {
+                body: job.clone(),
+                extra: job["id"]
+                    .as_str()
+                    .and_then(|id| job_extras.remove(&id.to_lowercase())),
+            })
             .collect();
         let export_history = jobs
             .into_iter()
@@ -1713,10 +1751,10 @@ fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
          );
          INSERT OR IGNORE INTO native_schema_migration(version) VALUES (8);",
     )?;
-    // Version 10 (9 is a data migration): a record restored from a personal-data archive keeps
-    // the archive's fields the core has no field of its own for, or computes, beside its body,
-    // so archiving it again writes them back (`docs/archive-format.md`, *kept aside*). Only
-    // the archive code reads and writes the column.
+    // Version 10 (9 is a data migration): a record or import job restored from a personal-data
+    // archive keeps the archive's fields the core has no field of its own for, or computes,
+    // beside its body, so archiving it again writes them back (`docs/archive-format.md`, *kept
+    // aside*). Only the archive code reads and writes the columns.
     let has_v10: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = 10)",
         [],
@@ -1724,12 +1762,32 @@ fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
     )?;
     if !has_v10 {
         let transaction = connection.transaction()?;
-        if !table_has_column(&transaction, "native_offline_record", "archive_extra_json")? {
-            transaction.execute(
-                "ALTER TABLE native_offline_record ADD COLUMN archive_extra_json TEXT",
-                [],
-            )?;
+        for table in ["native_offline_record", "native_operation_job"] {
+            if !table_has_column(&transaction, table, "archive_extra_json")? {
+                transaction.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN archive_extra_json TEXT"),
+                    [],
+                )?;
+            }
         }
+        // A kept deletion cascade belongs to the deletion the archive recorded: once the record
+        // is restored or deleted again, the core's own lifecycle owns it, and a record the core
+        // deleted itself is archived with its own id. Every path that flips `is_deleted`
+        // clears it here; an update that writes the column itself (a restore) is left alone.
+        transaction.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS native_offline_record_lifecycle_clears_cascade
+             AFTER UPDATE OF is_deleted ON native_offline_record
+             WHEN OLD.is_deleted <> NEW.is_deleted
+                  AND NEW.archive_extra_json IS NOT NULL
+                  AND NEW.archive_extra_json IS OLD.archive_extra_json
+             BEGIN
+                 UPDATE native_offline_record
+                    SET archive_extra_json =
+                        NULLIF(json_remove(NEW.archive_extra_json, '$.deletionCascadeId'), '{}')
+                  WHERE user_id = NEW.user_id AND resource = NEW.resource
+                    AND public_id = NEW.public_id;
+             END;",
+        )?;
         transaction.execute(
             "INSERT INTO native_schema_migration(version) VALUES (10)",
             [],
@@ -1750,6 +1808,8 @@ pub(crate) fn record_id(record: &Value) -> Option<Uuid> {
 const TRANSACTIONS: &str = "transactions";
 /// The failure reason of a job a stopped process left unfinished.
 const INTERRUPTED: &str = "interrupted";
+/// Why a personal-data archive failed; an archive error's reason follows it.
+const ARCHIVE_FAILED: &str = "The personal data archive could not be generated.";
 /// `TransactionSourceType.Manual`.
 const MANUAL_SOURCE: i64 = 1;
 const UNPROCESSED_IMPORT: &str = "This file was not processed: file imports are not available offline. Import it through the hosted API.";
@@ -1948,7 +2008,8 @@ mod tests {
     }
 
     #[test]
-    fn given_a_version_9_store_when_initialized_then_records_gain_the_archive_extra_column() {
+    fn given_a_version_9_store_when_initialized_then_records_and_jobs_gain_the_archive_extra_column()
+     {
         let path = temp_database();
         drop(NativeStore::initialize(path.clone()).unwrap());
         let ids = seed_jobs(&path, &[]);
@@ -1961,7 +2022,9 @@ mod tests {
             .unwrap();
         connection
             .execute_batch(
-                "ALTER TABLE native_offline_record DROP COLUMN archive_extra_json;
+                "DROP TRIGGER IF EXISTS native_offline_record_lifecycle_clears_cascade;
+                 ALTER TABLE native_offline_record DROP COLUMN archive_extra_json;
+                 ALTER TABLE native_operation_job DROP COLUMN archive_extra_json;
                  DELETE FROM native_schema_migration WHERE version = 10;",
             )
             .unwrap();
@@ -1980,6 +2043,9 @@ mod tests {
         let connection = Connection::open(&path).unwrap();
         assert!(
             table_has_column(&connection, "native_offline_record", "archive_extra_json").unwrap()
+        );
+        assert!(
+            table_has_column(&connection, "native_operation_job", "archive_extra_json").unwrap()
         );
         let (body, extra): (String, Option<String>) = connection
             .query_row(

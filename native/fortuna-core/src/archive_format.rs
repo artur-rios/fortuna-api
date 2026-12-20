@@ -13,6 +13,8 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Map, Number, Value};
 use uuid::Uuid;
 
+use crate::operation::DEFAULT_CURRENCY;
+
 /// The parts a restore writes (FR-EX-19), the profile first and then dependencies first, the
 /// order a restore writes them in (`docs/archive-format.md`, "Order of writing").
 #[cfg_attr(not(test), allow(dead_code))]
@@ -41,8 +43,6 @@ pub(crate) const RESTORED_PARTS: [&str; 19] = [
 /// The API's column scale for money, `numeric(19, 4)`, and for rates, `numeric(19, 8)`.
 const MONEY_SCALE: u32 = 4;
 const RATE_SCALE: u32 = 8;
-/// The display currency the core uses when the profile has none.
-const DEFAULT_DISPLAY_CURRENCY: &str = "BRL";
 
 /// Why a record could not be mapped: the part, the record and the field it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +133,10 @@ enum Rule {
     Number,
     /// The attachment's file in the archive; the file itself travels beside the record.
     ArchivePath,
+    /// A figure the builder derives into the body from other records before mapping, as the
+    /// API refreshes it (a statement's totals): written from the body, checked and dropped on
+    /// a restore, never kept aside.
+    Derived,
 }
 
 /// How a kept-aside field is computed for a record the core created.
@@ -143,7 +147,7 @@ enum Computed {
     DeletionCascade,
     /// The core field, trimmed and upper-cased as the HTTP host's `ToUpperInvariant`.
     Normalized(&'static str),
-    /// A figure the builder derives into the body before mapping (statement totals, job counts).
+    /// A figure the builder derives into the body before mapping (an import job's counts).
     Derived(&'static str),
     /// `attachments/{id:N}`.
     StorageKey,
@@ -184,6 +188,15 @@ const fn renamed(name: &'static str, path: &'static str, kind: Kind, nullable: b
         kind,
         nullable,
         rule: Rule::Core(path),
+    }
+}
+
+const fn derived(name: &'static str, kind: Kind) -> Field {
+    Field {
+        name,
+        kind,
+        nullable: false,
+        rule: Rule::Derived,
     }
 }
 
@@ -280,12 +293,7 @@ const PARTS: &[Part] = &[
         name: "credit-card-statements",
         resource: "statements",
         fields: &[
-            aside(
-                "amountDue",
-                Kind::Money,
-                false,
-                Computed::Derived("amountDue"),
-            ),
+            derived("amountDue", Kind::Money),
             core("closingDate", Kind::Date),
             CREATED_AT,
             core("creditCardId", Kind::Uuid),
@@ -299,12 +307,7 @@ const PARTS: &[Part] = &[
             core("periodStart", Kind::Date),
             core("previousBalance", Kind::Money),
             PUBLIC_ID,
-            aside(
-                "purchaseTotal",
-                Kind::Money,
-                false,
-                Computed::Derived("purchaseTotal"),
-            ),
+            derived("purchaseTotal", Kind::Money),
             optional("settlementTransactionId", Kind::Uuid),
             core("status", Kind::Enum(STATEMENT_STATUSES)),
             UPDATED_AT,
@@ -688,6 +691,7 @@ pub(crate) fn to_archive_record(
             Rule::Identity => core_value(field, body.get("id"), &refused)?,
             Rule::Core(path) => core_value(field, lookup(body, path), &refused)?,
             Rule::Number => core_value(field, body.get("number"), &refused)?,
+            Rule::Derived => core_value(field, body.get(field.name), &refused)?,
             Rule::ArchivePath => match body.get("content") {
                 Some(Value::String(_)) => Value::String(attachment_path(body)?),
                 _ => Value::Null,
@@ -745,7 +749,7 @@ pub(crate) fn from_archive_record(
         };
         let core = archive_value(field, value).map_err(|reason| refused(field.name, reason))?;
         match field.rule {
-            Rule::Owner | Rule::ArchivePath => {}
+            Rule::Owner | Rule::ArchivePath | Rule::Derived => {}
             Rule::Identity => {
                 body.insert("id".to_owned(), core);
             }
@@ -793,7 +797,7 @@ fn profile_record(profile: &Value) -> Result<Value, ArchiveError> {
     let currency = profile
         .get("displayCurrencyCode")
         .and_then(Value::as_str)
-        .unwrap_or(DEFAULT_DISPLAY_CURRENCY);
+        .unwrap_or(DEFAULT_CURRENCY);
     let mut record = Map::new();
     record.insert("createdAt".to_owned(), text("createdAt")?);
     record.insert("deletionCascadeId".to_owned(), Value::Null);
@@ -848,7 +852,8 @@ fn core_value(
         }
         Some(value) => value,
     };
-    let invalid = || refused(field, &format!("has an invalid value {value}"));
+    // The value itself is never named: a failed export's reason must hold no record data.
+    let invalid = || refused(field, "has an invalid value");
     match field.kind {
         Kind::Uuid => uuid_text(value).ok_or_else(invalid),
         Kind::Text => value.as_str().map(|_| value.clone()).ok_or_else(invalid),
@@ -1021,11 +1026,13 @@ fn is_instant(text: &str) -> bool {
     DateTime::parse_from_rfc3339(text).is_ok()
 }
 
+/// The uuid `value` in the archive's form: lower case, with dashes, whatever form the core
+/// stored.
 fn uuid_text(value: &Value) -> Option<Value> {
     value
         .as_str()
-        .filter(|text| Uuid::parse_str(text).is_ok())
-        .map(|_| value.clone())
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .map(|id| Value::String(id.hyphenated().to_string()))
 }
 
 /// The name of the core's enum `value` (its integer, or already its name).
@@ -1062,10 +1069,15 @@ fn insert_path(body: &mut Map<String, Value>, path: &str, value: Value) {
     }
 }
 
+/// The record's id for a refusal: its uuid or number only, so the reason holds no record data.
 fn record_label(body: &Value) -> String {
-    body.get("id")
-        .or_else(|| body.get("number"))
-        .map_or_else(|| "?".to_owned(), |id| id.to_string().replace('"', ""))
+    match body.get("id").or_else(|| body.get("number")) {
+        Some(Value::String(text)) => {
+            Uuid::parse_str(text).map_or_else(|_| "?".to_owned(), |id| id.hyphenated().to_string())
+        }
+        Some(Value::Number(number)) if number.is_i64() || number.is_u64() => number.to_string(),
+        _ => "?".to_owned(),
+    }
 }
 
 /// The record's id without dashes, the API's `{publicId:N}`.
@@ -1145,7 +1157,7 @@ fn sensitive_name(name: &str) -> bool {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{RESTORED_PARTS, from_archive_record, to_archive_record};
+    use super::{RESTORED_PARTS, Rule, from_archive_record, part_named, to_archive_record};
 
     fn parse(text: &str) -> Value {
         serde_json::from_str(text).unwrap()
@@ -1191,11 +1203,10 @@ mod tests {
                     "dueDate":"2026-09-20","previousBalance":0.0,"paymentsReceived":0.0,
                     "foreignTaxTotal":1.25,"otherEntries":0,"status":2,
                     "settlementTransactionId":null,"isDeleted":false,
+                    "purchaseTotal":100.0,"amountDue":101.25,
                     "createdAt":"2026-08-11T12:00:00+00:00","updatedAt":"2026-09-08T12:00:00+00:00"}"#,
                 ),
-                Some(json!({
-                    "amountDue": "101.25", "deletionCascadeId": null, "purchaseTotal": "100.0"
-                })),
+                Some(json!({"deletionCascadeId": null})),
             ),
             (
                 "investments",
@@ -1396,10 +1407,53 @@ mod tests {
             let (back_resource, back_body, back_extra) = from_archive_record(part, &record)
                 .unwrap_or_else(|error| panic!("{part}: {error}"));
 
+            // A derived figure is recomputed by the builder, never stored.
+            let mut body = body;
+            for field in part_named(part).unwrap().fields {
+                if matches!(field.rule, Rule::Derived) {
+                    body.as_object_mut().unwrap().remove(field.name);
+                }
+            }
             assert_eq!(resource, back_resource, "{part}");
             assert_eq!(body, back_body, "{part}: {record}");
             assert_eq!(extra, back_extra, "{part}: {record}");
         }
+    }
+
+    #[test]
+    fn given_restored_statement_when_archived_then_totals_come_from_the_body_not_the_extra() {
+        let statement = parse(
+            r#"{"id":"00000007-0000-4000-8000-000000000001",
+            "creditCardId":"00000006-0000-4000-8000-000000000001",
+            "periodStart":"2026-08-11","periodEnd":"2026-09-10","closingDate":"2026-09-10",
+            "dueDate":"2026-09-20","previousBalance":0,"paymentsReceived":0,
+            "foreignTaxTotal":0,"otherEntries":0,"status":1,"settlementTransactionId":null,
+            "purchaseTotal":30,"amountDue":30,"isDeleted":false,
+            "createdAt":"2026-08-11T12:00:00Z","updatedAt":"2026-09-08T12:00:00Z"}"#,
+        );
+        let frozen = json!({"deletionCascadeId": null, "purchaseTotal": "999.0",
+            "amountDue": "999.0"});
+
+        let record = to_archive_record("statements", &statement, Some(&frozen)).unwrap();
+
+        assert_eq!("30", record["purchaseTotal"]);
+        assert_eq!("30", record["amountDue"]);
+        let (_, body, extra) = from_archive_record("credit-card-statements", &record).unwrap();
+        assert_eq!(None, body.get("purchaseTotal"));
+        assert_eq!(None, body.get("amountDue"));
+        assert_eq!(Some(json!({"deletionCascadeId": null})), extra);
+    }
+
+    #[test]
+    fn given_upper_case_uuid_when_archived_then_written_lower_case_with_dashes() {
+        let tag = parse(
+            r#"{"id":"C0000003-0000-4000-8000-0000000000AB","name":"Food","isDeleted":false,
+            "createdAt":"2026-07-28T12:00:00Z","updatedAt":"2026-07-28T12:00:00Z"}"#,
+        );
+
+        let record = to_archive_record("tags", &tag, None).unwrap();
+
+        assert_eq!("c0000003-0000-4000-8000-0000000000ab", record["publicId"]);
     }
 
     #[test]
@@ -1623,6 +1677,17 @@ mod tests {
         );
         let error = to_archive_record("accounts", &account, None).unwrap_err();
         assert!(error.to_string().contains("accountType"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("c0000005-0000-4000-8000-000000000001"),
+            "{error}"
+        );
+
+        // The reason names the field, never its value, which may be anything the record holds.
+        account["accountType"] = json!("correct-horse-battery-staple");
+        let error = to_archive_record("accounts", &account, None).unwrap_err();
+        assert!(!error.to_string().contains("correct-horse"), "{error}");
 
         account["accountType"] = json!(1);
         let mut record = to_archive_record("accounts", &account, None).unwrap();

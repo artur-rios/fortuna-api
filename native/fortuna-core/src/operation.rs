@@ -1816,6 +1816,10 @@ pub(crate) fn decimal_number(value: Decimal) -> Number {
     Number::from_str(&value.normalize().to_string()).expect("decimal is a JSON number")
 }
 
+/// The currency the core falls back to where nothing names one: the display currency archived
+/// for a profile without one, and a card's when an imported statement summary is checked.
+pub(crate) const DEFAULT_CURRENCY: &str = "BRL";
+
 pub(crate) fn currency_supported(code: &str) -> bool {
     supported_currencies()
         .iter()
