@@ -215,6 +215,7 @@ Two properties of this picture matter more than the boxes:
 | F-19 | Asynchronous operations | Accept imports, synchronizations and exports as jobs that execute off the request thread and report progress, so no long operation blocks the API. |
 | F-20 | Two-stage deletion and audit | Soft-delete before hard-delete, restore from soft-deleted, and keep an append-only record of every significant action. |
 | F-21 | Plans and billing | Keep the data on the owner's server, synced between devices, and connect banks through Open Finance, sold as two plans through Moneta on a hosted instance that takes payments; everything else stays free on the device, and data moves between the device and the server whole through the personal-data archive. |
+| F-22 | Local copies synced with the server | A subscriber keeps, per device, a copy of their data in the native core, works with it offline, and has every change made there reach the server and every change made elsewhere reach the device; the server's copy stays the real one, and a change the server refuses is shown, never dropped. |
 
 ---
 

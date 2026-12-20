@@ -173,6 +173,16 @@ letting the ones below it shift.
 | **BR-56** | Data moves between a device and the server whole, through the personal-data archive: the user chooses which side's copy is kept, and the other is saved as an archive before it is replaced. Nothing is merged. | Nobody loses data when they subscribe, stop paying or switch devices. |
 | **BR-57** | Subscribing needs a Heimdall identity in Fortuna's scope; while sign-up to Fortuna is invite-only, that takes an invitation. A local account is not a Heimdall identity. | The owner opens sign-up separately. |
 
+### Local copies
+
+| # | Rule | Rationale |
+| --- | --- | --- |
+| **BR-58** | The server's copy is the real one, and the server wins: a change made on a device that the server refuses, or that meets a record changed since the device last saw it, is not applied, and the device takes the server's state of what it touched. A figure the server computes its own way, such as a conversion at its own rate, is the server's. | Two copies of a ledger cannot both decide; merging them would have to keep balances, statements, transfers and installments right under any merge. |
+| **BR-59** | Nothing applied on a device is dropped unsent or refused unseen: a change made in a local copy is kept for sending in the same step that applies it, and a change the server refuses stays in the device's conflict list, with the server's reason, until the user redoes or discards it. | A user must never believe a change is saved when it is not. |
+| **BR-60** | A device sends its changes only under the session of the same Heimdall identity that made the copy; another person's sign-in never sends them. | One person's changes never land in another person's account. |
+| **BR-61** | A change from the server never overwrites a change made on the device that has not been sent: the device sends first, then takes in the server's changes. | A local change is never lost to a server change it never met. |
+| **BR-62** | Local copies are offered only by instances that sign users in through Heimdall and run on PostgreSQL: Fortuna's hosted instance and its development and homologation instances. A self-hosted instance stays server only. | A local copy is replayed under one identity across the user's devices, which a local account is not; self-hosting stays as simple as it is. |
+
 ## Validation Constraints
 
 | Entity | Field | Constraint |
@@ -264,4 +274,6 @@ with it; hard-deleting it is refused while any live transaction remains (`BR-40`
 - **Never hard-delete a record that was not soft-deleted first**, and never hard-delete an audit
   entry at all.
 - **Never present a projection as recorded history.**
+- **Never drop a change made on a device without the user seeing it**, and never send it under
+  another person's session (BR-59, BR-60).
 - **Never write back to an external financial institution.** Every integration is read-only.
