@@ -102,9 +102,12 @@ The server copy stays the real one.
 
 ### 3.4 Versions and replays (server)
 
-- Every write answers **`Fortuna-Versions`**: the new version of each record it changed, and the purged ids.
+- Every write answers **`Fortuna-Versions`**: the new version of each record it changed, and the purged ids. The
+  versions it reports of records it did not change (a natural key's server record, a create answered as already
+  applied) are listed as **observed**: the device reads their bodies before it takes their versions. A bulk write
+  over 1,000 records names its range of the feed instead, when its journal rows are one unbroken run (contract §2).
 - A replayed update, delete, restore or purge sends **`If-Match`** with the version the device based it on. A
-  different current version is refused with **412 `changed-since`**. Writes without `If-Match` behave as today (last
+  current version greater than that base is refused with **412 `changed-since`**. Writes without `If-Match` behave as today (last
   writer wins).
 - Every replayed request carries **`Fortuna-Replay-Id`** (its outbox entry's id). The server keeps a **receipt** per
   account and replay id (the status and the response headers and body), kept **90 days**. A repeat answers the receipt, so a response lost on the way back never becomes a duplicate or a

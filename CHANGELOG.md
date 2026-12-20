@@ -67,9 +67,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     pending or running answers `409`. Core schema version 10.
 
 - Local copies of a person's data on the server's side, behind `FORTUNA_SYNC_ENABLED` (off by default: no change is
-  journaled, every `/api/sync` route answers `404` and the sync request headers are ignored; UC-93 … UC-96). Turning
-  it on is refused at start-up unless the database is PostgreSQL and `FORTUNA_LOCAL_AUTH_ENABLED` is off, so only
-  Heimdall sign-ins sync.
+  journaled, every `/api/sync` route answers `404`, and `Fortuna-Replay-Id` and `If-Match` are ignored while
+  `Fortuna-Assigned-Ids` is still honoured; UC-93 … UC-96). Turning it on is refused at start-up unless the database
+  is PostgreSQL and `FORTUNA_LOCAL_AUTH_ENABLED` is off, so only Heimdall sign-ins sync.
   - **Change journal:** with sync on, every change to an account's records is journaled with a version, and a deletion
     leaves a tombstone, so an app can catch up. `GET /api/server` answers `localCopies` (whether the server offers
     them).
@@ -82,8 +82,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     honoured on every server and database, sync on or off), `Fortuna-Replay-Id` (a write sent again after a lost
     answer is applied once and answers what the first did, with `Fortuna-Replayed: true`; while the first is still
     running the answer is `503` with `Retry-After`) and `If-Match` (the version the change is based on, on a record's
-    own route). They answer `Fortuna-Versions` (the records a write changed with their versions; a write that changes
-    more than 1,000 names its range of the feed instead, `{"range":{"after":"<cursor>","through":<sequence>}}`) and
+    own route). They answer `Fortuna-Versions` (the records a write changed with their versions, and in `observed` the
+    ids whose version it reports without having written them, a natural key's record or a create sent again, whose
+    bodies the app reads before taking their versions; a write that changes more than 1,000 names its range of the
+    feed instead, `{"range":{"after":"<cursor>","through":<sequence>}}`, when its journal rows are one unbroken run) and
     `Fortuna-Superseded` (an id the app assigned that a natural key answered with a record the server already had).
     A refusal carries its code in `data.code`: `invalid-assigned-ids` (`400`), `id-taken` (`409`) and `changed-since`
     (`412`). A write a deadlock aborts runs once more.

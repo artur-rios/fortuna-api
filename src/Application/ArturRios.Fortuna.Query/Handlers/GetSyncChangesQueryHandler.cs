@@ -9,9 +9,11 @@ using ArturRios.Output;
 namespace ArturRios.Fortuna.Query.Handlers;
 
 /// <summary>
-///     Answers UC-93: a page of the acting user's change feed after a cursor, or from the start when none is given
-///     (a read from the start is never refused as expired: it takes the account's current state whole). A cursor that
-///     is malformed or another account's, and a limit outside 1 to 1,000, are refused as an invalid cursor; a cursor a
+///     Answers UC-93: a page of the acting user's change feed after a cursor, or from the start when none is given.
+///     The first page of a read from the start is never refused as expired (R18): it starts before every row the
+///     account still has. Only that page: it answers an ordinary cursor, and the next page, read from it, is refused
+///     as expired like any other when a tombstone clean-up removed rows after it in between. A cursor that is
+///     malformed or another account's, and a limit outside 1 to 1,000, are refused as an invalid cursor; a cursor a
 ///     removed tombstone came after, as expired.
 /// </summary>
 public sealed class GetSyncChangesQueryHandler(ICurrentProfileResolver profiles, ISyncFeedReader feed)
