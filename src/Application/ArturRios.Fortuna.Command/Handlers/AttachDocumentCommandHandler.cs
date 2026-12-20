@@ -85,6 +85,12 @@ public sealed class AttachDocumentCommandHandler(
             await TryDeleteAsync(key);
             throw;
         }
+        catch (Exception exception) when (SyncVersionMismatchException.IsIn(exception))
+        {
+            // The transaction moved past the version the request expected (412 changed-since): nothing is kept.
+            await TryDeleteAsync(key);
+            throw;
+        }
         catch (Exception exception)
         {
             logger.LogWarning(exception, "Attachment metadata persistence failed");

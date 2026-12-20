@@ -141,17 +141,9 @@ public sealed class SyncJournalWriter
         }
 
         var request = requests.Current;
-        if (userId is { } account &&
-            request is { Expected: { } expected, ExpectationVerified: false } &&
-            records.Any(record => record.PublicId == expected.PublicId))
+        if (userId is { } account)
         {
-            var current = await CurrentVersionAsync(context, account, expected.PublicId, cancellationToken);
-            if (current > expected.BaseVersion)
-            {
-                throw new SyncVersionMismatchException(expected.PublicId, current);
-            }
-
-            request.ExpectationVerified = true;
+            await CheckExpectationAsync(context, transaction, account, request, cancellationToken);
         }
 
         var last = await TakeSequencesAsync(context, transaction, userId, records.Count, cancellationToken);
@@ -185,6 +177,41 @@ public sealed class SyncJournalWriter
         {
             request?.Sequenced(first, last);
         }
+    }
+
+    /// <summary>
+    ///     Checks the request's <see cref="SyncRequest.Expected" /> version under <paramref name="userId" />'s counter
+    ///     lock, once per transaction, whatever records the transaction journals: a route's <c>{id}</c> can name a
+    ///     record its write never journals (a category's reassignment, a transaction's attachment, an investment's
+    ///     movement), and a write that lands on that record after the precondition filter must still refuse this one.
+    ///     Skipped once the request itself journaled the record (an earlier transaction of it moved the version).
+    /// </summary>
+    private async Task CheckExpectationAsync(
+        DbContext context,
+        DbTransaction transaction,
+        long userId,
+        SyncRequest? request,
+        CancellationToken cancellationToken)
+    {
+        if (request is not { Expected: { } expected } || request.Wrote(expected.PublicId))
+        {
+            return;
+        }
+
+        var held = locks.GetOrCreateValue(transaction);
+        if (held.ExpectationChecked)
+        {
+            return;
+        }
+
+        var current = await CurrentVersionAsync(context, userId, expected.PublicId, cancellationToken);
+        if (current > expected.BaseVersion)
+        {
+            throw new SyncVersionMismatchException(expected.PublicId, current);
+        }
+
+        held.ExpectationChecked = true;
+        request.ExpectationVerified = true;
     }
 
     /// <summary>The exchange rates' last sequence (the counter with no user), 0 before the first rate is journaled.</summary>
@@ -332,5 +359,8 @@ public sealed class SyncJournalWriter
     {
         public HashSet<long> Users { get; } = [];
         public Dictionary<Guid, long?> Accounts { get; } = [];
+
+        /// <summary>Whether the request's expected version was checked under this transaction's counter lock.</summary>
+        public bool ExpectationChecked { get; set; }
     }
 }

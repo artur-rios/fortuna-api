@@ -142,6 +142,7 @@ public sealed partial class OpenApiLayerAuditTests
     [GeneratedRegex(@"app\.((?:Use\w+|Map\w+)(?:<\w+>)?)\(")]
     private static partial Regex Layer();
 
-    [GeneratedRegex(@"Filters\.Add<(\w+)>\(\)")]
+    // A global filter, with an optional order: Filters.Add<T>() or Filters.Add<T>(T.FilterOrder).
+    [GeneratedRegex(@"Filters\.Add<(\w+)>\((?:\w+\.FilterOrder)?\)")]
     private static partial Regex GlobalFilter();
 }

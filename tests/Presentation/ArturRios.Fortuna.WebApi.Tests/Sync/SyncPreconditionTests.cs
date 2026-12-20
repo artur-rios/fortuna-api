@@ -1,11 +1,20 @@
+using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Domain.Accounts;
+using ArturRios.Fortuna.Domain.Billing;
+using ArturRios.Fortuna.Domain.Investments;
 using ArturRios.Fortuna.Domain.Sync;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Shared.Accounts;
+using ArturRios.Fortuna.Shared.Attachments;
+using ArturRios.Fortuna.Shared.Classification;
+using ArturRios.Fortuna.Shared.Investments;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.WebApi.Sync;
@@ -14,6 +23,7 @@ using ArturRios.Util.Test.Attributes;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace ArturRios.Fortuna.WebApi.Tests.Sync;
@@ -55,12 +65,15 @@ public sealed class SyncPreconditionTests : IAsyncLifetime
     public async Task GivenNewerServerVersion_WhenUpdated_Then412ChangedSinceAndNothingChanged()
     {
         var updates = new CallCount();
-        await using var factory = Start(syncOn: true, services => UpdaterHook.Decorate(services, () =>
-        {
-            updates.Increment();
+        await using var factory = Start(syncOn: true, services => StoreHook<IFinancialAccountUpdater>.Decorate(
+            services,
+            nameof(IFinancialAccountUpdater.UpdateAsync),
+            () =>
+            {
+                updates.Increment();
 
-            return Task.CompletedTask;
-        }));
+                return Task.CompletedTask;
+            }));
         using var client = await SignedAsync(factory, Guid.NewGuid());
         var id = await CreateAccountAsync(client, "Checking");
         var created = await VersionAsync(id);
@@ -258,29 +271,201 @@ public sealed class SyncPreconditionTests : IAsyncLifetime
         // Another device renames the account after the filter let the write through, before the write saves: the
         // journal's check under the account's counter lock refuses it.
         var subject = Guid.NewGuid();
-        var interleaved = new CallCount();
-        var target = Guid.Empty;
-        HttpClient? other = null;
-        await using var factory = Start(syncOn: true, services => UpdaterHook.Decorate(services, async () =>
-        {
-            if (interleaved.Increment() == 1)
-            {
-                (await other!.SendAsync(Rename(target, "Other device", null))).EnsureSuccessStatusCode();
-            }
-        }));
+        using var other = new OtherDevice();
+        await using var factory = Start(syncOn: true, services => StoreHook<IFinancialAccountUpdater>.Decorate(
+            services, nameof(IFinancialAccountUpdater.UpdateAsync), other.WriteOnceAsync));
         using var client = await SignedAsync(factory, subject);
-        using var otherDevice = GateSupport.Signed(factory, subject);
-        other = otherDevice;
-        target = await CreateAccountAsync(client, "Checking");
+        other.Client = GateSupport.Signed(factory, subject);
+        var target = await CreateAccountAsync(client, "Checking");
         var created = await VersionAsync(target);
+        other.Write = device => device.SendAsync(Rename(target, "Other device", null));
 
         using var response = await client.SendAsync(Rename(target, "Stale", Quoted(created)));
 
         await AssertChangedSinceAsync(response, target);
-        // The stale write's update ran (the hook's first call), after the other device's (its second).
-        Assert.Equal(2, interleaved.Value);
+        Assert.True(other.Wrote);
         Assert.Equal("Other device", await NameAsync(client, target));
         Assert.Equal(await CounterAsync(), await VersionAsync(target));
+    }
+
+    [FunctionalFact]
+    public async Task GivenCategoryChangedAfterTheFilter_WhenReassigned_Then412AndNothingMoved()
+    {
+        // The reassignment journals only the transactions it moves, never the category its route names.
+        var subject = Guid.NewGuid();
+        using var other = new OtherDevice();
+        await using var factory = Start(syncOn: true, services => StoreHook<ICategoryTransactionReassigner>.Decorate(
+            services, nameof(ICategoryTransactionReassigner.ReassignAsync), other.WriteOnceAsync));
+        using var client = await SignedAsync(factory, subject);
+        other.Client = GateSupport.Signed(factory, subject);
+        var accountId = await CreateAccountAsync(client, "Checking");
+        var source = await CreatedIdAsync(client, "/api/categories", new { Name = "Source" });
+        var target = await CreatedIdAsync(client, "/api/categories", new { Name = "Target" });
+        var transactionId = await CreateExpenseAsync(client, accountId, source);
+        var created = await VersionAsync(source);
+        var moved = await VersionAsync(transactionId);
+        other.Write = device => device.PutAsJsonAsync($"/api/categories/{source}", new { Name = "Renamed" });
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/categories/{source}/reassign")
+        {
+            Content = JsonContent.Create(new { TargetCategoryId = target })
+        };
+        request.Headers.TryAddWithoutValidation("If-Match", Quoted(created));
+
+        using var response = await client.SendAsync(request);
+
+        await AssertChangedSinceAsync(response, source);
+        Assert.True(other.Wrote);
+        Assert.Equal(source, await TransactionCategoryAsync(client, transactionId));
+        Assert.Equal(moved, await VersionAsync(transactionId));
+        Assert.Equal(await CounterAsync(), await VersionAsync(source));
+    }
+
+    [FunctionalFact]
+    public async Task GivenTransactionChangedAfterTheFilter_WhenDocumentAttached_Then412AndNothingKept()
+    {
+        // The upload journals only the attachment, never the transaction its route names.
+        var subject = Guid.NewGuid();
+        var storage = new MemoryStorage();
+        using var other = new OtherDevice();
+        await using var factory = Start(syncOn: true, services =>
+        {
+            services.RemoveAll<IAttachmentStore>();
+            services.AddSingleton<IAttachmentStore>(storage);
+            StoreHook<IAttachmentMetadataStore>.Decorate(
+                services, nameof(IAttachmentMetadataStore.CreateAsync), other.WriteOnceAsync);
+        });
+        using var client = await SignedAsync(factory, subject);
+        other.Client = GateSupport.Signed(factory, subject);
+        var accountId = await CreateAccountAsync(client, "Checking");
+        var categoryId = await CreatedIdAsync(client, "/api/categories", new { Name = "Shopping" });
+        var transactionId = await CreateExpenseAsync(client, accountId, categoryId);
+        var tagId = await CreatedIdAsync(client, "/api/tags", new { Name = "Receipt" });
+        var created = await VersionAsync(transactionId);
+        other.Write = device => device.PostAsync($"/api/transactions/{transactionId}/tags/{tagId}", null);
+        using var form = new MultipartFormDataContent();
+        var file = new ByteArrayContent([.. "%PDF-"u8, 1, 2, 3]);
+        file.Headers.ContentType = new MediaTypeHeaderValue("application/pdf");
+        form.Add(file, "File", "receipt.pdf");
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/transactions/{transactionId}/attachments")
+        {
+            Content = form
+        };
+        request.Headers.TryAddWithoutValidation("If-Match", Quoted(created));
+
+        using var response = await client.SendAsync(request);
+
+        await AssertChangedSinceAsync(response, transactionId);
+        Assert.True(other.Wrote);
+        await using var context = CreateContext();
+        Assert.False(await context.Attachments.IgnoreQueryFilters().AnyAsync());
+        Assert.Equal(0, storage.Count);
+        Assert.Equal(await CounterAsync(), await VersionAsync(transactionId));
+    }
+
+    [FunctionalTheory]
+    [InlineData("movements")]
+    [InlineData("valuations")]
+    public async Task GivenInvestmentChangedAfterTheFilter_WhenMovementOrValuationRecorded_Then412AndNothingKept(
+        string route)
+    {
+        // A movement or a valuation journals only itself, never the investment its route names.
+        var subject = Guid.NewGuid();
+        using var other = new OtherDevice();
+        await using var factory = Start(syncOn: true, services =>
+        {
+            if (route == "movements")
+            {
+                StoreHook<IInvestmentMovementStore>.Decorate(
+                    services, nameof(IInvestmentMovementStore.RecordAsync), other.WriteOnceAsync);
+            }
+            else
+            {
+                StoreHook<IInvestmentValuationStore>.Decorate(
+                    services, nameof(IInvestmentValuationStore.RecordAsync), other.WriteOnceAsync);
+            }
+        });
+        using var client = await SignedAsync(factory, subject);
+        other.Client = GateSupport.Signed(factory, subject);
+        var investmentId = await CreatedIdAsync(client, "/api/investments", new
+        {
+            Instrument = "Treasury",
+            InvestmentType = InvestmentType.FixedIncome,
+            CurrencyCode = "BRL"
+        });
+        var created = await VersionAsync(investmentId);
+        other.Write = device => device.PutAsJsonAsync($"/api/investments/{investmentId}", new
+        {
+            Instrument = "Renamed",
+            InvestmentType = InvestmentType.FixedIncome
+        });
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/investments/{investmentId}/{route}")
+        {
+            Content = route == "movements"
+                ? JsonContent.Create(new
+                {
+                    MovementType = InvestmentMovementType.Contribution,
+                    Amount = 100m,
+                    OccurredOn = new DateOnly(2026, 9, 4)
+                })
+                : JsonContent.Create(new { Value = 100m, ValuedOn = new DateOnly(2026, 9, 4) })
+        };
+        request.Headers.TryAddWithoutValidation("If-Match", Quoted(created));
+
+        using var response = await client.SendAsync(request);
+
+        await AssertChangedSinceAsync(response, investmentId);
+        Assert.True(other.Wrote);
+        await using var context = CreateContext();
+        Assert.False(await context.InvestmentMovements.AnyAsync());
+        Assert.False(await context.InvestmentValuations.AnyAsync());
+        Assert.Equal(await CounterAsync(), await VersionAsync(investmentId));
+    }
+
+    [FunctionalFact]
+    public async Task GivenAnotherAccountsRecord_WhenUpdatedWithIfMatch_Then404()
+    {
+        await using var factory = Start(syncOn: true);
+        using var owner = await SignedAsync(factory, Guid.NewGuid());
+        var id = await CreateAccountAsync(owner, "Checking");
+        (await owner.SendAsync(Rename(id, "Second", null))).EnsureSuccessStatusCode();
+        var version = await VersionAsync(id);
+        Assert.True(version > 1);
+        using var stranger = await SignedAsync(factory, Guid.NewGuid());
+
+        using var response = await stranger.SendAsync(Rename(id, "Taken", Quoted(1)));
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal("Second", await NameAsync(owner, id));
+        Assert.Equal(version, await VersionAsync(id));
+    }
+
+    [FunctionalFact]
+    public async Task GivenSuspendedSubscriptionAndStaleIfMatch_WhenSynchronized_Then402BeforeThe412()
+    {
+        // The billing gate on the route answers before the precondition.
+        var subject = Guid.NewGuid();
+        await using var factory = GateSupport.Start(
+            database, settings: new Dictionary<string, string?> { ["FORTUNA_SYNC_ENABLED"] = "true" });
+        using var client = GateSupport.Signed(factory, subject);
+        await GateSupport.SeedAsync(factory, client, subject, SubscriptionState.Suspended, Plan.SyncOpenFinance);
+        var connectionId = Guid.NewGuid();
+        await using (var context = CreateContext())
+        {
+            var userId = await context.UserProfiles.Where(item => item.ExternalSubject == subject.ToString("D"))
+                .Select(item => item.Id).SingleAsync();
+            await context.Database.ExecuteSqlInterpolatedAsync(
+                $"INSERT INTO fortuna.sync_change (user_id, resource, public_id, sequence, kind, changed_at) VALUES ({userId}, 'connections', {connectionId}, 5, 1, now())");
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/connections/{connectionId}/sync")
+        {
+            Content = JsonContent.Create(new { })
+        };
+        request.Headers.TryAddWithoutValidation("If-Match", Quoted(1));
+
+        using var response = await client.SendAsync(request);
+
+        await GateSupport.AssertRefusalAsync(response, HttpStatusCode.PaymentRequired, "payment-overdue");
     }
 
     private WebApplicationFactory<Program> Start(bool syncOn, Action<IServiceCollection>? configure = null) =>
@@ -342,6 +527,26 @@ public sealed class SyncPreconditionTests : IAsyncLifetime
         return root.GetProperty("data").GetProperty("id").GetGuid();
     }
 
+    private static async Task<Guid> CreateExpenseAsync(HttpClient client, Guid accountId, Guid categoryId) =>
+        await CreatedIdAsync(client, "/api/transactions", new
+        {
+            OccurredOn = new DateOnly(2026, 9, 4),
+            Amount = 10m,
+            Direction = TransactionDirection.Expense,
+            FinancialAccountId = accountId,
+            CategoryId = categoryId,
+            Description = "Groceries"
+        });
+
+    private static async Task<Guid> TransactionCategoryAsync(HttpClient client, Guid transactionId)
+    {
+        using var response = await client.GetAsync($"/api/transactions/{transactionId}");
+        response.EnsureSuccessStatusCode();
+        var root = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+
+        return root.GetProperty("data").GetProperty("categoryId").GetGuid();
+    }
+
     private static async Task<string?> NameAsync(HttpClient client, Guid id)
     {
         using var response = await client.GetAsync($"/api/accounts/{id}?includeDeleted=true");
@@ -400,28 +605,130 @@ public sealed class SyncPreconditionTests : IAsyncLifetime
         public int Increment() => Interlocked.Increment(ref value);
     }
 
-    /// <summary>Decorates <see cref="IFinancialAccountUpdater" />: each update first runs the hook.</summary>
-    private sealed class UpdaterHook(IFinancialAccountUpdater inner, Func<Task> hook) : IFinancialAccountUpdater
+    /// <summary>
+    ///     Another device of the same account: its write runs once, from inside the first request a hooked store
+    ///     sees, after the precondition filter let that request through and before the store writes.
+    /// </summary>
+    private sealed class OtherDevice : IDisposable
     {
-        public static void Decorate(IServiceCollection services, Func<Task> hook)
+        private int calls;
+
+        public HttpClient? Client { get; set; }
+        public Func<HttpClient, Task<HttpResponseMessage>>? Write { get; set; }
+        public bool Wrote { get; private set; }
+
+        public async Task WriteOnceAsync()
         {
-            var registered = services.Last(descriptor => descriptor.ServiceType == typeof(IFinancialAccountUpdater));
-            services.Remove(registered);
-            services.AddScoped<IFinancialAccountUpdater>(provider => new UpdaterHook(
-                registered.ImplementationFactory is { } factory
-                    ? (IFinancialAccountUpdater)factory(provider)
-                    : (IFinancialAccountUpdater)ActivatorUtilities.CreateInstance(
-                        provider, registered.ImplementationType!),
-                hook));
+            if (Interlocked.Increment(ref calls) != 1 || Write is null)
+            {
+                return;
+            }
+
+            using var response = await Write(Client!);
+            Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
+            Wrote = true;
         }
 
-        public async Task<FinancialAccountUpdateResult> UpdateAsync(
-            FinancialAccountUpdate update,
-            CancellationToken cancellationToken)
+        public void Dispose() => Client?.Dispose();
+    }
+
+    /// <summary>Decorates the registered <typeparamref name="TService" />: the named method first runs the hook.</summary>
+    private class StoreHook<TService> : DispatchProxy where TService : class
+    {
+        private TService inner = null!;
+        private string method = null!;
+        private Func<Task> hook = null!;
+
+        public static void Decorate(IServiceCollection services, string method, Func<Task> hook)
+        {
+            var registered = services.Last(descriptor => descriptor.ServiceType == typeof(TService));
+            services.Remove(registered);
+            services.AddScoped(provider =>
+            {
+                var proxy = Create<TService, StoreHook<TService>>();
+                var decorator = (StoreHook<TService>)(object)proxy;
+                decorator.inner = registered.ImplementationFactory is { } factory
+                    ? (TService)factory(provider)
+                    : (TService)ActivatorUtilities.CreateInstance(provider, registered.ImplementationType!);
+                decorator.method = method;
+                decorator.hook = hook;
+
+                return proxy;
+            });
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod!.Name != method)
+            {
+                return Call(targetMethod, args);
+            }
+
+            return typeof(StoreHook<TService>)
+                .GetMethod(nameof(HookedAsync), BindingFlags.Instance | BindingFlags.NonPublic)!
+                .MakeGenericMethod(targetMethod.ReturnType.GetGenericArguments()[0])
+                .Invoke(this, [targetMethod, args]);
+        }
+
+        private async Task<TResult> HookedAsync<TResult>(MethodInfo targetMethod, object?[]? args)
         {
             await hook();
 
-            return await inner.UpdateAsync(update, cancellationToken);
+            return await (Task<TResult>)Call(targetMethod, args)!;
         }
+
+        private object? Call(MethodInfo targetMethod, object?[]? args)
+        {
+            try
+            {
+                return targetMethod.Invoke(inner, args);
+            }
+            catch (TargetInvocationException exception) when (exception.InnerException is not null)
+            {
+                ExceptionDispatchInfo.Throw(exception.InnerException);
+
+                throw;
+            }
+        }
+    }
+
+    private sealed class MemoryStorage : IAttachmentStore
+    {
+        private readonly ConcurrentDictionary<string, byte[]> values = new(StringComparer.Ordinal);
+
+        public int Count => values.Count;
+
+        public async Task WriteAsync(string key, Stream content, CancellationToken cancellationToken)
+        {
+            using var copy = new MemoryStream();
+            await content.CopyToAsync(copy, cancellationToken);
+            values[key] = copy.ToArray();
+        }
+
+        public Task<AttachmentReadResult> OpenReadAsync(string key, CancellationToken cancellationToken) =>
+            Task.FromResult(values.TryGetValue(key, out var content)
+                ? AttachmentReadResult.Found(new MemoryStream(content, writable: false))
+                : AttachmentReadResult.NotFound);
+
+        public Task DeleteAsync(string key, CancellationToken cancellationToken)
+        {
+            values.TryRemove(key, out _);
+
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken)
+        {
+            foreach (var key in values.Keys.Where(key => key.StartsWith(prefix, StringComparison.Ordinal)))
+            {
+                values.TryRemove(key, out _);
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> IsHealthyAsync(CancellationToken cancellationToken) => Task.FromResult(true);
+
+        public Task<bool> IsReachableAsync(CancellationToken cancellationToken) => Task.FromResult(true);
     }
 }

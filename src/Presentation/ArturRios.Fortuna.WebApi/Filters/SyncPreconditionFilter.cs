@@ -24,13 +24,20 @@ namespace ArturRios.Fortuna.WebApi.Filters;
 ///             again under the account's counter lock, where a write that lands in between is seen.
 ///         </item>
 ///     </list>
-///     With sync off the header is ignored. Registered globally by <c>AddSyncProtocol</c>.
+///     With sync off the header is ignored. Registered globally by <c>AddSyncProtocol</c>, ordered after the filters
+///     the actions carry (<see cref="FilterOrder" />).
 /// </summary>
 public sealed class SyncPreconditionFilter(
     SyncOptions sync,
     ISyncRequestAccessor requests,
     ISyncVersionReader versions) : IAsyncActionFilter
 {
+    /// <summary>
+    ///     The filter's order: after every filter an action carries (all at the default order, 0), so the billing gate's
+    ///     402, 409 and 413 answer before a 412.
+    /// </summary>
+    public const int FilterOrder = 1000;
+
     /// <summary>The route value that names the record a write targets.</summary>
     public const string TargetRouteValue = "id";
 

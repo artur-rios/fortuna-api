@@ -37,6 +37,8 @@ public sealed class SyncRequest
     public AssignedIds AssignedIds { get; set; } = AssignedIds.None;
 
     public SyncExpectation? Expected { get; set; }
+
+    /// <summary>Whether <see cref="Expected" /> was checked under the account's counter lock and held.</summary>
     public bool ExpectationVerified { get; set; }
 
     /// <summary>The journal sequence each record written got; the latest wins.</summary>
@@ -73,6 +75,9 @@ public sealed class SyncRequest
         AssignedIds.ForgetSuperseded();
         Range = null;
     }
+
+    /// <summary>Whether the request's writes journaled <paramref name="publicId" /> (changed or removed it).</summary>
+    public bool Wrote(Guid publicId) => versions.ContainsKey(publicId) || purged.ContainsKey(publicId);
 
     public void Recorded(Guid publicId, long sequence, SyncChangeKind kind)
     {

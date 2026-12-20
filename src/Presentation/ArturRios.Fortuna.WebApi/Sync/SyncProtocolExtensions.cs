@@ -14,7 +14,7 @@ public static class SyncProtocolExtensions
         services.Configure<MvcOptions>(mvc =>
         {
             mvc.Filters.Add<SyncRefusalExceptionFilter>();
-            mvc.Filters.Add<SyncPreconditionFilter>();
+            mvc.Filters.Add<SyncPreconditionFilter>(SyncPreconditionFilter.FilterOrder);
         });
 
         return services;
