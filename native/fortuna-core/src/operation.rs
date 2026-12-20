@@ -55,6 +55,7 @@ const IMPORT_REPLACE: &str = "replace";
 const IMPORT_MODE_INVALID: &str = "The mode must be empty or replace.";
 const IMPORT_ARCHIVE_REQUIRED: &str = "An archive file is required.";
 const IMPORT_NOT_FOUND: &str = "The personal data archive import was not found.";
+const IMPORT_RESTORE_FAILED: &str = "The archive could not be restored.";
 /// Mirrors `LocalAccountInputLimits` in the HTTP host. Lengths count characters, not bytes.
 const NAME_MAXIMUM_LENGTH: usize = 200;
 /// `FORTUNA_UPLOAD_MAX_BYTES`'s default, the limit of an attachment's file.
@@ -514,6 +515,9 @@ fn request_data_import(
         errors.push(IMPORT_MODE_INVALID.to_owned());
     }
     let content = STANDARD.decode(encoded).unwrap_or_default();
+    // The base64 text is a third larger than the archive; with an inline worker (the web
+    // core) it would otherwise stay alive through the whole restore.
+    drop(body);
     if content.is_empty() {
         errors.push(IMPORT_ARCHIVE_REQUIRED.to_owned());
     }
@@ -574,18 +578,22 @@ fn run_data_import(
     let now = || wire_timestamp(Utc::now());
     let expiry = || wire_timestamp(Utc::now() + Duration::hours(24));
     if store.begin_data_import(user_id, job_id, &now()).is_err() {
+        // Failed if the store still can be written; otherwise the next start fails it as
+        // interrupted, with its expiry.
+        let _ = store.fail_data_import(user_id, job_id, IMPORT_RESTORE_FAILED, &now(), &expiry());
         return;
     }
     let plan = archive_import::read(&content, &archive_import::ReadLimits::DEFAULT);
     drop(content);
     let reason = match plan {
         Err(reason) => reason,
-        Ok(plan) => match store.restore_archive(user_id, job_id, &plan, replace, &now(), &expiry())
-        {
-            Ok(persistence::RestoreOutcome::Restored) => return,
-            Ok(persistence::RestoreOutcome::Refused(reason)) => reason,
-            Err(_) => "The archive could not be restored.".to_owned(),
-        },
+        Ok(plan) => {
+            match store.restore_archive(user_id, job_id, plan, replace, &now(), &expiry()) {
+                Ok(persistence::RestoreOutcome::Restored) => return,
+                Ok(persistence::RestoreOutcome::Refused(reason)) => reason,
+                Err(_) => IMPORT_RESTORE_FAILED.to_owned(),
+            }
+        }
     };
     let _ = store.fail_data_import(user_id, job_id, &reason, &now(), &expiry());
 }

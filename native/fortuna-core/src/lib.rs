@@ -11506,9 +11506,7 @@ mod tests {
             archive_import::set_import_archive_limit_for_test(content.len() - 1);
 
             let refused = import(&token, "empty", &content);
-            archive_import::set_import_archive_limit_for_test(
-                archive_import::MAX_IMPORT_ARCHIVE_BYTES,
-            );
+            archive_import::set_import_archive_limit_for_test(archive_import::IMPORT_ARCHIVE_LIMIT);
 
             assert_eq!(
                 FORTUNA_STATUS_PAYLOAD_TOO_LARGE, refused.status,
@@ -11621,6 +11619,124 @@ mod tests {
                 .clone();
             assert_eq!("35.5", record["purchaseTotal"], "{record}");
             assert_eq!("40.5", record["amountDue"], "{record}");
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_statement_totals_apart_from_charges_when_imported_then_served_and_settled_as_archived()
+         {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let statement = "00000007-0000-4000-8000-000000000002";
+            let content = fixture_with("credit-card-statements", |records| {
+                let record = records
+                    .iter_mut()
+                    .find(|record| record["publicId"] == statement)
+                    .unwrap();
+                record["purchaseTotal"] = Value::String("25.5".to_owned());
+                record["amountDue"] = Value::String("30.5".to_owned());
+            });
+            assert_eq!(3, imported(&token, "empty", &content)["status"]);
+
+            // Served as the archive states them, so the statement and its archive agree.
+            let served = statement_of(&token, statement);
+            assert_eq!("25.5", served["purchaseTotal"], "{served}");
+            assert_eq!("30.5", served["amountDue"], "{served}");
+
+            let card = served["creditCardId"].as_str().unwrap().to_owned();
+            charge(
+                &token,
+                &card,
+                "00000002-0000-4000-8000-000000000001",
+                1,
+                "10",
+                "2026-08-20",
+            );
+            let served = statement_of(&token, statement);
+            assert_eq!("35.5", served["purchaseTotal"], "{served}");
+            assert_eq!("40.5", served["amountDue"], "{served}");
+
+            let closed = call(
+                fortuna_api_statements_by_id_close_post,
+                &routed(&token, statement),
+            );
+            assert_eq!(FORTUNA_STATUS_OK, closed.status, "{}", closed.body);
+            let settled = settle(
+                &token,
+                statement,
+                serde_json::json!({"financialAccountId": "00000005-0000-4000-8000-000000000001",
+                    "amount": "5", "paymentDate": "2026-09-10"}),
+            );
+            assert_eq!(FORTUNA_STATUS_OK, settled.status, "{}", settled.body);
+            let data = &body_of(&settled)["data"];
+            assert_eq!("40.5", data["statementAmountDue"], "{data}");
+            assert_eq!("35.5", data["remainingBalance"], "{data}");
+            stop();
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn given_a_job_id_another_account_holds_when_replaced_then_refused_and_nothing_purged() {
+            let _guard = test_guard();
+            stop();
+            let path = temp_database();
+            let token = create_local_user(&path);
+            let account = create_account(&token, "10");
+            let exported = call(
+                fortuna_api_me_data_export_post,
+                &serde_json::json!({"token": token}).to_string(),
+            );
+            assert_eq!(
+                FORTUNA_STATUS_ACCEPTED, exported.status,
+                "{}",
+                exported.body
+            );
+            // Job ids are unique on the installation: another local user's job already holds
+            // the id of one of the archive's import jobs, so its insert fails after the purge.
+            let other = Uuid::new_v4().to_string();
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO native_user_profile(public_id, display_name, display_currency, created_at, updated_at)
+                     VALUES (?1, 'Other User', 'BRL', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    [&other],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO native_operation_job(public_id, user_id, kind, status, progress, request_json, created_at, updated_at)
+                     VALUES ('00000018-0000-4000-8000-000000000002', ?1, '/api/imports/excel', 3, 100, '{}',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    [&other],
+                )
+                .unwrap();
+            let jobs = |connection: &Connection| -> i64 {
+                connection
+                    .query_row(
+                        "SELECT count(*) FROM native_operation_job
+                         WHERE user_id = ?1 OR kind = '/api/me/data-export'",
+                        [&other],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            };
+            let before = jobs(&connection);
+            drop(connection);
+
+            let job = imported(&token, "replace", &fixture());
+
+            assert_eq!(4, job["status"], "{job}");
+            assert_eq!(
+                "Records in this archive already belong to another account on this server.",
+                job["reason"]
+            );
+            let kept = call(fortuna_api_accounts_by_id_get, &routed(&token, &account));
+            assert_eq!(FORTUNA_STATUS_OK, kept.status, "{}", kept.body);
+            assert_eq!((1, 1), counts_of(&path));
+            assert_eq!(before, jobs(&Connection::open(&path).unwrap()));
             stop();
             let _ = std::fs::remove_file(path);
         }

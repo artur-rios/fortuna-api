@@ -658,12 +658,14 @@ fn output(
         };
         key(left).cmp(&key(right))
     });
-    let purchase_total = purchase_total(&charges);
+    let (purchase_offset, due_offset) = offsets(records, id)?;
+    let purchase_total = purchase_total(&charges) + purchase_offset;
     let decimal = |name: &str| value_decimal(&statement[name]).unwrap_or_default();
     let amount_due = decimal("previousBalance") - decimal("paymentsReceived")
         + purchase_total
         + decimal("foreignTaxTotal")
-        + decimal("otherEntries");
+        + decimal("otherEntries")
+        + due_offset;
     let number = |value: Decimal| Value::Number(decimal_number(value));
     Ok(json!({
         "id": id,
@@ -734,13 +736,33 @@ pub(crate) fn figures(
         .filter(|transaction| uuid(&transaction["statementId"]) == Some(id))
         .collect();
     let decimal = |name: &str| value_decimal(&statement[name]).unwrap_or_default();
-    let purchases = purchase_total(&charges);
+    let (purchase_offset, due_offset) = offsets(records, id)?;
+    let purchases = purchase_total(&charges) + purchase_offset;
     Ok((
         purchases,
         decimal("previousBalance") - decimal("paymentsReceived")
             + purchases
             + decimal("foreignTaxTotal")
-            + decimal("otherEntries"),
+            + decimal("otherEntries")
+            + due_offset,
+    ))
+}
+
+/// What a restored statement's archived totals differ by from its charges
+/// (`archive_format::PURCHASE_TOTAL_OFFSET`, `AMOUNT_DUE_OFFSET`): zero for any other
+/// statement. Served, settled and archived alike, so the three agree.
+fn offsets(records: &RecordTransaction<'_>, id: Uuid) -> Result<(Decimal, Decimal), StoreError> {
+    let extra = records.archive_extra(STATEMENTS, id)?;
+    let offset = |name: &str| {
+        extra
+            .as_ref()
+            .and_then(|extra| extra.get(name))
+            .and_then(value_decimal)
+            .unwrap_or_default()
+    };
+    Ok((
+        offset(crate::archive_format::PURCHASE_TOTAL_OFFSET),
+        offset(crate::archive_format::AMOUNT_DUE_OFFSET),
     ))
 }
 

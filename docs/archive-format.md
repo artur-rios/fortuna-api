@@ -595,8 +595,12 @@ Core fields not in the archive (*derived, not archived*):
    included) is restored as a record and never executed again.
 8. **Missing attachments.** An attachment listed in `missingAttachments` restores without a
    file; its `archivePath` is `null`.
-9. **Size.** The core refuses an archive over 512 MiB (`MAX_IMPORT_ARCHIVE_BYTES`) before reading
-   it, since a file is stored as base64 `content` inside its record; the API's limit is
+9. **Size.** The core refuses an archive over its limit before reading it, answering 413, since
+   the archive is held whole in memory and each file is stored as base64 `content` inside its
+   record. A native host (desktop, Android) takes up to 512 MiB (`MAX_IMPORT_ARCHIVE_BYTES`);
+   the web core takes up to 128 MiB (`MAX_WEB_IMPORT_ARCHIVE_BYTES`), because wasm32's memory
+   is 4 GiB at most, never shrinks, and holds the request and the decoded archive at once: a
+   larger archive is imported on a desktop or Android build. The API's limit is
    `FORTUNA_ARCHIVE_IMPORT_MAX_BYTES` (2 GiB by default).
 
 ## Comparing archives

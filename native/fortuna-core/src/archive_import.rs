@@ -20,22 +20,40 @@ use crate::archive_format::{
 };
 use crate::operation::{currency_supported, decimal_number, value_decimal};
 
-/// The largest archive the core imports (`docs/archive-format.md`, "Size"): a file is held whole
-/// in memory and stored as base64 inside its record, so the web core never exhausts its memory.
+/// The largest archive a native host imports (`docs/archive-format.md`, "Size"): the archive is
+/// held whole in memory while it is read.
 pub(crate) const MAX_IMPORT_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
+
+/// The largest archive the web core imports. wasm32's linear memory is 4 GiB at most and never
+/// shrinks, and while an import is queued it holds the request text, its C copy, the decoded
+/// archive and the plan's attachment bytes at once: past this a large archive could trap the
+/// worker, which then stays crashed until the page reloads.
+pub(crate) const MAX_WEB_IMPORT_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+
+/// The limit of this build's target.
+pub(crate) const IMPORT_ARCHIVE_LIMIT: usize = import_limit_for(cfg!(target_arch = "wasm32"));
+
+/// The archive size limit of the web core (`web`) or of a native host.
+pub(crate) const fn import_limit_for(web: bool) -> usize {
+    if web {
+        MAX_WEB_IMPORT_ARCHIVE_BYTES
+    } else {
+        MAX_IMPORT_ARCHIVE_BYTES
+    }
+}
 
 #[cfg(test)]
 thread_local! {
     static ARCHIVE_LIMIT: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(MAX_IMPORT_ARCHIVE_BYTES) };
+        const { std::cell::Cell::new(IMPORT_ARCHIVE_LIMIT) };
 }
 
-/// The archive size limit: [`MAX_IMPORT_ARCHIVE_BYTES`], or in a test the limit it set.
+/// The archive size limit: [`IMPORT_ARCHIVE_LIMIT`], or in a test the limit it set.
 pub(crate) fn archive_limit() -> usize {
     #[cfg(test)]
     return ARCHIVE_LIMIT.with(std::cell::Cell::get);
     #[cfg(not(test))]
-    MAX_IMPORT_ARCHIVE_BYTES
+    IMPORT_ARCHIVE_LIMIT
 }
 
 /// Lowers the size limit on the calling thread, so a test need not build a 512 MiB archive.
@@ -47,7 +65,7 @@ pub(crate) fn set_import_archive_limit_for_test(limit: usize) {
 /// How much of an archive a restore reads, checked on the sizes the ZIP declares, for an early
 /// refusal, and on the bytes actually inflated, since the declared sizes may lie. The API's
 /// `ArchiveReadLimits`, with a lower total: the core's archive is at most
-/// [`MAX_IMPORT_ARCHIVE_BYTES`] and its attachments barely compress.
+/// [`IMPORT_ARCHIVE_LIMIT`] and its attachments barely compress.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadLimits {
     pub(crate) entries: u64,
@@ -70,6 +88,23 @@ pub(crate) struct PlannedRecord {
     pub(crate) resource: String,
     pub(crate) body: Value,
     pub(crate) extra: Option<Value>,
+    /// An attachment's file. It is kept as bytes until the record is written, where it becomes
+    /// the body's base64 `content` one record at a time: the plan never holds every file twice.
+    pub(crate) file: Option<Vec<u8>>,
+}
+
+impl PlannedRecord {
+    /// The body as it is stored: with the file, if any, as its base64 `content`.
+    pub(crate) fn stored_body(&self) -> Result<String, serde_json::Error> {
+        match (&self.file, self.body.as_object()) {
+            (Some(file), Some(body)) => {
+                let mut body = body.clone();
+                body.insert("content".to_owned(), Value::String(STANDARD.encode(file)));
+                serde_json::to_string(&body)
+            }
+            _ => serde_json::to_string(&self.body),
+        }
+    }
 }
 
 /// What the profile takes from the archive: its display name and currency only.
@@ -188,6 +223,7 @@ pub(crate) fn read(content: &[u8], limits: &ReadLimits) -> Result<RestorePlan, S
                     resource,
                     body,
                     extra,
+                    file: None,
                 },
             ));
         }
@@ -529,7 +565,11 @@ impl Directory {
         let mut declared_bytes: u64 = 0;
         let end = offset.saturating_add(size).min(content.len() as u64) as usize;
         let mut at = usize::try_from(offset).ok()?;
-        while at + Self::RECORD_SIZE <= end && names.len() as u64 <= limit {
+        while at
+            .checked_add(Self::RECORD_SIZE)
+            .is_some_and(|record_end| record_end <= end)
+            && names.len() as u64 <= limit
+        {
             if u32_at(content, at)? != Self::RECORD_SIGNATURE {
                 break;
             }
@@ -588,8 +628,11 @@ impl Directory {
         if u32_at(content, locator)? != Self::ZIP64_LOCATOR_SIGNATURE {
             return Some((count, offset, size));
         }
+        // The locator's offset is the archive's word: one past the content refuses it.
         let zip64 = usize::try_from(u64_at(content, locator + 8)?).ok()?;
-        if zip64 + Self::ZIP64_END_SIZE > content.len()
+        if zip64
+            .checked_add(Self::ZIP64_END_SIZE)
+            .is_none_or(|end| end > content.len())
             || u32_at(content, zip64)? != Self::ZIP64_END_SIGNATURE
         {
             return None;
@@ -796,9 +839,7 @@ fn attach_files(
                 "attachments: the file {path} does not hold the number of bytes its record states."
             ));
         }
-        if let Some(body) = planned.body.as_object_mut() {
-            body.insert("content".to_owned(), Value::String(STANDARD.encode(&file)));
-        }
+        planned.file = Some(file);
     }
     Ok(())
 }
@@ -1062,12 +1103,68 @@ mod tests {
             .find(|record| record.body["id"] == "00000019-0000-4000-8000-000000000003")
             .unwrap();
         assert_eq!("attachments", attachment.resource);
-        assert_eq!("bGVhc2U=", attachment.body["content"]);
+        assert_eq!(Some(&b"lease"[..]), attachment.file.as_deref());
+        assert_eq!(
+            "bGVhc2U=",
+            serde_json::from_str::<Value>(&attachment.stored_body().unwrap()).unwrap()["content"]
+        );
     }
 
     #[test]
     fn given_bytes_that_are_not_a_zip_when_read_then_refused_as_not_a_zip() {
         assert_eq!("The archive is not a ZIP file.", refusal(b"plain text"));
+    }
+
+    #[test]
+    fn given_each_target_when_the_import_limit_is_chosen_then_the_web_core_takes_128_mib() {
+        // The web core holds the request, its decoded bytes and the plan in wasm32's 4 GiB
+        // linear memory at once; a native host keeps the format's 512 MiB.
+        assert_eq!(128 * 1024 * 1024, super::import_limit_for(true));
+        assert_eq!(512 * 1024 * 1024, super::import_limit_for(false));
+        assert_eq!(
+            super::import_limit_for(cfg!(target_arch = "wasm32")),
+            super::IMPORT_ARCHIVE_LIMIT
+        );
+        assert_eq!(super::IMPORT_ARCHIVE_LIMIT, super::archive_limit());
+    }
+
+    #[test]
+    fn given_a_zip64_locator_pointing_past_the_address_space_when_read_then_not_a_zip() {
+        // An end record that defers to Zip64, and a locator whose offset cannot be added to.
+        let mut content = Vec::new();
+        content.extend_from_slice(&0x0706_4b50_u32.to_le_bytes());
+        content.extend_from_slice(&0_u32.to_le_bytes());
+        content.extend_from_slice(&(u64::MAX - 8).to_le_bytes());
+        content.extend_from_slice(&1_u32.to_le_bytes());
+        content.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        content.extend_from_slice(&[0; 6]);
+        content.extend_from_slice(&u16::MAX.to_le_bytes());
+        content.extend_from_slice(&u32::MAX.to_le_bytes());
+        content.extend_from_slice(&u32::MAX.to_le_bytes());
+        content.extend_from_slice(&0_u16.to_le_bytes());
+
+        assert_eq!("The archive is not a ZIP file.", refusal(&content));
+
+        // A Zip64 end record that is there, naming a directory past the address space.
+        let mut content = Vec::new();
+        content.extend_from_slice(&0x0606_4b50_u32.to_le_bytes());
+        content.extend_from_slice(&44_u64.to_le_bytes());
+        content.extend_from_slice(&[0; 20]);
+        content.extend_from_slice(&1_u64.to_le_bytes());
+        content.extend_from_slice(&46_u64.to_le_bytes());
+        content.extend_from_slice(&(u64::MAX - 8).to_le_bytes());
+        content.extend_from_slice(&0x0706_4b50_u32.to_le_bytes());
+        content.extend_from_slice(&0_u32.to_le_bytes());
+        content.extend_from_slice(&0_u64.to_le_bytes());
+        content.extend_from_slice(&1_u32.to_le_bytes());
+        content.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        content.extend_from_slice(&[0; 6]);
+        content.extend_from_slice(&u16::MAX.to_le_bytes());
+        content.extend_from_slice(&u32::MAX.to_le_bytes());
+        content.extend_from_slice(&u32::MAX.to_le_bytes());
+        content.extend_from_slice(&0_u16.to_le_bytes());
+
+        assert_eq!("The archive is not a ZIP file.", refusal(&content));
     }
 
     #[test]
@@ -1304,6 +1401,7 @@ mod tests {
             .iter()
             .find(|record| record.body["id"] == "00000019-0000-4000-8000-000000000003")
             .unwrap();
+        assert!(attachment.file.is_none());
         assert!(
             attachment.body.get("content").is_none(),
             "{:?}",

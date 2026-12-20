@@ -75,12 +75,18 @@ impl NativeStore {
     /// fields kept aside): no worker of this core ever ran them, and they keep the status the
     /// archive gave them.
     fn fail_interrupted_jobs(&self) -> Result<(), StoreError> {
-        let timestamp = crate::wire_timestamp(chrono::Utc::now());
+        let now = chrono::Utc::now();
+        let timestamp = crate::wire_timestamp(now);
+        let expires_at = crate::wire_timestamp(now + chrono::Duration::hours(24));
         self.with_connection(|connection| {
+            // An archive import is readable for a day after it ends, as a finished one is; it
+            // is not re-run: its archive was held only in memory.
             connection.execute(
-                "UPDATE native_operation_job SET status = 4, failure_reason = ?1, updated_at = ?2
+                "UPDATE native_operation_job SET status = 4, failure_reason = ?1, updated_at = ?2,
+                     request_json = CASE WHEN kind = ?3
+                         THEN json_set(request_json, '$.expiresAt', ?4) ELSE request_json END
                  WHERE status IN (1, 2) AND archive_extra_json IS NULL",
-                params![INTERRUPTED, timestamp],
+                params![INTERRUPTED, timestamp, DATA_IMPORT, expires_at],
             )
         })?;
         Ok(())
@@ -1095,7 +1101,7 @@ impl NativeStore {
         &self,
         user_id: Uuid,
         id: Uuid,
-        plan: &RestorePlan,
+        mut plan: RestorePlan,
         replace: bool,
         timestamp: &str,
         expires_at: &str,
@@ -1133,7 +1139,8 @@ impl NativeStore {
             return Ok(RestoreOutcome::Refused(ACCOUNT_NOT_EMPTY.to_owned()));
         }
 
-        for record in &plan.records {
+        // Each record is consumed as it is written, so its file is freed once it is stored.
+        for record in std::mem::take(&mut plan.records) {
             let body = &record.body;
             let inserted = transaction.execute(
                 "INSERT INTO native_offline_record(
@@ -1144,7 +1151,7 @@ impl NativeStore {
                     body["id"].as_str().unwrap_or_default(),
                     user,
                     record.resource,
-                    serde_json::to_string(body).map_err(|_| StoreError)?,
+                    record.stored_body().map_err(|_| StoreError)?,
                     body["isDeleted"].as_bool().unwrap_or(false),
                     body["createdAt"].as_str().unwrap_or(timestamp),
                     body["updatedAt"].as_str().unwrap_or(timestamp),
@@ -1178,8 +1185,14 @@ impl NativeStore {
                     job.extra.as_ref().map(Value::to_string),
                 ],
             );
-            if inserted.is_err() {
-                return Ok(RestoreOutcome::Refused(records_refused("import-jobs")));
+            match inserted {
+                Ok(_) => {}
+                // A job's id is unique on the installation, records' only per owner: an id
+                // another account's job holds is that account's, not a broken rule.
+                Err(error) if is_primary_key_conflict(&error) => {
+                    return Ok(RestoreOutcome::Refused(ARCHIVE_COLLIDES.to_owned()));
+                }
+                Err(_) => return Ok(RestoreOutcome::Refused(records_refused("import-jobs"))),
             }
         }
         if let Some(profile) = &plan.profile {
@@ -1324,6 +1337,14 @@ fn list_jobs_on(connection: &Connection, user_id: Uuid) -> Result<Vec<Value>, St
     rows.map(|row| row.map_err(|_| StoreError)).collect()
 }
 
+/// Whether `error` is a primary-key (or unique) constraint failure.
+fn is_primary_key_conflict(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error().map(|error| error.extended_code.get()),
+        Some(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+    )
+}
+
 /// See [`NativeStore::holds_records`].
 fn holds_records_on(connection: &Connection, user: &str) -> rusqlite::Result<bool> {
     if !archived_resources_of(connection, user)?.is_empty() {
@@ -1447,6 +1468,26 @@ impl RecordTransaction<'_> {
             )
             .optional()
             .map_err(|_| StoreError)?
+            .map(|json| serde_json::from_str(&json).map_err(|_| StoreError))
+            .transpose()
+    }
+
+    /// The archive fields the owner's record `id` of `resource` keeps aside, if any.
+    pub(crate) fn archive_extra(
+        &self,
+        resource: &str,
+        id: Uuid,
+    ) -> Result<Option<Value>, StoreError> {
+        self.transaction
+            .query_row(
+                "SELECT archive_extra_json FROM native_offline_record
+                 WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
+                params![self.user_id.to_string(), resource, id.to_string()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|_| StoreError)?
+            .flatten()
             .map(|json| serde_json::from_str(&json).map_err(|_| StoreError))
             .transpose()
     }
@@ -2061,6 +2102,10 @@ const TRANSACTIONS: &str = "transactions";
 pub(crate) const DATA_IMPORT: &str = "/api/me/data-import";
 /// The code an `empty`-mode import of an account that holds records answers with.
 pub(crate) const ACCOUNT_NOT_EMPTY: &str = "account-not-empty";
+/// The reason a restore gives when the archive's ids are another account's (the API's
+/// `ArchiveImportMessages.ArchiveCollides`).
+const ARCHIVE_COLLIDES: &str =
+    "Records in this archive already belong to another account on this server.";
 /// The audit entry of a restore, as the API writes it.
 const DATA_IMPORT_ENTITY: &str = "DataImport";
 const DATA_IMPORT_OPERATION: &str = "ImportPersonalDataArchive";
@@ -2290,6 +2335,49 @@ mod tests {
         // it, so none was interrupted.
         assert_eq!((1, None), job_state(&path, &restored[0]));
         assert_eq!((2, None), job_state(&path, &restored[1]));
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_archive_imports_left_pending_or_running_when_the_core_initializes_then_they_fail_with_an_expiry()
+     {
+        let path = temp_database();
+        drop(NativeStore::initialize(path.clone()).unwrap());
+        let imports = seed_jobs(&path, &[(1, None), (2, None)]);
+        let connection = Connection::open(&path).unwrap();
+        for id in &imports {
+            connection
+                .execute(
+                    "UPDATE native_operation_job SET kind = ?1, request_json = '{\"mode\":\"empty\"}'
+                     WHERE public_id = ?2",
+                    params![DATA_IMPORT, id],
+                )
+                .unwrap();
+        }
+        drop(connection);
+        let before = chrono::Utc::now();
+
+        drop(NativeStore::initialize(path.clone()).unwrap());
+
+        // An import whose worker died (or never began) is failed, and readable for as long as
+        // a finished one: its expiry is set, or it would be polled forever.
+        let connection = Connection::open(&path).unwrap();
+        for id in &imports {
+            assert_eq!((4, Some(INTERRUPTED.to_owned())), job_state(&path, id));
+            let expires_at: String = connection
+                .query_row(
+                    "SELECT json_extract(request_json, '$.expiresAt') FROM native_operation_job
+                     WHERE public_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let expires_at = chrono::DateTime::parse_from_rfc3339(&expires_at).unwrap();
+            assert!(
+                expires_at > before + chrono::Duration::hours(23),
+                "{expires_at}"
+            );
+        }
         remove_database(&path);
     }
 
