@@ -1338,6 +1338,7 @@ mod tests {
                 path.starts_with("/api/auth")
                     || path.starts_with("/api/connections")
                     || path.starts_with("/api/me/consents")
+                    || path.starts_with("/api/sync")
             })
         }));
         assert!(operations.iter().any(|operation| {
@@ -1362,7 +1363,13 @@ mod tests {
             operation["method"] == "DELETE" && operation["path"] == "/api/users/{id}"
         }));
         let unavailable = body["data"]["unavailable"].as_array().unwrap();
-        assert_eq!(7, unavailable.len());
+        assert_eq!(8, unavailable.len());
+        assert!(unavailable.iter().any(|entry| {
+            entry["routes"] == "/api/sync/**"
+                && entry["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("sync with the server"))
+        }));
         assert!(unavailable.iter().any(|entry| {
             entry["routes"] == "/api/me/consents/**"
                 && entry["reason"]

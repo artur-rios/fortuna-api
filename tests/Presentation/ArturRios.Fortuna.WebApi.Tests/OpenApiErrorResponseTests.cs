@@ -409,6 +409,17 @@ public sealed class OpenApiErrorResponseTests
             .Select(declared => declared.StatusCode)
             .Where(status => status >= 400));
 
+        // The write routes the core also answers carry the sync protocol (ruling R2): a taken assigned id (409), a
+        // replay still being applied (503) and, on a record's own route, a stale If-Match (412); the 400 is there already.
+        if (Sync.CoreWriteRoutes.Replayable().Contains(key))
+        {
+            expected.UnionWith([409, 503]);
+            if (key.Contains("{id}", StringComparison.Ordinal))
+            {
+                expected.Add(412);
+            }
+        }
+
         return expected;
     }
 

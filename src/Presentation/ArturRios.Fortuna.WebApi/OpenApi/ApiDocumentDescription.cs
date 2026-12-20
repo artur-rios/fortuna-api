@@ -25,6 +25,17 @@ public static class ApiDocumentDescription
         `/api/auth`, `/api/currencies` and `/healthcheck`. The local account and administrators are never refused,
         and an instance without payments never answers it.
 
+        **Local copies.** Where `GET /api/server` says `localCopies`, an app keeps a copy of a person's data and syncs
+        it with `/api/sync`. `GET /api/sync/changes` pages the account's changes (`limit` 1 to 1,000, 500 by default)
+        and `GET /api/sync/records` answers up to 200 ids a call; a refused cursor is `invalid-cursor` (400) or
+        `cursor-expired` (410), and with local copies off both routes answer 404. The write routes a copy can replay
+        take `Fortuna-Assigned-Ids`, `Fortuna-Replay-Id` and, on a record's own route, `If-Match`, and answer
+        `Fortuna-Versions`, `Fortuna-Superseded` and `Fortuna-Replayed`; their refusals are `invalid-assigned-ids`
+        (400), `id-taken` (409), `changed-since` (412) and a 503 with `Retry-After` while the same replay id is still
+        being applied. `Fortuna-Versions` lists the records a write changed with their versions, up to 1,000; a
+        write that changes more names its range of the change feed instead,
+        `{"range":{"after":"<cursor>","through":<sequence>}}`.
+
         **No response at all.** Some failures end the connection without a status:
         - a request body cut short of its `Content-Length`;
         - a request body sent too slowly, when the client is still sending as Kestrel closes the connection

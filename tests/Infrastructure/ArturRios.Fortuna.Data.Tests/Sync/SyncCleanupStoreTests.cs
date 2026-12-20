@@ -168,9 +168,8 @@ public sealed class SyncCleanupStoreTests
         }
 
         await context.SaveChangesAsync();
-        await context.Database.ExecuteSqlRawAsync(
-            $"INSERT INTO fortuna.sync_account (user_id, last_sequence, removed_through) VALUES ({userId?.ToString() ?? "NULL"}, {lastSequence}, 0) "
-            + "ON CONFLICT (user_id) DO UPDATE SET last_sequence = EXCLUDED.last_sequence");
+        await context.Database.ExecuteSqlAsync(
+            $"INSERT INTO fortuna.sync_account (user_id, last_sequence, removed_through) VALUES ({userId}, {lastSequence}, 0) ON CONFLICT (user_id) DO UPDATE SET last_sequence = EXCLUDED.last_sequence");
     }
 
     private static async Task<(long Last, long Removed)> CounterAsync(SyncJournalDatabase journal, long? userId)

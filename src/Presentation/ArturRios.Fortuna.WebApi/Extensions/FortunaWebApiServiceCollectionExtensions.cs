@@ -102,6 +102,7 @@ public static class FortunaWebApiServiceCollectionExtensions
             document.OperationFilter<ResponseMediaTypeFilter>();
             document.OperationFilter<FileResponseOperationFilter>();
             document.OperationFilter<ErrorResponseOperationFilter>();
+            document.OperationFilter<SyncHeadersOperationFilter>();
             document.MapType<decimal>(() => new OpenApiSchema
             {
                 Type = JsonSchemaType.String,

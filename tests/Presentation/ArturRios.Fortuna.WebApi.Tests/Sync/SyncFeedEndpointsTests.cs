@@ -402,6 +402,7 @@ public sealed class SyncFeedEndpointsTests : IAsyncLifetime
                 if (sequence > through)
                 {
                     done = true;
+
                     break;
                 }
 

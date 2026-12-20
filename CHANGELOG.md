@@ -66,6 +66,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     records, to a 16 MiB manifest and to 1 MiB a record; invalid base64 answers `400`, and a `replace` while another import or a data export of the account is
     pending or running answers `409`. Core schema version 10.
 
+- Local copies of a person's data on the server's side, behind `FORTUNA_SYNC_ENABLED` (off by default: no change is
+  journaled, every `/api/sync` route answers `404` and the sync request headers are ignored; UC-93 … UC-96). Turning
+  it on is refused at start-up unless the database is PostgreSQL and `FORTUNA_LOCAL_AUTH_ENABLED` is off, so only
+  Heimdall sign-ins sync.
+  - **Change journal:** with sync on, every change to an account's records is journaled with a version, and a deletion
+    leaves a tombstone, so an app can catch up. `GET /api/server` answers `localCopies` (whether the server offers
+    them).
+  - **Reading:** `GET /api/sync/changes` pages the account's changes after a cursor (`limit` 1 to 1,000, 500 by
+    default) with the exchange rates changed since; `GET /api/sync/records?ids=` answers the current state of up to
+    200 records a call, in the order asked, a record the account does not have as a purge. A refused cursor is
+    `invalid-cursor` (`400`), and one older than the tombstones the server still keeps is `cursor-expired` (`410`),
+    after which the app takes a fresh copy.
+  - **Writing:** the write routes a copy replays take `Fortuna-Assigned-Ids` (ids the app gave the records it creates;
+    honoured on every server and database, sync on or off), `Fortuna-Replay-Id` (a write sent again after a lost
+    answer is applied once and answers what the first did, with `Fortuna-Replayed: true`; while the first is still
+    running the answer is `503` with `Retry-After`) and `If-Match` (the version the change is based on, on a record's
+    own route). They answer `Fortuna-Versions` (the records a write changed with their versions; a write that changes
+    more than 1,000 names its range of the feed instead, `{"range":{"after":"<cursor>","through":<sequence>}}`) and
+    `Fortuna-Superseded` (an id the app assigned that a natural key answered with a record the server already had).
+    A refusal carries its code in `data.code`: `invalid-assigned-ids` (`400`), `id-taken` (`409`) and `changed-since`
+    (`412`). A write a deadlock aborts runs once more.
+  - **Archive:** the manifest of a personal-data archive on a server with local copies has `syncCursor` and
+    `syncSequence`, the account's position when the archive was read.
+  - **Settings:** `FORTUNA_SYNC_ENABLED`, `FORTUNA_SYNC_TOMBSTONE_DAYS` (default 180) and
+    `FORTUNA_SYNC_RECEIPT_DAYS` (default 90), the two day counts read only with sync on. A daily clean-up removes the
+    tombstones and the replay receipts older than them.
+  - **Migration:** `AddSyncJournal`, in both databases (SQLite and PostgreSQL).
+  - **Native core:** lists `/api/sync/**` as unavailable in `fortuna_capabilities`; a copy never serves the feed
+    itself. No export is added or removed.
+  - **Operators:** set `FORTUNA_SYNC_ENABLED=true` on development, homologation and production before this release
+    (Operations & Infrastructure Document, 6.3).
+
 ### Changed
 
 - Erasing an account with payments on first cancels a live paid subscription at Moneta, and queues the deletion of

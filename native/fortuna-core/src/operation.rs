@@ -174,6 +174,10 @@ const UNAVAILABLE: &[UnavailableOperation<'_>] = &[
         reason: "A single-user offline installation has no instance administrator; its owner uses POST /api/me/erasure.",
     },
     UnavailableOperation {
+        routes: "/api/sync/**",
+        reason: "Local copies sync with the server; a copy never serves the sync feed itself.",
+    },
+    UnavailableOperation {
         routes: "GET /healthcheck; GET /healthcheck/detailed",
         reason: "HTTP-host health is represented in-process by fortuna_health.",
     },
