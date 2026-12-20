@@ -118,6 +118,21 @@ public sealed class SyncHeaderValueTests
     }
 
     [UnitFact]
+    public void GivenMoreRecordsThanTheLimitOverABrokenRange_WhenApplied_ThenVersionsListsThem()
+    {
+        // R36: batches with a gap between them (a request that committed twice) may span another writer's rows.
+        var response = Response(StatusCodes.Status200OK);
+        var request = Request();
+        request.Sequenced(5, 6);
+        request.Sequenced(9, 9);
+        request.AccountId = Device;
+
+        SyncHeaders.Apply(response, request, On with { VersionsHeaderLimit = 1 });
+
+        Assert.StartsWith("{\"versions\":", response.Headers[SyncHeaders.Versions].ToString(), StringComparison.Ordinal);
+    }
+
+    [UnitFact]
     public void GivenRangeWithoutAPreparedRateSequence_WhenApplied_ThenRefusedRatherThanWritingRateZero()
     {
         // PrepareAsync reads the rate sequence the range's cursor carries; without it the cursor would say 0.

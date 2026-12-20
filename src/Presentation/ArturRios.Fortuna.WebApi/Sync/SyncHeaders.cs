@@ -26,7 +26,8 @@ public static class SyncHeaders
     ///     write) the versions name the request's range of the account's journal instead,
     ///     <c>{"range":{"after":"&lt;cursor&gt;","through":B}}</c>: the request held the account's counter, so its
     ///     changes are the feed's rows after the cursor's account sequence up to B, which the device reads from the
-    ///     feed. The cursor carries the rate sequence <see cref="PrepareAsync" /> read. The superseded ids are never
+    ///     feed. Only when its rows are one unbroken run (<see cref="SyncRequest.RangeBroken" />): a request that
+    ///     committed more than once with another writer's rows between its commits lists its records, however many. The cursor carries the rate sequence <see cref="PrepareAsync" /> read. The superseded ids are never
     ///     capped. Idempotent: a second call writes the request's state again, so a caller
     ///     may apply them before the answer starts (a receipt) and the response's start applies them once more.
     ///     A replayed answer (<see cref="SyncRequest.Replayed" />) keeps the headers it was given. An answer that names
@@ -102,12 +103,13 @@ public static class SyncHeaders
             .RateSequenceAsync(services.GetRequiredService<AppDbContext>(), CancellationToken.None);
     }
 
-    // A successful answer with sync on that changed more records than the header lists, on an account it can name.
+    // A successful answer with sync on that changed more records than the header lists, on an account it can name,
+    // whose journal rows are one unbroken run: a range with a gap could name another writer's rows (R36).
     private static bool NamesRange(HttpResponse response, SyncRequest request, SyncOptions sync) =>
         sync.Enabled &&
         response.StatusCode is >= StatusCodes.Status200OK and < StatusCodes.Status300MultipleChoices &&
         request.ChangeCount > sync.VersionsHeaderLimit &&
-        request is { Range: not null, AccountId: not null };
+        request is { Range: not null, RangeBroken: false, AccountId: not null };
 
     private static string RangeValue(SyncRequest request) => Json(writer =>
     {

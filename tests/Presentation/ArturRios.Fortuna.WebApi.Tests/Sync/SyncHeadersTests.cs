@@ -5,6 +5,7 @@ using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Domain.Accounts;
+using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Sync;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Shared.Classification;
@@ -283,6 +284,39 @@ public sealed class SyncHeadersTests : IAsyncLifetime
         Assert.Equal(moved.Order(), rows.Select(row => row.PublicId).Order());
         Assert.All(rows, row => Assert.Equal(SyncChangeKind.Upsert, row.Kind));
         Assert.Equal(4, through - after);
+    }
+
+    [FunctionalFact]
+    public async Task GivenRequestCommittingTwiceAroundAnotherWrite_WhenOverTheLimit_ThenVersionsListsItsOwnRecords()
+    {
+        // R36: between a request's two commits the account's counter is free, and another write of the account takes
+        // the sequence between them. A range over both commits would hand the device that write's version.
+        HttpClient? other = null;
+        Guid foreign = default;
+        Guid second = default;
+        await using var factory = Start(syncOn: true, versionsLimit: 1, configure: services =>
+            CounterpartyStoreProxy.Decorate(services, async (provider, invokeAsync) =>
+            {
+                await invokeAsync();
+                foreign = await CreatedIdAsync(other!, "/api/tags", new { Name = "Foreign" });
+                var context = provider.GetRequiredService<AppDbContext>();
+                var counterparty = new Counterparty(await context.UserProfiles.SingleAsync(), "Second",
+                    DateTimeOffset.UtcNow);
+                context.Counterparties.Add(counterparty);
+                await context.SaveChangesAsync();
+                second = counterparty.PublicId;
+            }));
+        using var client = await SignedAsync(factory);
+        other = client;
+
+        using var response = await client.SendAsync(Counterparty("Acme"));
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var root = JsonDocument.Parse(Header(response, SyncHeaders.Versions)).RootElement;
+        Assert.False(root.TryGetProperty("range", out _));
+        var versions = Versions(response).Versions;
+        Assert.Equal(new[] { await DataIdAsync(response), second }.Order(), versions.Keys.Order());
+        Assert.DoesNotContain(foreign, versions.Keys);
     }
 
     [FunctionalFact]

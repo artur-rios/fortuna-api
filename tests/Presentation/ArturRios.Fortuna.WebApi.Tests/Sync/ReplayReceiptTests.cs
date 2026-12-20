@@ -756,6 +756,64 @@ public sealed class ReplayReceiptTests : IAsyncLifetime
         Assert.Equal(moved.Order(), rows.Order());
     }
 
+    [FunctionalFact]
+    public async Task GivenBulkWriteWithARowMovedSince_WhenTheCrashRuleAnswers_ThenVersionsListsTheRowsItStillCarries()
+    {
+        // R36: a later write took the journal row in the middle of the replay's rows, so the rows carrying the replay id
+        // have a gap; a range over them would name that later write's version.
+        await using var factory = Start(services =>
+        {
+            services.RemoveAll<SyncOptions>();
+            services.AddSingleton(new SyncOptions(true, SyncOptions.DefaultTombstoneDays, SyncOptions.DefaultReceiptDays)
+            {
+                VersionsHeaderLimit = 2
+            });
+        });
+        using var client = await SignedAsync(factory, Guid.NewGuid());
+        var setup = await AccountSetupAsync(client);
+        var target = await CreatedIdAsync(client, "/api/categories", new { Name = "Target" });
+        for (var index = 0; index < 4; index++)
+        {
+            await CreatedIdAsync(client, "/api/transactions", Expense(setup));
+        }
+
+        var replay = Guid.NewGuid();
+        var reassign = new { TargetCategoryId = target };
+        using (var first = await SendAsync(client, HttpMethod.Post, $"/api/categories/{setup.Category}/reassign",
+                   reassign, replay))
+        {
+            Assert.Contains("\"range\"", Header(first, SyncHeaders.Versions), StringComparison.Ordinal);
+        }
+
+        await LoseReceiptsAsync();
+        List<Guid> carried;
+        await using (var read = CreateContext())
+        {
+            carried = await read.SyncChanges.Where(item => item.ReplayId == replay.ToString("D"))
+                .OrderBy(item => item.Sequence).Select(item => item.PublicId).ToListAsync();
+        }
+
+        using (var changed = await client.PutAsJsonAsync($"/api/transactions/{carried[1]}", new
+               {
+                   OccurredOn = OnTheTenth,
+                   Amount = 75m,
+                   Direction = TransactionDirection.Expense,
+                   CategoryId = target,
+                   Description = "Changed elsewhere"
+               }))
+        {
+            Assert.True(changed.IsSuccessStatusCode, await changed.Content.ReadAsStringAsync());
+        }
+
+        using var crashed = await SendAsync(client, HttpMethod.Post, $"/api/categories/{setup.Category}/reassign",
+            reassign, replay);
+
+        Assert.Equal("true", Header(crashed, SyncHeaders.Replayed));
+        Assert.False(JsonDocument.Parse(Header(crashed, SyncHeaders.Versions)).RootElement.TryGetProperty("range", out _));
+        var versions = SyncHeadersTests.Versions(crashed).Versions;
+        Assert.Equal(carried.Where((_, index) => index != 1).Order(), versions.Keys.Order());
+    }
+
     private WebApplicationFactory<Program> Start(Action<IServiceCollection>? configure = null) =>
         SyncTestHost.Start(database, configure: configure);
 

@@ -67,14 +67,30 @@ public sealed class SyncRequest
     /// <summary>The account sequences the writes took, null when they journaled nothing on the account.</summary>
     public SyncRange? Range { get; private set; }
 
+    /// <summary>Whether a batch did not follow the one before it (another writer's rows may lie between them).</summary>
+    public bool RangeBroken { get; private set; }
+
     /// <summary>
     ///     The exchange rates' sequence when the answer was written, read only for an answer that names its range: the
     ///     range's feed cursor carries it.
     /// </summary>
     public long? RangeRateSequence { get; set; }
 
-    /// <summary>Notes that a batch of the account's journal rows took the sequences <paramref name="first" /> to <paramref name="last" />.</summary>
-    public void Sequenced(long first, long last) => Range = new SyncRange(Range?.After ?? first - 1, last);
+    /// <summary>
+    ///     Notes that a batch of the account's journal rows took the sequences <paramref name="first" /> to
+    ///     <paramref name="last" />. A batch that does not start right after the one before it breaks the range: the
+    ///     request committed more than once and released the account's counter in between (materialization commits
+    ///     each occurrence), so another writer's rows may lie inside it, and the answer lists its records instead (R36).
+    /// </summary>
+    public void Sequenced(long first, long last)
+    {
+        if (Range is { } range && first != range.Through + 1)
+        {
+            RangeBroken = true;
+        }
+
+        Range = new SyncRange(Range?.After ?? first - 1, last);
+    }
 
     /// <summary>
     ///     Starts another attempt of the work (a deadlock retry): the aborted attempt's writes were rolled back, so
@@ -88,6 +104,7 @@ public sealed class SyncRequest
         ExpectationVerified = false;
         AssignedIds.ForgetSuperseded();
         Range = null;
+        RangeBroken = false;
     }
 
     /// <summary>Whether the request's writes journaled <paramref name="publicId" /> (changed or removed it).</summary>

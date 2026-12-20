@@ -93,6 +93,44 @@ public sealed class SyncRequestTests
     }
 
     [UnitFact]
+    public void GivenContiguousBatches_WhenSequenced_ThenRangeUnbroken()
+    {
+        var request = new SyncRequest();
+
+        request.Sequenced(8, 10);
+        request.Sequenced(11, 11);
+
+        Assert.False(request.RangeBroken);
+    }
+
+    [UnitFact]
+    public void GivenBatchAfterAGap_WhenSequenced_ThenRangeBroken()
+    {
+        // A request that commits twice releases the account's counter between its commits: another writer's rows can
+        // fall between its batches, and the range would name them.
+        var request = new SyncRequest();
+
+        request.Sequenced(8, 10);
+        request.Sequenced(12, 12);
+
+        Assert.True(request.RangeBroken);
+        Assert.Equal(new SyncRange(7, 12), request.Range);
+    }
+
+    [UnitFact]
+    public void GivenBrokenRange_WhenNextAttemptBegins_ThenUnbrokenAgain()
+    {
+        var request = new SyncRequest();
+        request.Sequenced(3, 4);
+        request.Sequenced(9, 9);
+
+        request.BeginAttempt();
+        request.Sequenced(10, 10);
+
+        Assert.False(request.RangeBroken);
+    }
+
+    [UnitFact]
     public void GivenAttemptSequenced_WhenNextAttemptBegins_ThenRangeForgotten()
     {
         var request = new SyncRequest();

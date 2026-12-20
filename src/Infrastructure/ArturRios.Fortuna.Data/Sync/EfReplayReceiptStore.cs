@@ -112,6 +112,7 @@ public sealed class EfReplayReceiptStore(AppDbContext context, SyncJournalWriter
             .Where(id => !versions.ContainsKey(id) && !purged.Contains(id) && !superseded.ContainsKey(id))
             .Distinct()
             .ToArray();
+        var movedAdded = false;
         if (moved.Length > 0)
         {
             var current = await isolated.SyncChanges.AsNoTracking()
@@ -121,6 +122,7 @@ public sealed class EfReplayReceiptStore(AppDbContext context, SyncJournalWriter
                 .ToListAsync(cancellationToken);
             foreach (var row in current)
             {
+                movedAdded = true;
                 if (row.Kind == SyncChangeKind.Upsert)
                 {
                     versions[row.PublicId] = row.Sequence;
@@ -138,9 +140,13 @@ public sealed class EfReplayReceiptStore(AppDbContext context, SyncJournalWriter
             versions[server] = await journal.CurrentVersionAsync(isolated, userId, server, cancellationToken);
         }
 
+        // The range names the replay's rows only when they are one unbroken run and every record is among them: a row a
+        // later write took leaves a gap (another writer's rows may lie in it), and a moved record is outside it (R36).
+        var contiguous = rows.Count > 0 && rows[^1].Sequence - rows[0].Sequence + 1 == rows.Count;
+
         return new SyncVersions(versions, purged, superseded)
         {
-            Range = rows.Count == 0 ? null : new SyncRange(rows[0].Sequence - 1, rows[^1].Sequence)
+            Range = contiguous && !movedAdded ? new SyncRange(rows[0].Sequence - 1, rows[^1].Sequence) : null
         };
     }
 
