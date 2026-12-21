@@ -289,6 +289,30 @@ int fortuna_replica_discard(const char *request_json, char **response_json);
 int fortuna_replica_conflict_refused(const char *request_json, char **response_json);
 
 /**
+ * `GET /api/replica/attachments/missing?limit={n}`, core-only (not in `fortuna_capabilities`):
+ * the attachments whose file is not on this device, newest first, `{ids: [string]}`.
+ *
+ * Request: `{"token":"...","query":{"limit":100}}`; `limit` is the outbox's (default 100, 1 to
+ * 1,000, else 400). Answers 409 `not-a-replica` in a core without a copy and 401 for a token
+ * that is not the copy's owner's. The response is library-owned and must be released with
+ * `fortuna_string_free`.
+ */
+int fortuna_replica_attachments_missing(const char *request_json, char **response_json);
+
+/**
+ * `PUT /api/replica/attachments/{id}/content`, core-only (not in `fortuna_capabilities`): stores
+ * the file the server holds for an attachment of the local copy.
+ *
+ * Request: `{"token":"...","route":{"id":"<attachment id>"},"body":{"content":"<base64>"}}`.
+ * Answers 204 with `data: null`; 400 for content that is empty or not base64, or whose length is
+ * not the attachment's `sizeInBytes`; 404 for an unknown attachment; 409 `not-a-replica` in a
+ * core without a copy and 401 for a token that is not the copy's owner's. It stamps nothing and
+ * adds no outbox or audit entry. The response is library-owned and must be released with
+ * `fortuna_string_free`.
+ */
+int fortuna_replica_attachment_content(const char *request_json, char **response_json);
+
+/**
  * Mirror `GET /api/accounts/{id}` for the authenticated native local account.
  *
  * Transport metadata and route values are carried in one JSON object:

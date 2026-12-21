@@ -5,6 +5,8 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rust_decimal::Decimal;
@@ -210,6 +212,14 @@ pub(crate) fn outbox_on(
     statement.query_map([limit], entry_of)?.collect()
 }
 
+/// What storing an attachment's file came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentOutcome {
+    Stored,
+    NotFound,
+    SizeMismatch,
+}
+
 /// What [`NativeStore::begin_replica`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplicaStart {
@@ -381,6 +391,57 @@ impl NativeStore {
             .iter()
             .map(OutboxEntry::to_contract)
             .collect()
+    }
+
+    /// The live attachments whose file this device has not downloaded, newest `created_at`
+    /// first, at most `limit` of them.
+    pub(crate) fn missing_attachments(&self, limit: usize) -> Result<Vec<Uuid>, StoreError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_connection(|connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT public_id FROM native_offline_record WHERE {MISSING_ATTACHMENT_PREDICATE}
+                 ORDER BY created_at DESC, public_id DESC LIMIT ?1"
+            ))?;
+            statement
+                .query_map([limit], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?
+        .iter()
+        .map(|id| Uuid::parse_str(id).map_err(|_| StoreError))
+        .collect()
+    }
+
+    /// Stores `content` as the file of the attachment `id`, when it holds exactly the bytes the
+    /// record's `sizeInBytes` states. The file is the device's copy of what the server holds, so
+    /// it stamps nothing and adds no outbox or audit entry.
+    pub(crate) fn store_attachment_content(
+        &self,
+        id: Uuid,
+        content: &[u8],
+    ) -> Result<ContentOutcome, StoreError> {
+        self.with_connection(|connection| {
+            let Some(size) = connection
+                .query_row(
+                    "SELECT json_extract(body_json, '$.sizeInBytes') FROM native_offline_record
+                     WHERE resource = 'attachments' AND public_id = ?1",
+                    [id.to_string()],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+            else {
+                return Ok(ContentOutcome::NotFound);
+            };
+            if size != i64::try_from(content.len()).ok() {
+                return Ok(ContentOutcome::SizeMismatch);
+            }
+            connection.execute(
+                "UPDATE native_offline_record
+                 SET body_json = json_set(body_json, '$.content', ?2)
+                 WHERE resource = 'attachments' AND public_id = ?1",
+                params![id.to_string(), STANDARD.encode(content)],
+            )?;
+            Ok(ContentOutcome::Stored)
+        })
     }
 
     /// What `GET /api/replica` answers, or `None` without a copy.

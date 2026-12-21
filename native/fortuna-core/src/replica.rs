@@ -19,7 +19,8 @@ use super::operation::{
     self, IMPORT_ARCHIVE_NOT_BASE64, IMPORT_ARCHIVE_REQUIRED, archive_too_large,
 };
 use super::persistence::{
-    ApplyOutcome, ReplicaMarker, ReplicaStart, RestoreMode, SettleOutcome, StoreError,
+    ApplyOutcome, ContentOutcome, ReplicaMarker, ReplicaStart, RestoreMode, SettleOutcome,
+    StoreError,
 };
 use super::{
     Core, DataOutput, FORTUNA_STATUS_ACCEPTED, FORTUNA_STATUS_BAD_REQUEST, FORTUNA_STATUS_CONFLICT,
@@ -33,6 +34,9 @@ use super::{
 pub(crate) const NOT_A_REPLICA: &str = "not-a-replica";
 /// A start in a core with a local account, records, or a copy (409).
 pub(crate) const CORE_NOT_EMPTY: &str = "core-not-empty";
+
+/// An attachment whose file this device has not downloaded, read in a copy (404).
+pub(crate) const ATTACHMENT_NOT_DOWNLOADED: &str = "attachment-not-downloaded";
 
 /// A route only the server answers, called in a local copy (409).
 pub(crate) const REPLICA_SERVER_ONLY: &str = "replica-server-only";
@@ -64,6 +68,7 @@ pub(crate) fn refusal(status: c_int, code: &str) -> (c_int, String) {
         }
         REPLICA_SERVER_ONLY => "In a local copy this route runs on the server.",
         OUTBOX_NOT_EMPTY => "The changes waiting to be sent must reach the server first.",
+        ATTACHMENT_NOT_DOWNLOADED => "The attachment's file is not on this device yet.",
         _ => "The local copy refused the request.",
     };
     let output = DataOutput {
@@ -757,6 +762,66 @@ pub(crate) fn conflict_refused(request_json: *const c_char) -> (c_int, String) {
     match core.store.refuse_conflict_again(&id, &refusal, &timestamp) {
         Ok(true) => no_content("The conflict's new refusal was recorded."),
         Ok(false) => failure(FORTUNA_STATUS_NOT_FOUND, CONFLICT_NOT_FOUND),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+const ATTACHMENT_NOT_FOUND: &str = "The attachment was not found.";
+const CONTENT_NOT_BASE64: &str = "The content must be the attachment's file as base64.";
+const CONTENT_OTHER_SIZE: &str =
+    "The file does not hold the number of bytes its attachment states.";
+
+/// `GET /api/replica/attachments/missing?limit={n}`: the attachments whose file is not on this
+/// device, newest first.
+pub(crate) fn attachments_missing(request_json: *const c_char) -> (c_int, String) {
+    let (core, request) = match copy_request(request_json) {
+        Ok(session) => session,
+        Err(refused) => return refused,
+    };
+    let Some(limit) = outbox_limit(request.query.get("limit")) else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, OUTBOX_LIMIT_OUT_OF_RANGE);
+    };
+    match core.store.missing_attachments(limit) {
+        Ok(ids) => (
+            FORTUNA_STATUS_OK,
+            serialize(&DataOutput::success(
+                json!({"ids": ids}),
+                "Missing attachments retrieved successfully.",
+            )),
+        ),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
+/// `PUT /api/replica/attachments/{id}/content`: the file the server holds for an attachment,
+/// stored in the copy.
+pub(crate) fn attachment_content(request_json: *const c_char) -> (c_int, String) {
+    let (core, request) = match copy_request(request_json) {
+        Ok(session) => session,
+        Err(refused) => return refused,
+    };
+    let Some(content) = request
+        .body
+        .as_ref()
+        .and_then(|body| body.get("content"))
+        .and_then(Value::as_str)
+        .and_then(|encoded| STANDARD.decode(encoded).ok())
+        .filter(|content| !content.is_empty())
+    else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, CONTENT_NOT_BASE64);
+    };
+    let Some(id) = request
+        .route
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id.trim()).ok())
+    else {
+        return failure(FORTUNA_STATUS_NOT_FOUND, ATTACHMENT_NOT_FOUND);
+    };
+    match core.store.store_attachment_content(id, &content) {
+        Ok(ContentOutcome::Stored) => no_content("The attachment's file was stored."),
+        Ok(ContentOutcome::NotFound) => failure(FORTUNA_STATUS_NOT_FOUND, ATTACHMENT_NOT_FOUND),
+        Ok(ContentOutcome::SizeMismatch) => failure(FORTUNA_STATUS_BAD_REQUEST, CONTENT_OTHER_SIZE),
         Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     }
 }

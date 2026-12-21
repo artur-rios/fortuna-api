@@ -988,6 +988,38 @@ pub extern "C" fn fortuna_replica_conflict_refused(
     guarded_call(response_json, || replica::conflict_refused(request_json))
 }
 
+/// `GET /api/replica/attachments/missing?limit={n}`, core-only (not in `fortuna_capabilities`):
+/// the attachments whose file is not on this device, newest first, `{ids: [string]}`.
+///
+/// Request: `{"token":"...","query":{"limit":100}}`; `limit` is the outbox's (default 100, 1 to
+/// 1,000, else 400). Answers 409 `not-a-replica` in a core without a copy and 401 for a token
+/// that is not the copy's owner's. The response is library-owned and must be released with
+/// `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_attachments_missing(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::attachments_missing(request_json))
+}
+
+/// `PUT /api/replica/attachments/{id}/content`, core-only (not in `fortuna_capabilities`): stores
+/// the file the server holds for an attachment of the local copy.
+///
+/// Request: `{"token":"...","route":{"id":"<attachment id>"},"body":{"content":"<base64>"}}`.
+/// Answers 204 with `data: null`; 400 for content that is empty or not base64, or whose length is
+/// not the attachment's `sizeInBytes`; 404 for an unknown attachment; 409 `not-a-replica` in a
+/// core without a copy and 401 for a token that is not the copy's owner's. It stamps nothing and
+/// adds no outbox or audit entry. The response is library-owned and must be released with
+/// `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_attachment_content(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::attachment_content(request_json))
+}
+
 /// Mirror `GET /api/accounts/{id}` for the authenticated native local account.
 ///
 /// Transport metadata and route values are carried in one JSON object:
@@ -1632,7 +1664,7 @@ mod tests {
         use super::*;
 
         /// The C exports written by hand in this file; every other export is generated per route.
-        const HAND_WRITTEN_EXPORTS: [&str; 18] = [
+        const HAND_WRITTEN_EXPORTS: [&str; 20] = [
             "fortuna_capabilities",
             "fortuna_initialize",
             "fortuna_shutdown",
@@ -1651,6 +1683,8 @@ mod tests {
             "fortuna_replica_conflicts",
             "fortuna_replica_discard",
             "fortuna_replica_conflict_refused",
+            "fortuna_replica_attachments_missing",
+            "fortuna_replica_attachment_content",
         ];
 
         /// Asserts that `symbol` reached an export: the answer is the core's own JSON envelope,
@@ -15768,6 +15802,288 @@ mod tests {
                     page(vec![upsert("attachments", renamed, 108)], "c-3", false),
                 ));
                 assert_eq!(None, row(&path, ATTACHMENT).unwrap().body.get("content"));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            const DOWNLOAD_REFUSAL: &str = "The attachment's file is not on this device yet.";
+            const OTHER_SIZE_MESSAGE: &str =
+                "The file does not hold the number of bytes its attachment states.";
+
+            /// A feed record of a new attachment of the fixture transaction: the feed's body
+            /// never carries the file.
+            fn feed_attachment(id: &str, created_at: &str, size: i64) -> Value {
+                let mut record = record_of("attachments", ATTACHMENT);
+                record["publicId"] = json!(id);
+                record["createdAt"] = json!(created_at);
+                record["updatedAt"] = json!(created_at);
+                record["sizeInBytes"] = json!(size);
+                record["archivePath"] = Value::Null;
+                record
+            }
+
+            fn missing(token: &str, query: Value) -> Response {
+                call(
+                    fortuna_replica_attachments_missing,
+                    &json!({"token": token, "query": query}).to_string(),
+                )
+            }
+
+            fn missing_ids(token: &str) -> Vec<String> {
+                let listed = missing(token, json!({}));
+                assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+                body_of(&listed)["data"]["ids"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{}", listed.body))
+                    .iter()
+                    .map(|id| id.as_str().unwrap().to_owned())
+                    .collect()
+            }
+
+            fn missing_count(token: &str) -> Value {
+                let summary = state(token);
+                assert_eq!(FORTUNA_STATUS_OK, summary.status, "{}", summary.body);
+                body_of(&summary)["data"]["missingAttachments"].clone()
+            }
+
+            fn put_content(token: &str, id: &str, content: &str) -> Response {
+                call(
+                    fortuna_replica_attachment_content,
+                    &json!({"token": token, "route": {"id": id}, "body": {"content": content}})
+                        .to_string(),
+                )
+            }
+
+            fn read_attachment(token: &str, id: &str) -> Response {
+                call(fortuna_api_attachments_by_id_get, &routed(token, id))
+            }
+
+            const FIRST: &str = "00000019-0000-4000-8000-0000000000a1";
+            const SECOND: &str = "00000019-0000-4000-8000-0000000000a2";
+
+            /// A copy whose feed delivered two attachments without their files (5 and 6 bytes).
+            fn copy_with_two_missing_files(path: &Path) -> LocalCopy {
+                let copy = start_copy(path);
+                assert_applied(&apply(
+                    &copy.token,
+                    page(
+                        vec![
+                            upsert(
+                                "attachments",
+                                feed_attachment(FIRST, "2026-09-01T12:00:00+00:00", 5),
+                                201,
+                            ),
+                            upsert(
+                                "attachments",
+                                feed_attachment(SECOND, "2026-09-02T12:00:00+00:00", 6),
+                                202,
+                            ),
+                        ],
+                        "c-2",
+                        false,
+                    ),
+                ));
+                copy
+            }
+
+            #[test]
+            fn given_feed_attachment_without_file_then_listed_missing_newest_first() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = copy_with_two_missing_files(&path);
+
+                assert_eq!(vec![SECOND, FIRST], missing_ids(&copy.token));
+                let limited = missing(&copy.token, json!({"limit": 1}));
+                assert_eq!(json!([SECOND]), body_of(&limited)["data"]["ids"]);
+                let refused = missing(&copy.token, json!({"limit": 0}));
+                assert_eq!(
+                    FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                    "{}",
+                    refused.body
+                );
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_attachment_without_content_then_the_summary_counts_it_missing() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = copy_with_two_missing_files(&path);
+
+                assert_eq!(2, missing_count(&copy.token));
+
+                let stored = put_content(&copy.token, FIRST, &STANDARD.encode(b"hello"));
+                assert_eq!(FORTUNA_STATUS_NO_CONTENT, stored.status, "{}", stored.body);
+                assert_eq!(1, missing_count(&copy.token));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_attachment_without_file_when_read_then_404_attachment_not_downloaded() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = copy_with_two_missing_files(&path);
+
+                let refused = read_attachment(&copy.token, FIRST);
+
+                assert_eq!(FORTUNA_STATUS_NOT_FOUND, refused.status, "{}", refused.body);
+                let body = body_of(&refused);
+                assert_eq!(json!({"code": "attachment-not-downloaded"}), body["data"]);
+                assert_eq!(json!([DOWNLOAD_REFUSAL]), body["errors"]);
+                assert_eq!(false, body["success"]);
+                // An attachment whose file the archive held is served.
+                let served = read_attachment(&copy.token, ATTACHMENT);
+                assert_eq!(FORTUNA_STATUS_OK, served.status, "{}", served.body);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_no_copy_when_an_attachment_is_read_then_served_as_before() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let token = create_local_user(&path);
+                let account = account_in(&token, "Wallet", "BRL", "0");
+                let transaction =
+                    expense(&token, &account, &test_category(&token), "5", "2026-03-03");
+                let attached = call(
+                    fortuna_api_transactions_by_id_attachments_post,
+                    &json!({"token": token, "route": {"id": transaction},
+                        "body": {"fileName": "a.pdf", "contentType": "application/pdf",
+                            "content": STANDARD.encode(b"%PDF-1.4 body")}})
+                    .to_string(),
+                );
+                let id = body_of(&attached)["data"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                let read = read_attachment(&token, &id);
+
+                assert_eq!(FORTUNA_STATUS_OK, read.status, "{}", read.body);
+                assert_eq!(
+                    STANDARD.encode(b"%PDF-1.4 body"),
+                    body_of(&read)["data"]["content"]
+                );
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_its_content_put_then_204_no_longer_missing_and_get_attachment_serves_it() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = copy_with_two_missing_files(&path);
+
+                let stored = put_content(&copy.token, FIRST, &STANDARD.encode(b"hello"));
+
+                assert_eq!(FORTUNA_STATUS_NO_CONTENT, stored.status, "{}", stored.body);
+                assert_eq!(Value::Null, body_of(&stored)["data"]);
+                assert_eq!(vec![SECOND], missing_ids(&copy.token));
+                let served = read_attachment(&copy.token, FIRST);
+                assert_eq!(FORTUNA_STATUS_OK, served.status, "{}", served.body);
+                assert_eq!(
+                    STANDARD.encode(b"hello"),
+                    body_of(&served)["data"]["content"]
+                );
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_content_of_another_size_then_400_and_still_missing() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = copy_with_two_missing_files(&path);
+
+                let refused = put_content(&copy.token, FIRST, &STANDARD.encode(b"hello!"));
+
+                assert_eq!(
+                    FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                    "{}",
+                    refused.body
+                );
+                assert_eq!(json!([OTHER_SIZE_MESSAGE]), body_of(&refused)["errors"]);
+                assert_eq!(vec![SECOND, FIRST], missing_ids(&copy.token));
+                for content in ["", "not base64!"] {
+                    let refused = put_content(&copy.token, FIRST, content);
+                    assert_eq!(
+                        FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                        "{}",
+                        refused.body
+                    );
+                }
+                let unknown = put_content(
+                    &copy.token,
+                    "00000019-0000-4000-8000-0000000000ff",
+                    &STANDARD.encode(b"hello"),
+                );
+                assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status, "{}", unknown.body);
+                assert_eq!(vec![SECOND, FIRST], missing_ids(&copy.token));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_downloaded_attachment_redelivered_by_the_feed_then_its_file_is_kept() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = copy_with_two_missing_files(&path);
+                assert_eq!(
+                    FORTUNA_STATUS_NO_CONTENT,
+                    put_content(&copy.token, FIRST, &STANDARD.encode(b"hello")).status
+                );
+                let mut renamed = feed_attachment(FIRST, "2026-09-01T12:00:00+00:00", 5);
+                renamed["fileName"] = json!("renamed.pdf");
+
+                assert_applied(&apply(
+                    &copy.token,
+                    page(vec![upsert("attachments", renamed, 203)], "c-3", false),
+                ));
+
+                let kept = row(&path, FIRST).unwrap().body;
+                assert_eq!("renamed.pdf", kept["fileName"]);
+                assert_eq!(STANDARD.encode(b"hello"), kept["content"]);
+                assert_eq!(vec![SECOND], missing_ids(&copy.token));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_content_put_then_outbox_and_updated_at_unchanged() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = copy_with_two_missing_files(&path);
+                let audit = |path: &Path| -> i64 {
+                    Connection::open(path)
+                        .unwrap()
+                        .query_row("SELECT COUNT(*) FROM native_audit_entry", [], |row| {
+                            row.get(0)
+                        })
+                        .unwrap()
+                };
+                let before = row(&path, FIRST).unwrap();
+                let audited = audit(&path);
+
+                let stored = put_content(&copy.token, FIRST, &STANDARD.encode(b"hello"));
+
+                assert_eq!(FORTUNA_STATUS_NO_CONTENT, stored.status, "{}", stored.body);
+                let after = row(&path, FIRST).unwrap();
+                assert_eq!(before.updated_at, after.updated_at);
+                assert_eq!(before.version, after.version);
+                assert_eq!(before.rowid, after.rowid);
+                assert_eq!(0, outbox_rows(&path));
+                assert_eq!(audited, audit(&path));
                 stop();
                 let _ = std::fs::remove_file(path);
             }

@@ -1083,11 +1083,26 @@ fn execute_record_operation(
                     .transpose()
             });
         return match found {
-            Ok(Some(record)) => success(
-                FORTUNA_STATUS_OK,
-                project_payload(operation.response_schema, &record),
-                format!("{} retrieved successfully.", operation.area),
-            ),
+            Ok(Some(record)) => {
+                // A local copy holds an attachment's file only once it was downloaded.
+                if resource == "attachments" && record.get("content").is_none_or(Value::is_null) {
+                    match core.store.replica_marker() {
+                        Ok(Some(_)) => {
+                            return crate::replica::refusal(
+                                FORTUNA_STATUS_NOT_FOUND,
+                                crate::replica::ATTACHMENT_NOT_DOWNLOADED,
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+                    }
+                }
+                success(
+                    FORTUNA_STATUS_OK,
+                    project_payload(operation.response_schema, &record),
+                    format!("{} retrieved successfully.", operation.area),
+                )
+            }
             Ok(None) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
