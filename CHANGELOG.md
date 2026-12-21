@@ -72,7 +72,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   is PostgreSQL and `FORTUNA_LOCAL_AUTH_ENABLED` is off, so only Heimdall sign-ins sync. With it on, a write that
   carries `Fortuna-Replay-Id` must also carry `Fortuna-Copy-Cursor`, the copy's feed cursor: a missing or malformed
   one is refused with `400` `invalid-cursor`, and one of another account (the copy's account was erased) with `409`
-  `copy-account-erased`, before anything runs.
+  `copy-account-erased`, before anything runs. A fortuna-ui that does not send `Fortuna-Copy-Cursor` is refused on every
+  replayed write, so ship the two together.
   - **Change journal:** with sync on, every change to an account's records is journaled with a version, and a deletion
     leaves a tombstone, so an app can catch up. `GET /api/server` answers `localCopies` (whether the server offers
     them).
