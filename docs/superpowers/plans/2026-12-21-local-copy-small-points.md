@@ -39,23 +39,32 @@ flight. FR-SY-16 documents it, and keeping receipts past the purge would undo th
 
 - Core query, exactly: `fortuna_replica_vacancy`, route `GET /api/replica/vacancy`, core-only (not in
   `fortuna_capabilities`). Request `{}` (no token; a body that is not JSON answers 400). Answers 200 with
-  `data: {"holds": null | "replica" | "localAccount" | "leftovers"}`. The values mean, in this order of precedence:
-  - `replica`: the core holds a copy (its marker);
+  `data: {"holds": null | "replica" | "localAccount" | "keptData" | "leftovers"}`. The values, in this order of
+  precedence:
+  - `replica`: the core holds a copy (its marker); 409 `core-not-empty` while a start's import is pending or
+    running;
   - `localAccount`: the core holds a local account;
-  - `leftovers`: neither, but any row `fortuna_replica_start` counts as making a core not empty;
-  - `null`: a start would not be refused as `core-not-empty`.
+  - `keptData`: no marker and no local account, exactly one profile, and no outbox, conflict, statement-to-
+    recompute or id-to-refresh row. This is what `end` with `keep: true` leaves and what `create_local_account`
+    adopts: data the user chose to keep, never "nothing owns". A core with one profile and no records is
+    `keptData` too.
+  - `leftovers`: no marker and no local account, and any work row or more than one profile (an account created
+    next would not adopt them), or records with no single profile to adopt them;
+  - `null`: no marker, no local account, no profile, no work row.
   
-  It must use the very predicate the start uses. 409 `core-not-empty` while a start's import is pending or
-  running.
-- `fortuna_replica_forget` is unchanged for a core with a marker. In a core with no marker and no local account
-  but leftovers, it clears them and answers 200. A plain local account is still untouched: 409 `not-a-replica`
-  when the core holds no marker and no leftovers, or holds a local account.
+  `fortuna_replica_start` refuses with 409 `core-not-empty` exactly when the vacancy is not `null`: one shared
+  predicate, profiles counted.
+- `fortuna_replica_forget` is unchanged for a core with a marker. With no marker and no local account:
+  - for `leftovers`, it clears every row the predicate counts and every profile (erasure-style: jobs go, the
+    audit trail stays with its `EraseUserCommand` row) and answers 200;
+  - for `keptData`, an empty core or a local account, it answers 409 `not-a-replica` and touches nothing.
 - Every new core export goes into contract §4 (`docs/superpowers/plans/2026-12-20-local-copy-contract.md`), the
   header the API publishes, and fortuna-ui's vendored header, bindings, `lib/core/bindings/replica_routes.dart`,
   and `native/CORE_VERSION`. The pin is the fortuna-api PR head until that PR merges, then its merge commit.
 - New app texts, exactly, in `lib/features/local_copy/ui/local_copy_texts.dart`'s section listed for the owner's
   review, unless the task names another file:
   - `startBlockedAfterStorageReset = "Restart Fortuna before keeping a copy on this device."`
+  - `deviceKeepsKeptData = "This device keeps the data of an earlier copy. Open it in local mode before keeping a new copy here."`
   - `deviceHoldsUnownedData = "This device holds data that no account here can open. Discard it to keep a copy on this device."`
   - `cannotStaySignedIn = "This device can't keep you signed in: you'll be asked to sign in each time Fortuna starts."`
     This one goes in the session/auth texts.
@@ -132,12 +141,14 @@ flight. FR-SY-16 documents it, and keeping receipts past the purge would undo th
 **Interfaces:**
 - Consumes: Task 1's `vacancy` and `forget`.
 - Produces: `LocalCoreSession.replicaVacancy() -> Future<Result<CoreVacancy>>`, with `enum CoreVacancy { vacant,
-  replica, localAccount, leftovers }`; a start state that offers the discard, `StartBlockedByUnownedData`.
+  replica, localAccount, keptData, leftovers }`; a start state that offers the discard, `StartBlockedByUnownedData`.
 
 - [ ] **Step 1: Write the failing tests.** Before anything is downloaded, the start asks the vacancy, which
   replaces the A74 probe with a random key.
   - `vacant`: the start goes on.
   - `localAccount`: the existing local-account path (`StartNeedsPassword`), unchanged.
+  - `keptData`: the start stops with `deviceKeepsKeptData` and never offers a discard. Where the app has a way to open kept data in local mode (the keep flow's account step), the message offers it.
+  - `LostCopy.discard()`: when its reopen finds no copy (`not-a-replica`), it no longer calls `forget`, which now clears leftovers. It answers as before without touching the core.
   - `replica` for a copy this device has no key for, or `leftovers`: `StartBlockedByUnownedData`, showing
     `deviceHoldsUnownedData`, the button `discardLostCopyLabel` and the warning `discardLostCopyWarning`. Its
     discard calls `forget`; on success the start begins again from the vacancy check. A refused forget shows
