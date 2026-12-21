@@ -791,7 +791,8 @@ pub extern "C" fn fortuna_api_local_accounts_authenticate(
 }
 
 /// `GET /api/replica`, core-only (not in `fortuna_capabilities`): the local copy's summary,
-/// `{serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh}`.
+/// `{serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh,
+/// outboxTail}`.
 ///
 /// Request: `{"token":"..."}`. Answers 409 `not-a-replica` in a core without a copy and 401 for a
 /// token that is not the copy's owner's. The response is library-owned and must be released with
@@ -12921,7 +12922,7 @@ mod tests {
                 serde_json::json!({
                     "serverAddress": "https://fortuna.example", "subject": "sub-1",
                     "cursor": null, "pending": 0, "conflicts": 0,
-                    "missingAttachments": 0, "toRefresh": []
+                    "missingAttachments": 0, "toRefresh": [], "outboxTail": 0
                 }),
                 body_of(&summary)["data"]
             );
@@ -17594,6 +17595,76 @@ mod tests {
                 fn changed_since() -> Value {
                     json!({"status": 412, "code": "changed-since",
                         "message": "The record changed on the server."})
+                }
+
+                fn outbox_tail(token: &str) -> Value {
+                    let summary = state(token);
+                    assert_eq!(FORTUNA_STATUS_OK, summary.status, "{}", summary.body);
+                    body_of(&summary)["data"]["outboxTail"].clone()
+                }
+
+                #[test]
+                fn given_a_new_copy_when_state_is_read_then_outbox_tail_is_zero() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+
+                    assert_eq!(json!(0), outbox_tail(&copy.token));
+                    end(path);
+                }
+
+                #[test]
+                fn given_two_writes_one_settled_when_state_is_read_then_outbox_tail_is_the_second_sequence()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let account = created_id(&write_as(
+                        fortuna_api_accounts_post,
+                        &copy.token,
+                        json!({}),
+                        new_account(),
+                    ));
+                    edit(&copy.token, RENT_PAYMENT);
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(2, entries.len(), "{entries:?}");
+                    let settled = call(
+                        fortuna_replica_settle,
+                        &json!({"token": copy.token, "route": {"sequence": entries[0]["sequence"]},
+                            "body": {"versions": {account.clone(): 101}, "purged": [],
+                                "superseded": {}, "records": []}})
+                        .to_string(),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, settled.status, "{}", settled.body);
+
+                    assert_eq!(entries[1]["sequence"], outbox_tail(&copy.token));
+                    assert_eq!(1, entries_of(&copy.token).len());
+                    end(path);
+                }
+
+                #[test]
+                fn given_an_entry_refused_into_the_conflicts_when_state_is_read_then_outbox_tail_is_unchanged()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    edit(&copy.token, RENT_PAYMENT);
+                    let entries = entries_of(&copy.token);
+                    let before = outbox_tail(&copy.token);
+                    assert_eq!(entries[0]["sequence"], before);
+
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+
+                    assert!(entries_of(&copy.token).is_empty());
+                    assert_eq!(before, outbox_tail(&copy.token));
+                    end(path);
                 }
 
                 fn refuse(token: &str, sequence: &Value, refusal: Value) -> Response {

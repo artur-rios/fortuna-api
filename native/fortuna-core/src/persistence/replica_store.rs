@@ -489,6 +489,15 @@ impl NativeStore {
             let to_refresh = statement
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            // AUTOINCREMENT keeps the highest sequence ever assigned, however many entries left.
+            let outbox_tail = connection
+                .query_row(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'native_replica_outbox'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(0);
             Ok(Some(json!({
                 "serverAddress": address,
                 "subject": subject,
@@ -497,6 +506,7 @@ impl NativeStore {
                 "conflicts": conflicts,
                 "missingAttachments": missing,
                 "toRefresh": to_refresh,
+                "outboxTail": outbox_tail,
             })))
         })
     }

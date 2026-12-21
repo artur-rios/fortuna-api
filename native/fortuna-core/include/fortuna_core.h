@@ -128,7 +128,8 @@ int fortuna_api_local_accounts_authenticate(const char *request_json, char **res
 
 /**
  * `GET /api/replica`, core-only (not in `fortuna_capabilities`): the local copy's summary,
- * `{serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh}`.
+ * `{serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh,
+ * outboxTail}`.
  *
  * Request: `{"token":"..."}`. Answers 409 `not-a-replica` in a core without a copy and 401 for a
  * token that is not the copy's owner's. The response is library-owned and must be released with
