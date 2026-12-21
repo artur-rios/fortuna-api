@@ -7,8 +7,8 @@ using ArturRios.Fortuna.Domain.Auditing;
 using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Currencies;
-using ArturRios.Fortuna.Domain.Sync;
 using ArturRios.Fortuna.Domain.Ingestion;
+using ArturRios.Fortuna.Domain.Sync;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Domain.Users;
 using ArturRios.Fortuna.Shared.Attachments;
@@ -70,16 +70,23 @@ public sealed class UserDataPurgeTests
         await using var database = await BillingTestDatabase.CreateAsync(provider);
         var objects = new MemoryObjectStore();
         Seeded seeded;
+        var tombstoneId = Guid.NewGuid();
         await using (var context = database.CreateContext())
         {
             seeded = await SeedAsync(context, objects, ended: Now.AddDays(-31));
             foreach (var userId in new[] { seeded.UserId, seeded.OtherUserId })
             {
+                if (!await context.SyncAccounts.AnyAsync(item => item.UserId == userId))
+                {
+                    context.SyncAccounts.Add(new SyncAccount(userId));
+                }
+
                 context.ReplayReceipts.Add(new ReplayReceipt(userId, Guid.NewGuid().ToString(), Now.AddDays(-1)));
                 context.SyncSuperseded.Add(new SyncSuperseded(
                     userId, Guid.NewGuid().ToString(), Guid.NewGuid(), Guid.NewGuid(), Now.AddDays(-1)));
                 context.SyncChanges.Add(new SyncChange(
-                    userId, "transactions", Guid.NewGuid(), 1, SyncChangeKind.Purge, null, Now.AddDays(-1)));
+                    userId, "transactions", userId == seeded.UserId ? tombstoneId : Guid.NewGuid(), 1, SyncChangeKind.Purge,
+                    null, Now.AddDays(-1)));
             }
 
             await context.SaveChangesAsync();
@@ -90,7 +97,9 @@ public sealed class UserDataPurgeTests
         await using var assertion = database.CreateContext();
         Assert.False(await assertion.ReplayReceipts.AnyAsync(item => item.UserId == seeded.UserId));
         Assert.False(await assertion.SyncSuperseded.AnyAsync(item => item.UserId == seeded.UserId));
-        Assert.True(await assertion.SyncChanges.AnyAsync(item => item.UserId == seeded.UserId));
+        Assert.True(await assertion.SyncChanges.AnyAsync(item =>
+            item.UserId == seeded.UserId && item.PublicId == tombstoneId));
+        Assert.True(await assertion.SyncAccounts.AnyAsync(item => item.UserId == seeded.UserId));
         Assert.True(await assertion.ReplayReceipts.AnyAsync(item => item.UserId == seeded.OtherUserId));
         Assert.True(await assertion.SyncSuperseded.AnyAsync(item => item.UserId == seeded.OtherUserId));
         Assert.True(await assertion.SyncChanges.AnyAsync(item => item.UserId == seeded.OtherUserId));

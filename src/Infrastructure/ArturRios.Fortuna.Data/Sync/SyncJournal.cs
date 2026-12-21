@@ -54,8 +54,7 @@ public static class SyncJournal
     {
         RequireTransaction(context);
         await context.SyncChanges.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
-        await context.ReplayReceipts.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
-        await context.SyncSuperseded.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
+        await ForgetReplaysAsync(context, userId, cancellationToken);
         await context.SyncAccounts.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
     }
 
