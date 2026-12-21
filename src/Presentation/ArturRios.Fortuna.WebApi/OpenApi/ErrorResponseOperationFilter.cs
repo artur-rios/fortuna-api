@@ -544,14 +544,17 @@ public sealed class ErrorResponseOperationFilter : IOperationFilter
         {
             StatusCodes.Status409Conflict =>
                 "An id sent in `Fortuna-Assigned-Ids` is already used by another account, or by another resource of " +
-                $"this account (`data.code` is `{SyncRefusal.IdTaken}`); the write is not applied.",
+                $"this account (`data.code` is `{SyncRefusal.IdTaken}`), or `Fortuna-Copy-Cursor` names another " +
+                $"account than the caller's current one: the copy's account was erased (`data.code` is " +
+                $"`{SyncRefusal.CopyAccountErased}`); the write is not applied.",
             StatusCodes.Status412PreconditionFailed =>
                 "The record's current version is greater than the one `If-Match` names " +
                 $"(`data.code` is `{SyncRefusal.ChangedSince}`); the write is not applied.",
             _ =>
                 "A local copy header is refused: `Fortuna-Assigned-Ids` is not a JSON object of role to GUID " +
-                $"(`data.code` is `{SyncRefusal.InvalidAssignedIds}`), `Fortuna-Replay-Id` is not a GUID, or " +
-                "`If-Match` is not a version (the last two carry no code)."
+                $"(`data.code` is `{SyncRefusal.InvalidAssignedIds}`), `Fortuna-Copy-Cursor` is missing or is not a " +
+                $"cursor next to a `Fortuna-Replay-Id` (`data.code` is `{SyncRefusal.InvalidCursor}`), " +
+                "`Fortuna-Replay-Id` is not a GUID, or `If-Match` is not a version (the last two carry no code)."
         },
         ErrorSource.SyncReplay =>
             "The request with this `Fortuna-Replay-Id` is still being applied (`ReplayInProgress`); send it again " +

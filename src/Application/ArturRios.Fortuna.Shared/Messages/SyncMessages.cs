@@ -9,6 +9,8 @@ public static class SyncMessages
     public const string ChangedSince = "The record changed since the version the request was based on.";
     public const string InvalidCursor = "The cursor or the page asked for is not valid.";
     public const string CursorExpired = "The cursor is older than the changes the server still keeps; start again.";
+    public const string CopyAccountErased = "This copy belongs to an account that was erased.";
+    public const string CopyCursorInvalid = "The Fortuna-Copy-Cursor header is missing or is not a cursor.";
     public const string LocalCopiesDisabled = "Local copies are not enabled on this server.";
     public const string ReplayIdMalformed = "Fortuna-Replay-Id must be a GUID.";
     public const string IfMatchMalformed = "If-Match must be a version: a non-negative whole number in quotes.";

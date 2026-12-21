@@ -13,6 +13,7 @@ public sealed class SyncRefusal
     public const string ChangedSince = "changed-since";
     public const string CursorExpired = "cursor-expired";
     public const string InvalidCursor = "invalid-cursor";
+    public const string CopyAccountErased = "copy-account-erased";
 
     private static readonly IReadOnlyDictionary<string, string> CodesByMessage = new Dictionary<string, string>
     {
@@ -20,7 +21,9 @@ public sealed class SyncRefusal
         [SyncMessages.IdTaken] = IdTaken,
         [SyncMessages.ChangedSince] = ChangedSince,
         [SyncMessages.CursorExpired] = CursorExpired,
-        [SyncMessages.InvalidCursor] = InvalidCursor
+        [SyncMessages.InvalidCursor] = InvalidCursor,
+        [SyncMessages.CopyAccountErased] = CopyAccountErased,
+        [SyncMessages.CopyCursorInvalid] = InvalidCursor
     };
 
     /// <summary>The refusal's code, e.g. <c>changed-since</c>.</summary>

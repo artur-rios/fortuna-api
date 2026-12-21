@@ -844,6 +844,7 @@ public sealed class ReplayReceiptTests : IAsyncLifetime
         }
 
         request.Headers.TryAddWithoutValidation(SyncHeaders.ReplayId, replayId.ToString("D"));
+        request.Headers.TryAddWithoutValidation(SyncHeaders.CopyCursor, await SyncTestHost.CopyCursorAsync(client));
         if (assigned is not null)
         {
             request.Headers.TryAddWithoutValidation(SyncHeaders.AssignedIds,
@@ -869,6 +870,7 @@ public sealed class ReplayReceiptTests : IAsyncLifetime
             Content = form
         };
         request.Headers.TryAddWithoutValidation(SyncHeaders.ReplayId, replayId.ToString("D"));
+        request.Headers.TryAddWithoutValidation(SyncHeaders.CopyCursor, await SyncTestHost.CopyCursorAsync(client));
 
         return await client.SendAsync(request);
     }

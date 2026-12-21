@@ -20,6 +20,11 @@ namespace ArturRios.Fortuna.WebApi.Sync;
 ///             transaction the request opens takes its account's counter lock first (the lock order). With sync off
 ///             both are ignored.
 ///         </item>
+///         <item>
+///             With sync on and a replay id, <c>Fortuna-Copy-Cursor</c>: 400 <c>invalid-cursor</c> when missing or not a
+///             cursor, 409 <c>copy-account-erased</c> when it names another account than the caller's current one (the
+///             copy's account was erased), before anything runs and before any receipt answers (FR-SY-35).
+///         </item>
 ///     </list>
 ///     Runs after <c>SubscriptionGateMiddleware</c>, so the actor's profile exists.
 /// </summary>
@@ -64,11 +69,41 @@ public sealed class SyncRequestMiddleware(RequestDelegate next)
             replayId = replay.ToString("D");
         }
 
+        Guid? account = null;
+        if (sync.Enabled)
+        {
+            account = (await profiles.ResolveAsync())?.Id;
+        }
+
+        if (replayId is not null)
+        {
+            if (!headers.TryGetValue(SyncHeaders.CopyCursor, out var cursorHeader) ||
+                !SyncCursor.TryDecode(cursorHeader.ToString(), out var cursor))
+            {
+                await RefuseAsync(
+                    context,
+                    SyncRefusalExceptionFilter.Body(SyncRefusal.InvalidCursor, SyncMessages.CopyCursorInvalid));
+
+                return;
+            }
+
+            // Provisioning runs first, so a missing profile here only follows an erasure: the copy's account is gone.
+            if (cursor.AccountId != account)
+            {
+                await RefuseAsync(
+                    context,
+                    SyncRefusalExceptionFilter.Body(SyncRefusal.CopyAccountErased, SyncMessages.CopyAccountErased),
+                    StatusCodes.Status409Conflict);
+
+                return;
+            }
+        }
+
         request.AssignedIds = assigned;
         if (sync.Enabled)
         {
             request.ReplayId = replayId;
-            request.AccountId = (await profiles.ResolveAsync())?.Id;
+            request.AccountId = account;
         }
 
         var response = context.Response;
@@ -86,9 +121,12 @@ public sealed class SyncRequestMiddleware(RequestDelegate next)
         HttpMethods.IsPost(method) || HttpMethods.IsPut(method) || HttpMethods.IsPatch(method) ||
         HttpMethods.IsDelete(method);
 
-    private static async Task RefuseAsync<T>(HttpContext context, DataOutput<T> body)
+    private static async Task RefuseAsync<T>(
+        HttpContext context,
+        DataOutput<T> body,
+        int status = StatusCodes.Status400BadRequest)
     {
-        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+        context.Response.StatusCode = status;
         await context.Response.WriteAsJsonAsync(body, context.RequestAborted);
     }
 }

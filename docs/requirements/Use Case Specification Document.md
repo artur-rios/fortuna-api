@@ -3201,12 +3201,12 @@ account's changes commit in sequence order (FR-SY-02).
 | **Description** | Apply on the server, once, a write first made in a local copy, keeping the identifiers the device assigned |
 | **Preconditions** | The client is signed in as the Heimdall subject the copy was made for (BR-60); with payments enabled, the owner's subscription admits the server |
 | **Postconditions** | The write is applied once, or refused with nothing changed; either answer is kept as the replay's receipt |
-| **Requirements** | FR-SY-10 through FR-SY-18, FR-SY-20 |
+| **Requirements** | FR-SY-10 through FR-SY-18, FR-SY-20, FR-SY-35 |
 
 **Main Flow**
 
 1. The client sends the outbox entry's request — its method, route, query and body — with
-   `Fortuna-Replay-Id`, `Fortuna-Assigned-Ids` and, for an update, delete, restore or purge, `If-Match`
+   `Fortuna-Replay-Id`, `Fortuna-Copy-Cursor`, `Fortuna-Assigned-Ids` and, for an update, delete, restore or purge, `If-Match`
    with the version the device based it on.
 2. Fortuna finds no receipt for the replay identifier in the account.
 3. Fortuna finds the target's current version not greater than `If-Match`.
@@ -3230,10 +3230,11 @@ account's changes commit in sequence order (FR-SY-02).
 | AF-06 | An assigned identifier is not a well-formed GUID | `400 Bad Request`, naming the header |
 | AF-07 | The write finds a statement, counterparty, tag, category, the "Transfers" category or a recurring occurrence by its natural key | The existing record is used; `Fortuna-Superseded` maps the device's identifier to it, and the device rewrites its references |
 | AF-08 | An assigned identifier is neither created under nor superseded | It is dropped; the device removes its record, and the server's own arrives through the feed |
-| AF-09 | The server refuses the write by its rules (`400`, `403`, `404`, `409`, `413`, `422`) | The refusal is answered as to any client and kept as the receipt; the client moves the entry to the conflict list (UC-98 AF-04) |
+| AF-09 | The server refuses the write by its rules (`400`, `403`, `404`, `409`, `413`, `422`), other than AF-13 | The refusal is answered as to any client and kept as the receipt; the client moves the entry to the conflict list (UC-98 AF-04) |
 | AF-10 | A foreign-currency amount is converted at the server's own rate | Applied; the server's figure reaches the device through the feed and is not a conflict |
 | AF-11 | A write carries no `If-Match` | It behaves as any write: the last writer wins |
 | AF-12 | With payments enabled, the subscription does not admit the server | `402 Payment Required`, code `subscription-required`; nothing is applied, the client pauses and keeps the entry |
+| AF-13 | The copy's feed cursor is missing or malformed, or names another account than the caller's current one (FR-SY-35) | `400 Bad Request`, code `invalid-cursor`, or `409 Conflict`, code `copy-account-erased` (the copy's account was erased); refused before the write runs, so nothing changes and no receipt is kept, and the client does not move the entry to the conflict list |
 
 `Fortuna-Assigned-Ids` is honoured on every write from any client; a client in server-only mode sends none,
 and its writes behave as before. File imports are not replayed: in a local copy they are sent to the

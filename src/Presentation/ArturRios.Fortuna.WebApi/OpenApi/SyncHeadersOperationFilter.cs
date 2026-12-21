@@ -34,6 +34,11 @@ public sealed class SyncHeadersOperationFilter : IOperationFilter
             "second delivery gets the first one's answer, with `Fortuna-Replayed: true`. Used only while " +
             "`FORTUNA_SYNC_ENABLED` is on, ignored otherwise; not a GUID is refused (400). While the first delivery " +
             "is still being applied the answer is 503 with `Retry-After`."));
+        operation.Parameters.Add(Parameter(
+            SyncHeaders.CopyCursor,
+            new OpenApiSchema { Type = JsonSchemaType.String },
+            "The copy's feed cursor. Required with `Fortuna-Replay-Id` while sync is on; a cursor of another " +
+            "account is refused with 409 `copy-account-erased`."));
         if (SyncWriteRoutes.NamesRecord(context.ApiDescription))
         {
             operation.Parameters.Add(Parameter(
