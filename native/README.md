@@ -161,6 +161,7 @@ are synchronized.
 | `fortuna_replica_end` | `{"token":"...","body":{"keep":true}}` | `200` |
 
 The `fortuna_replica_*` exports are core-only (see Local copies): they are not in `fortuna_capabilities`.
+
 The header additionally contains 118 concrete route functions generated from the checked-in OpenAPI
 contract. Their deterministic names end in the lowercase HTTP method; for example,
 `fortuna_api_transactions_by_id_put` mirrors `PUT /api/transactions/{id}`. An authenticated call
@@ -508,8 +509,9 @@ not generated, and described in full in the header's doc comments. Core schema v
 - **Marker and start.** A `native_replica` row is the marker (server address, subject, cursor, the device key's
   hash). `fortuna_replica_start` makes an empty core a copy of the account in a personal-data archive written by a
   sync-enabled server (its manifest has `syncCursor` and `syncSequence`); restored records take the manifest's
-  `syncSequence` as their version. Without a local account or records, else `409 core-not-empty`; an archive that
-  isn't a local-copy archive is refused with `400` at the call. A start that fails later is undone and its poll
+  `syncSequence` as their version. Without a local account or records, else `409 core-not-empty`; an archive over
+  the data-import size limit answers `413` before it is read, and one that isn't a local-copy archive is refused
+  with `400` at the call. A start that fails later is undone and its poll
   (`GET /api/me/data-import/{jobId}`, with the token the start answered) then answers `404`. The start keeps one
   data-import audit row. Without a marker, every other replica export answers `409 not-a-replica`.
 - **Device key.** The base64 of 32 bytes the app keeps; only its SHA-256 is stored, and the key and the request
@@ -523,11 +525,16 @@ not generated, and described in full in the header's doc comments. Core schema v
   archive add none, and nothing a replica export writes adds an outbox or audit entry.
 - **Catching up.** `fortuna_replica_changes` applies a page of `GET /api/sync/changes` verbatim and stores the
   cursor; `fortuna_replica_records` applies records read by id. Both refuse with `409 outbox-not-empty` while a
-  write waits for the server (for `records`, only one that names one of its ids).
+  write waits for the server (for `records`, only one that names one of its ids, and the ids stay in `toRefresh`:
+  the app sends first and refreshes them once those entries settled or became conflicts).
 - **Settling.** `fortuna_replica_settle` takes the server's `Fortuna-Versions` and `Fortuna-Superseded` answers as
-  `{versions, purged, superseded, records}`: superseded ids are rewritten, `records` (the observed ids' bodies)
-  applied, versions stored and substituted into later entries' base versions, purged ids removed. Observed ids are
-  never substituted, so an edit queued against the old body is refused by the server (`412 changed-since`).
+  `{versions, purged, superseded, records}`: superseded ids are rewritten, `records` applied, versions stored and
+  substituted into later entries' base versions, purged ids removed. It takes a version without its body only for
+  the entry's target and the records the write created under the device's ids; every other record the server
+  versions (observed ids, superseded server records, a charge's statement, what a reassignment or merge moved)
+  keeps its version unless the app passes its body, read with `GET /api/sync/records`, in `records`. Ids in
+  `records` are never substituted, so an edit queued against the old body is refused by the server
+  (`412 changed-since`), never applied over a body this device has not seen.
 - **Conflicts.** `fortuna_replica_refuse` moves the refused entry and every later entry that names or touched its
   records to the conflicts (a dependant: code `depends-on-refused-change`) and answers the ids to read again, kept in
   the state's `toRefresh`. `fortuna_replica_conflicts` lists them, `fortuna_replica_discard` removes one and
