@@ -134,6 +134,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   dangling reference; one left by a hand-edited database is written as `null` (or dropped from a list), and a required
   one fails the export naming it.
 
+### Fixed
+
+- The deletion of an ended subscription's data (30 days after it ends) also deletes the account's replay receipts,
+  whose response bodies hold personal data, and its superseded-id mappings; they were kept up to 90 days. The
+  tombstones stay, so the account's local copies still learn of the deletion.
+
 ## [4.5.1] - 2026-12-19
 
 ### Fixed

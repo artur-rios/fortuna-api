@@ -59,6 +59,18 @@ public static class SyncJournal
         await context.SyncAccounts.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
     }
 
+    /// <summary>
+    ///     Deletes the replay receipts (whose response bodies hold personal data) and the superseded-id mappings of
+    ///     <paramref name="userId" />'s account, keeping its journal rows (the tombstones) and its counter: the account
+    ///     stays and its devices still learn of what was deleted.
+    /// </summary>
+    public static async Task ForgetReplaysAsync(AppDbContext context, long userId, CancellationToken cancellationToken)
+    {
+        RequireTransaction(context);
+        await context.ReplayReceipts.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
+        await context.SyncSuperseded.Where(item => item.UserId == userId).ExecuteDeleteAsync(cancellationToken);
+    }
+
     private static async Task RecordAsync(
         AppDbContext context,
         long userId,

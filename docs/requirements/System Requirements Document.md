@@ -524,7 +524,7 @@ headers in §5.12 and the core's replica operations in §5.13.
 | FR-SY-19 | The system shall offer local copies only while its configuration enables them (`FORTUNA_SYNC_ENABLED`, off by default), and shall refuse to start with them enabled unless it runs on PostgreSQL with Heimdall sign-in and local accounts disabled; it shall say whether they are enabled in `GET /api/server` (FR-BL-02), and while they are not it shall answer the sync routes `404 Not Found` and write no change journal |
 | FR-SY-20 | With payments enabled, the sync routes shall need the user's subscription to admit the server, as every route on the user's financial data does (FR-BL-11): otherwise `402 Payment Required`, code `subscription-required`. A grant admits the server; without payments nothing is gated |
 | FR-SY-21 | The system shall read the account's cursor before it builds a personal-data archive (FR-EX-09) and report that cursor with the finished archive, so that a local copy started from the archive takes in through the feed every change made after that read |
-| FR-SY-22 | The system shall remove, once a day, the tombstones and replay receipts older than their retention (IR-32); an account's erasure (FR-RL-12) shall remove its journal rows, counter and receipts with it, while the deletion of FR-BL-16 and a replace-mode archive import leave a tombstone for each record they remove |
+| FR-SY-22 | The system shall remove, once a day, the tombstones and replay receipts older than their retention (IR-32); an account's erasure (FR-RL-12) shall remove its journal rows, counter and receipts with it, while the deletion of FR-BL-16 and a replace-mode archive import leave a tombstone for each record they remove, and the deletion of FR-BL-16 also removes the account's replay receipts and superseded-id mappings |
 | FR-SY-23 | The native core shall hold a local copy only once started as one, and keep then a replica marker with the server's address, the Heimdall subject the copy was made for and the cursor, which it reports, so that the client replays the outbox only under that subject's session (BR-60); a replica operation (§5.13) other than starting a copy shall answer `409 Conflict`, code `not-a-replica`, outside a local copy |
 | FR-SY-24 | The native core shall take, when a local copy is started, a device key of 32 random bytes, which the client keeps in the platform's secure store beside the session token, keep only its hash, and open a session on the copy with that key and no password. The key authenticates the client to the core; the database file is not encrypted on disk, as in free local mode |
 | FR-SY-25 | The native core shall fill the assigned-identifier map (FR-SY-10) for every write it executes, with the identifiers it assigned, derived records' included, and return it with the response |
@@ -1375,7 +1375,8 @@ outcome and time; deleting the mapping makes all retained entries unlinkable.
 
 **The change journal follows the records it tracks.** A hard delete, and every other purge, leaves a
 tombstone in the change journal so that a device with a local copy learns of it; the deletion of an ended
-subscription's data (FR-BL-16) and a replace-mode archive import leave one for each record they remove.
+subscription's data (FR-BL-16) and a replace-mode archive import leave one for each record they remove; the
+deletion of FR-BL-16 also removes the account's replay receipts and superseded-id mappings.
 Tombstones are kept 180 days (`FORTUNA_SYNC_TOMBSTONE_DAYS`) and replay receipts 90 days
 (`FORTUNA_SYNC_RECEIPT_DAYS`); the daily clean-up then removes them (FR-SY-09, FR-SY-16, FR-SY-22). An
 account's erasure removes its journal rows, its sequence counter and its replay receipts with the rest of

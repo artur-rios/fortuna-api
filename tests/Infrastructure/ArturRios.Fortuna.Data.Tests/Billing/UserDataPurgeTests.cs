@@ -7,6 +7,7 @@ using ArturRios.Fortuna.Domain.Auditing;
 using ArturRios.Fortuna.Domain.Billing;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Currencies;
+using ArturRios.Fortuna.Domain.Sync;
 using ArturRios.Fortuna.Domain.Ingestion;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Domain.Users;
@@ -58,6 +59,41 @@ public sealed class UserDataPurgeTests
         Assert.Null(deletion.CompletedAt);
         Assert.True(await assertion.AuditEntries.AnyAsync(item =>
             item.SubjectReference == seeded.AuditReference && item.Operation == EfUserDataPurge.AuditOperation));
+    }
+
+    [FunctionalTheory]
+    [InlineData(BillingTestDatabase.Sqlite)]
+    [InlineData(BillingTestDatabase.PostgreSql)]
+    public async Task GivenAnAccountWithReplayReceiptsAndSupersededMappings_WhenItsDataIsPurged_ThenBothAreDeletedAndItsTombstonesStay(
+        string provider)
+    {
+        await using var database = await BillingTestDatabase.CreateAsync(provider);
+        var objects = new MemoryObjectStore();
+        Seeded seeded;
+        await using (var context = database.CreateContext())
+        {
+            seeded = await SeedAsync(context, objects, ended: Now.AddDays(-31));
+            foreach (var userId in new[] { seeded.UserId, seeded.OtherUserId })
+            {
+                context.ReplayReceipts.Add(new ReplayReceipt(userId, Guid.NewGuid().ToString(), Now.AddDays(-1)));
+                context.SyncSuperseded.Add(new SyncSuperseded(
+                    userId, Guid.NewGuid().ToString(), Guid.NewGuid(), Guid.NewGuid(), Now.AddDays(-1)));
+                context.SyncChanges.Add(new SyncChange(
+                    userId, "transactions", Guid.NewGuid(), 1, SyncChangeKind.Purge, null, Now.AddDays(-1)));
+            }
+
+            await context.SaveChangesAsync();
+
+            Assert.True(await Purge(context, objects).PurgeEndedAsync(seeded.UserId, Now, CancellationToken.None));
+        }
+
+        await using var assertion = database.CreateContext();
+        Assert.False(await assertion.ReplayReceipts.AnyAsync(item => item.UserId == seeded.UserId));
+        Assert.False(await assertion.SyncSuperseded.AnyAsync(item => item.UserId == seeded.UserId));
+        Assert.True(await assertion.SyncChanges.AnyAsync(item => item.UserId == seeded.UserId));
+        Assert.True(await assertion.ReplayReceipts.AnyAsync(item => item.UserId == seeded.OtherUserId));
+        Assert.True(await assertion.SyncSuperseded.AnyAsync(item => item.UserId == seeded.OtherUserId));
+        Assert.True(await assertion.SyncChanges.AnyAsync(item => item.UserId == seeded.OtherUserId));
     }
 
     [FunctionalTheory]
