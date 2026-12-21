@@ -748,6 +748,45 @@ pub(crate) fn discard(request_json: *const c_char) -> (c_int, String) {
     }
 }
 
+/// What the server answered for a conflict's Redo it accepted (contract section 4, conflict
+/// settle): the `Fortuna-Superseded` map, and as `records` the bodies the app read before
+/// settling. Either may be left out; any other key (`versions`, `purged` and `range` among
+/// them: no version is substituted here) is refused.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConflictSettlement {
+    #[serde(default)]
+    pub(crate) superseded: BTreeMap<Uuid, Uuid>,
+    #[serde(default)]
+    pub(crate) records: Vec<Change>,
+}
+
+const CONFLICT_SETTLEMENT_INVALID: &str =
+    "The body must be the server's answer to the Redo: {superseded, records}, with GUID ids.";
+
+/// `POST /api/replica/conflicts/{id}/settle`: a conflict's Redo, accepted by the server, brought
+/// into the copy (see [`ConflictSettlement`]) in one transaction, and the conflict removed.
+pub(crate) fn conflict_settle(request_json: *const c_char) -> (c_int, String) {
+    let (core, mut request) = match copy_request(request_json) {
+        Ok(session) => session,
+        Err(refused) => return refused,
+    };
+    let Ok(settlement) =
+        serde_json::from_value::<ConflictSettlement>(request.body.take().unwrap_or(Value::Null))
+    else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, CONFLICT_SETTLEMENT_INVALID);
+    };
+    let Some(id) = route_conflict(request.route.get("id")) else {
+        return failure(FORTUNA_STATUS_NOT_FOUND, CONFLICT_NOT_FOUND);
+    };
+    match core.store.settle_conflict(&id, &settlement) {
+        Ok(SettleOutcome::Settled) => no_content("The conflict was settled."),
+        Ok(SettleOutcome::NotFound) => failure(FORTUNA_STATUS_NOT_FOUND, CONFLICT_NOT_FOUND),
+        Ok(SettleOutcome::Refused(reason)) => failure(FORTUNA_STATUS_BAD_REQUEST, &reason),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
 /// `PUT /api/replica/conflicts/{id}`: a conflict's Redo, refused again by the server, keeps its
 /// place with the new reason.
 pub(crate) fn conflict_refused(request_json: *const c_char) -> (c_int, String) {

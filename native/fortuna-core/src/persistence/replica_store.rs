@@ -1696,6 +1696,67 @@ fn remove_record(
     purge_row(connection, user, None, id, applied).map_err(|_| StoreError)
 }
 
+/// The owner of the copy, from its marker.
+fn replica_user(connection: &Connection) -> Result<String, StoreError> {
+    connection
+        .query_row(
+            "SELECT user_id FROM native_replica WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError)
+}
+
+/// What a write the server accepted brings into the copy of `user`, in `connection`'s
+/// transaction, before anything else of its settlement: (1) each of `superseded`'s device ids
+/// is rewritten to the server's in every record, every entry and conflict but `skipped` (the
+/// one being settled) and every statement to recompute, and its record removed when the
+/// server's is stored or carried by `records`, else re-keyed; (2) `records` are applied
+/// verbatim, each at its own version (see [`apply_records_on`]). What step 1 changed is noted
+/// in `applied`, for the caller to derive and recompute. Answers [`ApplyOutcome::Refused`] when
+/// a record is refused, after which the caller must not commit.
+fn bring_in(
+    connection: &Connection,
+    user: &str,
+    skipped: i64,
+    superseded: &BTreeMap<Uuid, Uuid>,
+    records: &[Change],
+    applied: &mut Applied,
+) -> Result<ApplyOutcome, StoreError> {
+    let carried: BTreeSet<String> = records
+        .iter()
+        .filter(|record| record.kind == UPSERT)
+        .filter_map(|record| canonical_uuid(&record.id))
+        .collect();
+    // 1. Superseded: the server's id replaces the device's everywhere.
+    for (device, server) in superseded {
+        if device == server {
+            continue;
+        }
+        let (from, to) = (device.to_string(), server.to_string());
+        rewrite_records(connection, user, &from, &to)?;
+        for table in ENTRY_TABLES {
+            rewrite_entries(connection, table, skipped, &from, &to)?;
+        }
+        connection
+            .execute(
+                "UPDATE OR IGNORE native_replica_dirty_statement SET statement_id = ?2
+                 WHERE statement_id = ?1",
+                params![from, to],
+            )
+            .and_then(|_| {
+                connection.execute(
+                    "DELETE FROM native_replica_dirty_statement WHERE statement_id = ?1",
+                    [&from],
+                )
+            })
+            .map_err(|_| StoreError)?;
+        supersede_record(connection, user, &from, &to, carried.contains(&to), applied)?;
+    }
+    // 2. Records: the bodies the app read from the server, verbatim, each at its own version.
+    apply_records_on(connection, user, records)
+}
+
 /// See [`NativeStore::settle_entry`]: the settlement of the entry `sequence`, in `connection`'s
 /// transaction, which the caller commits only when it answers [`SettleOutcome::Settled`].
 fn settle_on(
@@ -1703,13 +1764,7 @@ fn settle_on(
     sequence: i64,
     settlement: &Settlement,
 ) -> Result<SettleOutcome, StoreError> {
-    let user: String = connection
-        .query_row(
-            "SELECT user_id FROM native_replica WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|_| StoreError)?;
+    let user = replica_user(connection)?;
     let Some((assigned, target)) = connection
         .query_row(
             "SELECT assigned_ids_json, target_id FROM native_replica_outbox WHERE sequence = ?1",
@@ -1731,48 +1786,15 @@ fn settle_on(
         .iter()
         .filter_map(|record| canonical_uuid(&record.id))
         .collect();
-    let carried: BTreeSet<String> = settlement
-        .records
-        .iter()
-        .filter(|record| record.kind == UPSERT)
-        .filter_map(|record| canonical_uuid(&record.id))
-        .collect();
     let mut applied = Applied::default();
-    // 1. Superseded: the server's id replaces the device's everywhere.
-    for (device, server) in &settlement.superseded {
-        if device == server {
-            continue;
-        }
-        let (from, to) = (device.to_string(), server.to_string());
-        rewrite_records(connection, &user, &from, &to)?;
-        for table in ENTRY_TABLES {
-            rewrite_entries(connection, table, sequence, &from, &to)?;
-        }
-        connection
-            .execute(
-                "UPDATE OR IGNORE native_replica_dirty_statement SET statement_id = ?2
-                 WHERE statement_id = ?1",
-                params![from, to],
-            )
-            .and_then(|_| {
-                connection.execute(
-                    "DELETE FROM native_replica_dirty_statement WHERE statement_id = ?1",
-                    [&from],
-                )
-            })
-            .map_err(|_| StoreError)?;
-        supersede_record(
-            connection,
-            &user,
-            &from,
-            &to,
-            carried.contains(&to),
-            &mut applied,
-        )?;
-    }
-    // 2. Records: the observed ids' bodies, verbatim, each at its own version.
-    if let ApplyOutcome::Refused(reason) = apply_records_on(connection, &user, &settlement.records)?
-    {
+    if let ApplyOutcome::Refused(reason) = bring_in(
+        connection,
+        &user,
+        sequence,
+        &settlement.superseded,
+        &settlement.records,
+        &mut applied,
+    )? {
         return Ok(SettleOutcome::Refused(reason));
     }
     // 3. Versions, only of the records whose server body this device holds by construction:

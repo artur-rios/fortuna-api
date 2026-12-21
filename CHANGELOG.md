@@ -102,11 +102,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Local copies in the native core (UC-96 … UC-99): a core restored from a sync-enabled server's personal-data
   archive keeps the account offline and prepares its changes for the server.
-  - **Exports:** 14 core-only `fortuna_replica_*` exports (state, start, open, outbox, changes, records, settle,
-    refuse, conflicts, discard, conflict_refused, attachments_missing, attachment_content, end), not in
-    `fortuna_capabilities`; the 118 route exports are unchanged.
+  - **Exports:** 16 core-only `fortuna_replica_*` exports (state, start, open, outbox, changes, records, settle,
+    refuse, conflicts, discard, conflict_refused, conflict_settle, attachments_missing, attachment_content, end,
+    forget), not in `fortuna_capabilities`; the 118 route exports are unchanged.
   - **Outbox:** every write in a copy is recorded with its replay id, assigned ids and base versions, and settled
     with the server's versions or moved to the conflicts when refused, with the writes that depend on it.
+  - **Redo:** a conflict the server accepted on a Redo is settled into the copy (`conflict_settle`): the ids the
+    server superseded are rewritten in the records, the pending writes and the other conflicts, and the server's
+    records are stored at their versions.
   - **Refusals:** `not-a-replica`, `core-not-empty`, `outbox-not-empty`, `replica-server-only` (imports, import
     jobs, reconciliation, manual rates, data import, erasure and local accounts run on the server) and
     `attachment-not-downloaded`.

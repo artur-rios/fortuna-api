@@ -357,6 +357,24 @@ int fortuna_replica_end(const char *request_json, char **response_json);
 int fortuna_replica_forget(const char *request_json, char **response_json);
 
 /**
+ * `POST /api/replica/conflicts/{id}/settle`, core-only (not in `fortuna_capabilities`): brings a
+ * conflict's Redo, accepted by the server, into the copy.
+ *
+ * Request: `{"token":"...","route":{"id":"<conflict id>"},"body":{"superseded":{"<device id>":
+ * "<server id>"},"records":[Change]}}`, either key optional. In one transaction: each superseded
+ * device id is rewritten to the server's in every record, pending entry, other conflict and
+ * statement to recompute, as `fortuna_replica_settle` does; `records` are applied verbatim at
+ * their own versions, with no outbox guard, and leave the ids to refresh; the conflict is
+ * removed. No version is substituted into any entry's base versions, and nothing written is an
+ * outbox or audit entry. Answers 204 with `data: null`; 400 for any other key (`versions`,
+ * `purged`, `range`, …), an id that is not a GUID or a record the core refuses, changing
+ * nothing; 404 for an unknown id, as `fortuna_replica_discard` does; 409 `not-a-replica` in a
+ * core without a copy and 401 for a token that is not the copy's owner's. The response is
+ * library-owned and must be released with `fortuna_string_free`.
+ */
+int fortuna_replica_conflict_settle(const char *request_json, char **response_json);
+
+/**
  * Mirror `GET /api/accounts/{id}` for the authenticated native local account.
  *
  * Transport metadata and route values are carried in one JSON object:

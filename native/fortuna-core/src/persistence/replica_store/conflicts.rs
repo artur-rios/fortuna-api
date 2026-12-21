@@ -4,14 +4,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    ENTRY_COLUMNS, NativeStore, OutboxEntry, StoreError, entry_names_any, entry_of, outbox_on,
+    Applied, ApplyOutcome, ENTRY_COLUMNS, NativeStore, OutboxEntry, SettleOutcome, StoreError,
+    bring_in, derive_applied, entry_names_any, entry_of, outbox_on, recompute_statements,
+    replica_user,
 };
-use crate::replica::{DEPENDS_ON_REFUSED, DEPENDS_ON_REFUSED_MESSAGE, ServerRefusal};
+use crate::replica::{
+    ConflictSettlement, DEPENDS_ON_REFUSED, DEPENDS_ON_REFUSED_MESSAGE, ServerRefusal,
+};
 
 /// A refused entry, as `native_replica_conflict` stores it.
 struct Conflict {
@@ -179,6 +183,44 @@ fn refuse_on(
     Ok(Some((records.into_iter().collect(), true)))
 }
 
+/// See [`NativeStore::settle_conflict`], in `connection`'s transaction, which the caller
+/// commits only when it answers [`SettleOutcome::Settled`].
+fn settle_conflict_on(
+    connection: &Connection,
+    id: &str,
+    settlement: &ConflictSettlement,
+) -> Result<SettleOutcome, StoreError> {
+    let Some(sequence) = connection
+        .query_row(
+            "SELECT sequence FROM native_replica_conflict WHERE id = ?1",
+            [id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|_| StoreError)?
+    else {
+        return Ok(SettleOutcome::NotFound);
+    };
+    let user = replica_user(connection)?;
+    let mut applied = Applied::default();
+    if let ApplyOutcome::Refused(reason) = bring_in(
+        connection,
+        &user,
+        sequence,
+        &settlement.superseded,
+        &settlement.records,
+        &mut applied,
+    )? {
+        return Ok(SettleOutcome::Refused(reason));
+    }
+    derive_applied(connection, &user, &applied)?;
+    recompute_statements(connection, &user, &applied.statements)?;
+    connection
+        .execute("DELETE FROM native_replica_conflict WHERE id = ?1", [id])
+        .map_err(|_| StoreError)?;
+    Ok(SettleOutcome::Settled)
+}
+
 impl NativeStore {
     /// Moves the pending entry `sequence`, which the server refused for `refusal`, to the
     /// conflicts, in one transaction, with every later pending entry that names one of the
@@ -223,6 +265,31 @@ impl NativeStore {
             connection.execute("DELETE FROM native_replica_conflict WHERE id = ?1", [id])
         })
         .map(|removed| removed > 0)
+    }
+
+    /// Brings the conflict `id`'s (a lowercase GUID) Redo, which the server accepted, into the
+    /// copy (contract section 4, conflict settle), in one transaction, all or nothing: (1) each
+    /// superseded device id is rewritten to the server's in every record, every pending entry
+    /// and other conflict and every statement to recompute, as a settle does; (2) `records`
+    /// are applied verbatim at their own versions, with no outbox guard, and leave the ids to
+    /// refresh; (3) the conflict is removed. Nothing is substituted into any entry's base
+    /// versions, and nothing it writes is an outbox or audit entry. [`SettleOutcome::NotFound`]
+    /// when there is no such conflict, [`SettleOutcome::Refused`] when a record is refused:
+    /// then nothing changed.
+    pub(crate) fn settle_conflict(
+        &self,
+        id: &str,
+        settlement: &ConflictSettlement,
+    ) -> Result<SettleOutcome, StoreError> {
+        let mut connection = self.open()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| StoreError)?;
+        let outcome = settle_conflict_on(&transaction, id, settlement)?;
+        if outcome == SettleOutcome::Settled {
+            transaction.commit().map_err(|_| StoreError)?;
+        }
+        Ok(outcome)
     }
 
     /// Records that the server refused the conflict `id`'s Redo for `refusal`, at `timestamp`:
