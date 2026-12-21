@@ -813,7 +813,8 @@ pub extern "C" fn fortuna_replica_state(
 /// `fortuna_api_me_data_import_by_job_id_get`. Answers 400 listing every invalid field, 400 with
 /// the reason for an archive whose ZIP directory or manifest is refused (one without the
 /// manifest's `syncCursor` and `syncSequence` included), and 409 `core-not-empty` in a core with a
-/// local account, records or a copy. An archive over the size limit gets 413 and is not decoded.
+/// local account, records, a copy, or a row a copy's outbox, conflicts, statements to recompute
+/// or ids to refresh left behind. An archive over the size limit gets 413 and is not decoded.
 /// A start whose import fails later is undone, leaving the core as it was (the job is gone: its
 /// poll answers 404). Only the device key's SHA-256 is kept; the request is copied only into
 /// zeroizing memory and is never logged. The response is library-owned and must be released with
@@ -888,7 +889,8 @@ pub extern "C" fn fortuna_replica_changes(
 /// a `purge` without a `resource` removes the record of that id whatever its resource. The
 /// statements they touch are reconciled at once; the cursor is untouched. Answers 200 with
 /// `data: null`; 400 naming the record at fault (and applying nothing); 409 `outbox-not-empty`
-/// when a waiting write names one of the ids; 409 `not-a-replica` in a core without a ready copy;
+/// when a waiting write names one of the ids, applying nothing and leaving the ids to refresh as
+/// they were; 409 `not-a-replica` in a core without a ready copy;
 /// 401 for a token that is not the copy's owner's. The response is library-owned and must be
 /// released with `fortuna_string_free`.
 #[unsafe(no_mangle)]
@@ -904,18 +906,21 @@ pub extern "C" fn fortuna_replica_records(
 ///
 /// Request: `{"token":"...","route":{"sequence":3},"body":{"versions":{"<id>":42},
 /// "purged":["<id>"],"superseded":{"<device id>":"<server id>"},"records":[Change]}}`: the
-/// server's `Fortuna-Versions` and `Fortuna-Superseded` answers, and the bodies of the observed
-/// ids read through `GET /api/sync/records`. In this order: each superseded device id is
-/// rewritten to the server's in every record and every other entry and conflict (its record
-/// removed when the server's is stored or carried in `records`, else re-keyed); `records` are
-/// applied verbatim; `versions` are stored and substituted into later entries' base versions,
-/// except for the ids in `records`; `purged` ids are removed; the entry's assigned ids neither
-/// versioned nor superseded are dropped; the entry is removed. Answers 200 with `data: null`;
-/// 400 for a body with an unknown key (a `range` included), an id that is not a GUID, a version
-/// that is not a positive whole number, or a refused record, changing nothing; 404 when no
-/// pending entry has that sequence; 409 `not-a-replica` in a core without a copy; 401 for a
-/// token that is not the copy's owner's. Nothing it writes is an outbox or audit entry. The
-/// response is library-owned and must be released with `fortuna_string_free`.
+/// server's `Fortuna-Versions` and `Fortuna-Superseded` answers, and the bodies, read through
+/// `GET /api/sync/records`, of every versioned id but the entry's target and the records it
+/// created that were not superseded. In this order: each superseded device id is rewritten to the
+/// server's in every record and every other entry and conflict (its record removed when the
+/// server's is stored or carried in `records`, else re-keyed); `records` are applied verbatim, at
+/// their own versions; the `versions` of the entry's target and of the records it created that
+/// were not superseded are stored and substituted into later entries' base versions, except for
+/// the ids in `records`, and every other version is not taken (its record keeps the version it
+/// has: never a version without its body); `purged` ids are removed; the entry's assigned ids
+/// neither versioned nor superseded are dropped; the entry is removed. Answers 200 with
+/// `data: null`; 400 for a body with an unknown key (a `range` included), an id that is not a
+/// GUID, a version that is not a positive whole number, or a refused record, changing nothing;
+/// 404 when no pending entry has that sequence; 409 `not-a-replica` in a core without a copy;
+/// 401 for a token that is not the copy's owner's. Nothing it writes is an outbox or audit
+/// entry. The response is library-owned and must be released with `fortuna_string_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn fortuna_replica_settle(
     request_json: *const c_char,
@@ -1016,10 +1021,10 @@ pub extern "C" fn fortuna_replica_attachments_missing(
 ///
 /// Request: `{"token":"...","route":{"id":"<attachment id>"},"body":{"content":"<base64>"}}`.
 /// Answers 204 with `data: null`; 400 for content that is empty or not base64, or whose length is
-/// not the attachment's `sizeInBytes`; 404 for an unknown attachment; 409 `not-a-replica` in a
-/// core without a copy and 401 for a token that is not the copy's owner's. It stamps nothing and
-/// adds no outbox or audit entry. The response is library-owned and must be released with
-/// `fortuna_string_free`.
+/// not the attachment's `sizeInBytes`; 404 for an unknown or deleted attachment; 409
+/// `not-a-replica` in a core without a copy and 401 for a token that is not the copy's owner's.
+/// It stamps nothing and adds no outbox or audit entry. The response is library-owned and must
+/// be released with `fortuna_string_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn fortuna_replica_attachment_content(
     request_json: *const c_char,
