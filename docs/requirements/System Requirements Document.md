@@ -537,6 +537,7 @@ headers in §5.12 and the core's replica operations in §5.13.
 | FR-SY-32 | After the last page of a catch-up, the native core shall recompute the statement offsets of every statement whose record or charges changed in it, so that its totals equal the server's stored ones; applying an entry twice shall leave the copy as applying it once |
 | FR-SY-33 | The native core shall start a local copy only in an empty database, by importing the archive of FR-SY-21 (FR-EX-16, natively) in replica mode, which skips the import jobs and imported records, and recording the cursor reported with it |
 | FR-SY-34 | The native core shall, on the client's request, either end a local copy keeping its data — its pending changes stay applied, its outbox and conflict list are dropped once the client has told the user how many changes will not reach the server, and it becomes free local data that a local account then opens — or erase the copy and its device key, with or without the device key (a copy whose key is lost is forgotten), refusing while entries are pending unless the client says to discard them (`discardPending`) |
+| FR-SY-35 | With sync on, the server shall refuse, before it runs, every write that carries a replay id unless it also carries the sending copy's feed cursor and that cursor names the caller's current account: a missing or malformed cursor with 400 `invalid-cursor`, and a cursor of another account — a copy taken before the account was erased — with 409 `copy-account-erased`, so a copy's unsent changes never reach the new, empty account of a person who erased theirs. |
 
 ---
 
@@ -1411,7 +1412,7 @@ its data. A journal row holds no record content, only what record changed and wh
 | F-19 Asynchronous operations | FR-IM-03, FR-IM-04, FR-IM-05, FR-IM-21, FR-IM-22, FR-CU-05, FR-EX-04, FR-EX-09 |
 | F-20 Two-stage deletion, account erasure and audit | FR-RL-01 through FR-RL-13, FR-IM-23 |
 | F-21 Plans and billing | FR-BL-01 through FR-BL-24, FR-EX-16 through FR-EX-22 |
-| F-22 Local copies synced with the server | FR-SY-01 through FR-SY-34 |
+| F-22 Local copies synced with the server | FR-SY-01 through FR-SY-35 |
 
 ### 9.2 Business Rule → Requirements
 

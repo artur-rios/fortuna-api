@@ -69,7 +69,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Local copies of a person's data on the server's side, behind `FORTUNA_SYNC_ENABLED` (off by default: no change is
   journaled, every `/api/sync` route answers `404`, and `Fortuna-Replay-Id` and `If-Match` are ignored while
   `Fortuna-Assigned-Ids` is still honoured; UC-93 … UC-96). Turning it on is refused at start-up unless the database
-  is PostgreSQL and `FORTUNA_LOCAL_AUTH_ENABLED` is off, so only Heimdall sign-ins sync.
+  is PostgreSQL and `FORTUNA_LOCAL_AUTH_ENABLED` is off, so only Heimdall sign-ins sync. With it on, a write that
+  carries `Fortuna-Replay-Id` must also carry `Fortuna-Copy-Cursor`, the copy's feed cursor: a missing or malformed
+  one is refused with `400` `invalid-cursor`, and one of another account (the copy's account was erased) with `409`
+  `copy-account-erased`, before anything runs.
   - **Change journal:** with sync on, every change to an account's records is journaled with a version, and a deletion
     leaves a tombstone, so an app can catch up. `GET /api/server` answers `localCopies` (whether the server offers
     them).
