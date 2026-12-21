@@ -145,7 +145,22 @@ are synchronized.
 | `fortuna_capabilities` | `{}` | `200`; initialization is not required |
 | `fortuna_api_local_accounts_authenticate` | HTTP authentication body: `{"name":"...","secret":"..."}` | `200` |
 | `fortuna_api_accounts_get_by_id` | `{"token":"...","id":"uuid","includeDeleted":false}` | `200` |
+| `fortuna_replica_state` | `{"token":"..."}` | `200` |
+| `fortuna_replica_start` | `{"body":{"serverAddress":"...","subject":"...","deviceKey":"<base64, 32 bytes>","archive":{"fileName":"...","contentType":"...","content":"<base64>"}}}` (no token) | `202` `{jobId, token}` |
+| `fortuna_replica_open` | `{"body":{"deviceKey":"<base64, 32 bytes>"}}` (no token) | `200` `{token, expiresAt}` |
+| `fortuna_replica_outbox` | `{"token":"...","query":{"limit":100}}` | `200` `{entries}` |
+| `fortuna_replica_changes` | `{"token":"...","body":{"changes":[...],"rates":[...],"cursor":"...","hasMore":false}}` | `200` |
+| `fortuna_replica_records` | `{"token":"...","body":{"records":[...]}}` | `200` |
+| `fortuna_replica_settle` | `{"token":"...","route":{"sequence":3},"body":{"versions":{},"purged":[],"superseded":{},"records":[]}}` | `200` |
+| `fortuna_replica_refuse` | `{"token":"...","route":{"sequence":3},"body":{"status":412,"code":"...","message":"..."}}` | `200` `{ids}` |
+| `fortuna_replica_conflicts` | `{"token":"..."}` | `200` `{conflicts}` |
+| `fortuna_replica_discard` | `{"token":"...","route":{"id":"uuid"}}` | `204` |
+| `fortuna_replica_conflict_refused` | `{"token":"...","route":{"id":"uuid"},"body":{"status":409,"code":"...","message":"..."}}` | `204` |
+| `fortuna_replica_attachments_missing` | `{"token":"...","query":{"limit":100}}` | `200` `{ids}` |
+| `fortuna_replica_attachment_content` | `{"token":"...","route":{"id":"uuid"},"body":{"content":"<base64>"}}` | `204` |
+| `fortuna_replica_end` | `{"token":"...","body":{"keep":true}}` | `200` |
 
+The `fortuna_replica_*` exports are core-only (see Local copies): they are not in `fortuna_capabilities`.
 The header additionally contains 118 concrete route functions generated from the checked-in OpenAPI
 contract. Their deterministic names end in the lowercase HTTP method; for example,
 `fortuna_api_transactions_by_id_put` mirrors `PUT /api/transactions/{id}`. An authenticated call
@@ -483,6 +498,50 @@ reaches the core as a JavaScript string, and the app's Dart and JavaScript copie
 wiped. wasm-bindgen copies it into linear memory, and when it holds non-ASCII characters it grows
 that buffer by reallocating, which leaves an earlier, unwiped copy in freed wasm memory. The core
 wipes the string it is handed once the export has read it (`call` in `src/web.rs`).
+
+### Local copies
+
+A core can hold a local copy of one server account (UC-96 … UC-99), the app's offline mode against a server
+with `FORTUNA_SYNC_ENABLED`. The `fortuna_replica_*` exports are core-only: not in `fortuna_capabilities`,
+not generated, and described in full in the header's doc comments. Core schema version 11.
+
+- **Marker and start.** A `native_replica` row is the marker (server address, subject, cursor, the device key's
+  hash). `fortuna_replica_start` makes an empty core a copy of the account in a personal-data archive written by a
+  sync-enabled server (its manifest has `syncCursor` and `syncSequence`); restored records take the manifest's
+  `syncSequence` as their version. Without a local account or records, else `409 core-not-empty`; an archive that
+  isn't a local-copy archive is refused with `400` at the call. A start that fails later is undone and its poll
+  (`GET /api/me/data-import/{jobId}`, with the token the start answered) then answers `404`. The start keeps one
+  data-import audit row. Without a marker, every other replica export answers `409 not-a-replica`.
+- **Device key.** The base64 of 32 bytes the app keeps; only its SHA-256 is stored, and the key and the request
+  copy are zeroized and never logged. `fortuna_replica_open` gives a new session for it (`401` for another key); on
+  a core `401` the app reopens and retries once, never treating it as a server sign-out.
+- **Outbox.** Every write the core executes in a copy adds an entry, in the write's transaction: `sequence`,
+  `replayId`, `method`, the concrete `route`, `query`, `body`, an attachment `upload`, `assignedIds` (role to id,
+  from the shared `sync-roles.json` fixture, which a test on each side compares with the server's), `baseVersions`
+  (the target's version, `0` when this device created it and it is not settled yet), `ifMatch` (the target's base
+  version when listed, or null) and `madeAt`. Reads, conversions, exports, report tables and the personal-data
+  archive add none, and nothing a replica export writes adds an outbox or audit entry.
+- **Catching up.** `fortuna_replica_changes` applies a page of `GET /api/sync/changes` verbatim and stores the
+  cursor; `fortuna_replica_records` applies records read by id. Both refuse with `409 outbox-not-empty` while a
+  write waits for the server (for `records`, only one that names one of its ids).
+- **Settling.** `fortuna_replica_settle` takes the server's `Fortuna-Versions` and `Fortuna-Superseded` answers as
+  `{versions, purged, superseded, records}`: superseded ids are rewritten, `records` (the observed ids' bodies)
+  applied, versions stored and substituted into later entries' base versions, purged ids removed. Observed ids are
+  never substituted, so an edit queued against the old body is refused by the server (`412 changed-since`).
+- **Conflicts.** `fortuna_replica_refuse` moves the refused entry and every later entry that names or touched its
+  records to the conflicts (a dependant: code `depends-on-refused-change`) and answers the ids to read again, kept in
+  the state's `toRefresh`. `fortuna_replica_conflicts` lists them, `fortuna_replica_discard` removes one and
+  `fortuna_replica_conflict_refused` records a Redo the server refused again.
+- **Attachments.** `GET /api/attachments/{id}` answers `404 attachment-not-downloaded` while the file isn't on the
+  device; `fortuna_replica_attachments_missing` lists those and `fortuna_replica_attachment_content` stores one.
+- **Server-only routes.** In a copy these answer `409 replica-server-only` without work: `/api/imports/*`,
+  `/api/import-jobs/*`, `POST /api/transactions/{id}/reconcile`, `POST /api/exchange-rates`,
+  `POST /api/me/data-import`, `POST /api/me/erasure`, `/api/local-accounts/*` (15 routes, and the hand-written
+  authenticate export). `GET /api/me/data-import/{jobId}` stays open, to poll the start.
+- **Ending.** `fortuna_replica_end` removes the outbox, the conflicts and the marker. `keep: false` then erases the
+  owner as `POST /api/me/erasure` does (the audit trail and erasure's `EraseUserCommand` row stay); `keep: true`
+  leaves the records, now unversioned, and a local account created afterwards owns them. `409 core-not-empty`
+  while the start's import still runs.
 
 ## Persistence boundary
 

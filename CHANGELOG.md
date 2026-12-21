@@ -100,8 +100,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Operators:** set `FORTUNA_SYNC_ENABLED=true` on development, homologation and production before this release
     (Operations & Infrastructure Document, 6.3).
 
+- Local copies in the native core (UC-96 … UC-99): a core restored from a sync-enabled server's personal-data
+  archive keeps the account offline and prepares its changes for the server.
+  - **Exports:** 14 core-only `fortuna_replica_*` exports (state, start, open, outbox, changes, records, settle,
+    refuse, conflicts, discard, conflict_refused, attachments_missing, attachment_content, end), not in
+    `fortuna_capabilities`; the 118 route exports are unchanged.
+  - **Outbox:** every write in a copy is recorded with its replay id, assigned ids and base versions, and settled
+    with the server's versions or moved to the conflicts when refused, with the writes that depend on it.
+  - **Refusals:** `not-a-replica`, `core-not-empty`, `outbox-not-empty`, `replica-server-only` (imports, import
+    jobs, reconciliation, manual rates, data import, erasure and local accounts run on the server) and
+    `attachment-not-downloaded`.
+  - **Ending:** a copy ends keeping or erasing its records.
+  - **Status:** `FORTUNA_STATUS_NO_CONTENT` (204). Core schema version 11.
+
 ### Changed
 
+- A local account created after a local copy ends keeping its data owns that data.
 - Erasing an account with payments on first cancels a live paid subscription at Moneta, and queues the deletion of
   the user's Pluggy items. It is refused with `503 billing-unavailable` only while Moneta cannot say the
   subscription is cancelled: one Moneta already cancelled is erased. With payments off, erasing a profile whose paid
