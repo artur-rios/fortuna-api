@@ -121,8 +121,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Ending:** a copy ends keeping or erasing its records; erasing refuses while changes wait to be sent unless
     told to discard them (`discardPending`); `forget` erases a copy whose device key is lost.
   - **Vacancy:** `vacancy` says, without a token and by the start's own rule, whether the core holds a copy, a local
-    account or rows nothing owns, before a start downloads the server's archive; `forget` clears those rows, never a
-    local account.
+    account, a copy's kept data or rows no account can open, before a start downloads the server's archive; a start
+    is refused in a core that holds any of them. `forget` clears those rows, never a local account or kept data.
   - **Status:** `FORTUNA_STATUS_NO_CONTENT` (204). Core schema version 11.
 
 ### Changed

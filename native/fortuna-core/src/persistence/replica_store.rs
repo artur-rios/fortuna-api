@@ -245,15 +245,18 @@ pub(crate) enum Occupant {
     Replica { ready: bool },
     /// A local account.
     LocalAccount,
-    /// Neither, but a row of [`LEFTOVER_TABLES`]: nothing owns it.
+    /// Neither, but exactly one profile, with or without records, and no row of
+    /// [`WORK_TABLES`]: what `end` with `keep: true` leaves, which the local account created
+    /// next adopts (`create_local_account`). The user's, never "nothing owns".
+    KeptData,
+    /// Neither, but a row of [`WORK_TABLES`], more than one profile, or records with no single
+    /// profile to adopt them: no account here can open them.
     Leftovers,
 }
 
-/// The tables whose rows make a core not empty for a start, beside the marker and the local
-/// account: records, and a copy's outbox, conflicts, statements to recompute and ids to
-/// refresh. Without a marker and a local account, nothing owns them.
-const LEFTOVER_TABLES: [&str; 5] = [
-    "native_offline_record",
+/// A copy's own work rows: its outbox, conflicts, statements to recompute and ids to refresh.
+/// Without a marker, nothing reads them.
+const WORK_TABLES: [&str; 4] = [
     "native_replica_outbox",
     "native_replica_conflict",
     "native_replica_dirty_statement",
@@ -261,28 +264,41 @@ const LEFTOVER_TABLES: [&str; 5] = [
 ];
 
 /// What the core holds that a start refuses it for, or `None` when a start is not refused as
-/// `core-not-empty`: the one rule [`NativeStore::begin_replica`] and
-/// [`NativeStore::occupant`] share. One statement, so its answer is one snapshot.
+/// `core-not-empty` (no marker, no local account, no profile, no record, no work row): the one
+/// rule [`NativeStore::begin_replica`] and [`NativeStore::occupant`] share. One statement, so
+/// its answer is one snapshot.
 fn occupant_on(connection: &Connection) -> Result<Option<Occupant>, StoreError> {
-    let leftovers = LEFTOVER_TABLES
+    let work = WORK_TABLES
         .map(|table| format!("EXISTS(SELECT 1 FROM {table})"))
         .join(" OR ");
-    let (marker, local_account, leftovers): (Option<bool>, bool, bool) = connection
-        .query_row(
-            &format!(
-                "SELECT (SELECT ready FROM native_replica),
-                        EXISTS(SELECT 1 FROM native_local_account),
-                        {leftovers}"
-            ),
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(|_| StoreError)?;
-    Ok(match (marker, local_account, leftovers) {
-        (Some(ready), _, _) => Some(Occupant::Replica { ready }),
-        (None, true, _) => Some(Occupant::LocalAccount),
-        (None, false, true) => Some(Occupant::Leftovers),
-        (None, false, false) => None,
+    let (marker, local_account, profiles, records, work): (Option<bool>, bool, i64, bool, bool) =
+        connection
+            .query_row(
+                &format!(
+                    "SELECT (SELECT ready FROM native_replica),
+                            EXISTS(SELECT 1 FROM native_local_account),
+                            (SELECT COUNT(*) FROM (SELECT 1 FROM native_user_profile LIMIT 2)),
+                            EXISTS(SELECT 1 FROM native_offline_record),
+                            {work}"
+                ),
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .map_err(|_| StoreError)?;
+    Ok(match (marker, local_account, profiles, records, work) {
+        (Some(ready), ..) => Some(Occupant::Replica { ready }),
+        (None, true, ..) => Some(Occupant::LocalAccount),
+        (None, false, 0, false, false) => None,
+        (None, false, 1, _, false) => Some(Occupant::KeptData),
+        _ => Some(Occupant::Leftovers),
     })
 }
 
@@ -346,10 +362,11 @@ impl NativeStore {
         occupant_on(&*self.open()?)
     }
 
-    /// Starts a local copy, in one transaction, unless the core holds a local account, a record,
-    /// a copy already, or a row of a copy's outbox, conflicts, statements to recompute or ids
-    /// to refresh ([`occupant_on`]): a new profile, the copy's marker (not ready, no cursor) and
-    /// the pending archive import (`{"mode": "replica"}`) that restores the copy.
+    /// Starts a local copy, in one transaction, unless the core holds a copy already, a local
+    /// account, a profile, a record, or a row of a copy's outbox, conflicts, statements to
+    /// recompute or ids to refresh ([`occupant_on`]): a new profile, the copy's marker (not
+    /// ready, no cursor) and the pending archive import (`{"mode": "replica"}`) that restores
+    /// the copy.
     pub(crate) fn begin_replica(
         &self,
         server_address: &str,
@@ -1942,7 +1959,7 @@ pub(crate) enum EndOutcome {
     NotReady,
     /// The outbox holds entries and they were not to be discarded: nothing changed.
     OutboxNotEmpty,
-    /// No copy and no local account, and the rows nothing owned were cleared
+    /// No copy and no local account, and the leftovers no account here could open were cleared
     /// ([`NativeStore::forget_replica`]); the profiles erased with them.
     LeftoversCleared(Vec<Uuid>),
 }
@@ -1992,12 +2009,11 @@ impl NativeStore {
     /// Erases the copy this core holds, whatever its device key: the marker's owner, as
     /// `end_replica(owner, false, true, ..)` does, with the audit row of the erasure. With a
     /// marker that is not ready: [`EndOutcome::NotReady`]. With no marker and no local account
-    /// but leftovers ([`Occupant::Leftovers`]): every row of [`LEFTOVER_TABLES`] goes, and every
-    /// profile, which nothing owns either, is erased as `POST /api/me/erasure` does (its
-    /// records, jobs and profile go, the audit trail stays with erasure's own row), so a local
-    /// account created next does not take one for a kept copy's: [`EndOutcome::LeftoversCleared`].
-    /// Otherwise, a local account or an empty core: [`EndOutcome::NotReplica`], and nothing is
-    /// touched.
+    /// but leftovers ([`Occupant::Leftovers`]): every profile is erased as `POST /api/me/erasure`
+    /// does (its records, jobs and profile go, the audit trail stays with erasure's own row),
+    /// and every other record and work row goes: [`EndOutcome::LeftoversCleared`]. Otherwise
+    /// (kept data a local account would adopt, a local account, or an empty core):
+    /// [`EndOutcome::NotReplica`], and nothing is touched.
     pub(crate) fn forget_replica(&self, timestamp: &str) -> Result<EndOutcome, StoreError> {
         let mut connection = self.open()?;
         let transaction = connection
@@ -2030,7 +2046,8 @@ impl NativeStore {
 }
 
 /// See [`NativeStore::forget_replica`]: in a core with no marker and no local account, erases
-/// every profile and clears every row of [`LEFTOVER_TABLES`]; answers the profiles erased.
+/// every profile, then clears every record left and every row of [`WORK_TABLES`]: every row
+/// [`occupant_on`] counts. Answers the profiles erased.
 fn clear_leftovers_on(
     transaction: &rusqlite::Transaction<'_>,
     timestamp: &str,
@@ -2052,7 +2069,7 @@ fn clear_leftovers_on(
         }
         erased.push(user_id);
     }
-    for table in LEFTOVER_TABLES {
+    for table in std::iter::once("native_offline_record").chain(WORK_TABLES) {
         transaction
             .execute(&format!("DELETE FROM {table}"), [])
             .map_err(|_| StoreError)?;

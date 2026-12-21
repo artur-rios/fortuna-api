@@ -11,7 +11,8 @@ public sealed class SyncOpenApiTests
 {
     private static readonly string[] SyncRequestHeaders =
         ["Fortuna-Assigned-Ids", "Fortuna-Replay-Id", "Fortuna-Copy-Cursor"];
-    private static readonly string[] SyncResponseHeaders = ["Fortuna-Versions", "Fortuna-Superseded", "Fortuna-Replayed"];
+    private static readonly string[] SyncResponseHeaders =
+        ["Fortuna-Versions", "Fortuna-Superseded", "Fortuna-Replayed"];
 
     [UnitFact]
     public void GivenDocument_WhenRead_ThenEveryReplayableWriteDocumentsTheSyncHeaders()
@@ -51,7 +52,9 @@ public sealed class SyncOpenApiTests
                 Assert.EndsWith("/SyncRefusalDataOutput", Schema(responses, status), StringComparison.Ordinal);
             }
 
-            Assert.Equal(path.Contains("{id}", StringComparison.Ordinal), responses.TryGetProperty("412", out var precondition));
+            Assert.Equal(
+                path.Contains("{id}", StringComparison.Ordinal),
+                responses.TryGetProperty("412", out var precondition));
             if (precondition.ValueKind != JsonValueKind.Undefined)
             {
                 Assert.EndsWith("/SyncRefusalDataOutput", Schema(responses, "412"), StringComparison.Ordinal);
@@ -118,7 +121,8 @@ public sealed class SyncOpenApiTests
         contract.RootElement.GetProperty("paths").EnumerateObject()
             .SelectMany(path => path.Value.EnumerateObject()
                 .Where(operation => operation.Name is "post" or "put" or "patch" or "delete")
-                .Select(operation => KeyValuePair.Create($"{operation.Name.ToUpperInvariant()} {path.Name}", operation.Value)));
+                .Select(operation =>
+                    KeyValuePair.Create($"{operation.Name.ToUpperInvariant()} {path.Name}", operation.Value)));
 
     private static JsonElement Operation(JsonDocument contract, string path) =>
         contract.RootElement.GetProperty("paths").GetProperty(path).GetProperty("get");

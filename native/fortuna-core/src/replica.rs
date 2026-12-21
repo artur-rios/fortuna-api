@@ -32,7 +32,8 @@ use super::{
 
 /// The core holds no local copy (409).
 pub(crate) const NOT_A_REPLICA: &str = "not-a-replica";
-/// A start in a core with a local account, records, or a copy (409).
+/// A start in a core whose vacancy is not `null`: a copy, a local account, a profile, records or
+/// a copy's work rows (409).
 pub(crate) const CORE_NOT_EMPTY: &str = "core-not-empty";
 
 /// An attachment whose file this device has not downloaded, read in a copy (404).
@@ -927,9 +928,9 @@ pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
 /// `POST /api/replica/forget`: the copy erased without its device key, as `end` with
 /// `keep: false, discardPending: true` does, its owner taken from the marker. No token: the
 /// key is lost. No marker and no local account but leftovers (`vacancy`'s `leftovers`): they
-/// are cleared (`NativeStore::forget_replica`). A local account, or an empty core: 409
-/// `not-a-replica` and nothing is touched; a start whose import is pending or running: 409
-/// `core-not-empty`.
+/// are cleared (`NativeStore::forget_replica`). Kept data a local account would adopt, a local
+/// account, or an empty core: 409 `not-a-replica` and nothing is touched; a start whose import
+/// is pending or running: 409 `core-not-empty`.
 pub(crate) fn forget(request_json: *const c_char) -> (c_int, String) {
     let Some(core) = current_core() else {
         return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
@@ -952,7 +953,7 @@ fn ended(outcome: Result<EndOutcome, StoreError>, core: &Core) -> (c_int, String
                 FORTUNA_STATUS_OK,
                 serialize(&DataOutput::success(
                     Value::Null,
-                    "The data no account owned was cleared.",
+                    "The data no account here can open was cleared.",
                 )),
             )
         }
@@ -992,6 +993,7 @@ pub(crate) fn vacancy(request_json: *const c_char) -> (c_int, String) {
             return refusal(FORTUNA_STATUS_CONFLICT, CORE_NOT_EMPTY);
         }
         Ok(Some(Occupant::LocalAccount)) => Value::from("localAccount"),
+        Ok(Some(Occupant::KeptData)) => Value::from("keptData"),
         Ok(Some(Occupant::Leftovers)) => Value::from("leftovers"),
         Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     };

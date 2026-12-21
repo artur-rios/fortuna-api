@@ -512,16 +512,19 @@ not generated, and described in full in the header's doc comments. Core schema v
 - **Marker and start.** A `native_replica` row is the marker (server address, subject, cursor, the device key's
   hash). `fortuna_replica_start` makes an empty core a copy of the account in a personal-data archive written by a
   sync-enabled server (its manifest has `syncCursor` and `syncSequence`); restored records take the manifest's
-  `syncSequence` as their version. Without a local account or records, else `409 core-not-empty`; an archive over
-  the data-import size limit answers `413` before it is read, and one that isn't a local-copy archive is refused
-  with `400` at the call. A start that fails later is undone and its poll
+  `syncSequence` as their version. Only where `fortuna_replica_vacancy` answers `null`, else
+  `409 core-not-empty`; an archive over the data-import size limit answers `413` before it is read, and one that
+  isn't a local-copy archive is refused with `400` at the call. A start that fails later is undone and its poll
   (`GET /api/me/data-import/{jobId}`, with the token the start answered) then answers `404`. The start keeps one
   data-import audit row. Without a marker, every other replica export but `fortuna_replica_vacancy` answers
   `409 not-a-replica`.
 - **Vacancy.** `fortuna_replica_vacancy` (no token) answers what the core holds before a start, by the start's own
-  rule: `{"holds": "replica" | "localAccount" | "leftovers" | null}`, the first that applies. `leftovers` are rows a
-  start counts (records, or a copy's outbox, conflicts, statements to recompute or ids to refresh) with no marker
-  and no local account to own them; `null` means a start is not refused as `core-not-empty`. `409 core-not-empty`
+  rule: `{"holds": "replica" | "localAccount" | "keptData" | "leftovers" | null}`, the first that applies. With no
+  marker and no local account, `keptData` is exactly one profile, with or without records, and no row of a copy's
+  outbox, conflicts, statements to recompute or ids to refresh: what `end` with `keep: true` leaves, which the local
+  account created next adopts. `leftovers` is any such row, more than one profile, or records with no single
+  profile to adopt them: no account here can open them. `null` (no profile, record or such row) is the only answer
+  for which a start is not refused as `core-not-empty`. `409 core-not-empty`
   while a start's import still runs, `400` when the request is not JSON.
 - **Device key.** The base64 of 32 bytes the app keeps; only its SHA-256 is stored, and the key and the request
   copy are zeroized and never logged. `fortuna_replica_open` gives a new session for it (`401` for another key); on
@@ -572,8 +575,8 @@ not generated, and described in full in the header's doc comments. Core schema v
   as `keep: false, discardPending: true` does, without a token (for a lost device key): it takes the owner from the
   marker; `400` when the request is not JSON, `409 core-not-empty` while the start's import still runs. With no
   marker and no local account but leftovers, it clears them instead: every profile is erased as
-  `POST /api/me/erasure` does (the audit trail and erasure's row stay) and the rows a start counts go. With a local
-  account, or nothing at all, it answers `409 not-a-replica` and touches nothing.
+  `POST /api/me/erasure` does (the audit trail and erasure's row stay) and the other rows a start counts go. Kept
+  data, a local account or an empty core answer `409 not-a-replica`, and nothing is touched.
 
 ## Persistence boundary
 
