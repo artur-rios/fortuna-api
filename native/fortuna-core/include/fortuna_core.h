@@ -350,11 +350,31 @@ int fortuna_replica_end(const char *request_json, char **response_json);
  * `fortuna_replica_end` with `{"keep":false,"discardPending":true}` does: the records, the
  * outbox, the conflicts, the marker and the key's hash, leaving the audit trail and erasure's
  * single `EraseUserCommand` row. The owner is the marker's, and every session of it ends.
- * Answers 200 with `data: null`; 409 `not-a-replica` when the core holds no marker (a plain
- * local account is untouched); 409 `core-not-empty` while the start's import is pending or
- * running. The response is library-owned and must be released with `fortuna_string_free`.
+ * Answers 200 with `data: null`; 409 `core-not-empty` while the start's import is pending or
+ * running. With no marker and no local account but leftovers (what `fortuna_replica_vacancy`
+ * answers as `leftovers`), it clears them instead and answers 200 with `data: null`: every
+ * profile, which nothing owns, is erased as `POST /api/me/erasure` does (the audit trail and
+ * erasure's row stay) and every row a start counts goes. Answers 409 `not-a-replica` when the
+ * core holds no marker and no leftovers, or holds a local account, and touches nothing (a
+ * plain local account is untouched). The response is library-owned and must be released with
+ * `fortuna_string_free`.
  */
 int fortuna_replica_forget(const char *request_json, char **response_json);
+
+/**
+ * `GET /api/replica/vacancy`, core-only (not in `fortuna_capabilities`): what this core holds
+ * before a start, by the very rule `fortuna_replica_start` refuses a core with.
+ *
+ * Request: `{}` (no token; a body that is not JSON answers 400). Answers 200 with
+ * `data: {"holds": null | "replica" | "localAccount" | "leftovers"}`, the first that applies:
+ * `replica` when the core holds a copy (its marker), `localAccount` when it holds a local
+ * account, `leftovers` when it holds neither but a row a start counts (a record, or a row of a
+ * copy's outbox, conflicts, statements to recompute or ids to refresh), which
+ * `fortuna_replica_forget` clears; `null` when a start would not be refused as
+ * `core-not-empty`. Answers 409 `core-not-empty` while a start's import is pending or running.
+ * The response is library-owned and must be released with `fortuna_string_free`.
+ */
+int fortuna_replica_vacancy(const char *request_json, char **response_json);
 
 /**
  * `POST /api/replica/conflicts/{id}/settle`, core-only (not in `fortuna_capabilities`): brings a

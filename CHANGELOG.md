@@ -107,9 +107,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Local copies in the native core (UC-96 … UC-99): a core restored from a sync-enabled server's personal-data
   archive keeps the account offline and prepares its changes for the server.
-  - **Exports:** 16 core-only `fortuna_replica_*` exports (state, start, open, outbox, changes, records, settle,
+  - **Exports:** 17 core-only `fortuna_replica_*` exports (state, start, open, outbox, changes, records, settle,
     refuse, conflicts, discard, conflict_refused, conflict_settle, attachments_missing, attachment_content, end,
-    forget), not in `fortuna_capabilities`; the 118 route exports are unchanged.
+    forget, vacancy), not in `fortuna_capabilities`; the 118 route exports are unchanged.
   - **Outbox:** every write in a copy is recorded with its replay id, assigned ids and base versions, and settled
     with the server's versions or moved to the conflicts when refused, with the writes that depend on it.
   - **Redo:** a conflict the server accepted on a Redo is settled into the copy (`conflict_settle`): the ids the
@@ -120,6 +120,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     `attachment-not-downloaded`.
   - **Ending:** a copy ends keeping or erasing its records; erasing refuses while changes wait to be sent unless
     told to discard them (`discardPending`); `forget` erases a copy whose device key is lost.
+  - **Vacancy:** `vacancy` says, without a token and by the start's own rule, whether the core holds a copy, a local
+    account or rows nothing owns, before a start downloads the server's archive; `forget` clears those rows, never a
+    local account.
   - **Status:** `FORTUNA_STATUS_NO_CONTENT` (204). Core schema version 11.
 
 ### Changed

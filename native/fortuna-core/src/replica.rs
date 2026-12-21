@@ -19,7 +19,7 @@ use super::operation::{
     self, IMPORT_ARCHIVE_NOT_BASE64, IMPORT_ARCHIVE_REQUIRED, archive_too_large,
 };
 use super::persistence::{
-    ApplyOutcome, ContentOutcome, EndOutcome, ReplicaMarker, ReplicaStart, RestoreMode,
+    ApplyOutcome, ContentOutcome, EndOutcome, Occupant, ReplicaMarker, ReplicaStart, RestoreMode,
     SettleOutcome, StoreError,
 };
 use super::{
@@ -926,8 +926,10 @@ pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
 
 /// `POST /api/replica/forget`: the copy erased without its device key, as `end` with
 /// `keep: false, discardPending: true` does, its owner taken from the marker. No token: the
-/// key is lost. No marker: 409 `not-a-replica` and nothing is touched; a start whose import is
-/// pending or running: 409 `core-not-empty`.
+/// key is lost. No marker and no local account but leftovers (`vacancy`'s `leftovers`): they
+/// are cleared (`NativeStore::forget_replica`). A local account, or an empty core: 409
+/// `not-a-replica` and nothing is touched; a start whose import is pending or running: 409
+/// `core-not-empty`.
 pub(crate) fn forget(request_json: *const c_char) -> (c_int, String) {
     let Some(core) = current_core() else {
         return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
@@ -942,6 +944,18 @@ pub(crate) fn forget(request_json: *const c_char) -> (c_int, String) {
 /// The answer to an end or a forget, dropping the owner's sessions when the copy ended.
 fn ended(outcome: Result<EndOutcome, StoreError>, core: &Core) -> (c_int, String) {
     match outcome {
+        Ok(EndOutcome::LeftoversCleared(erased)) => {
+            for user_id in erased {
+                core.drop_sessions_of(user_id);
+            }
+            (
+                FORTUNA_STATUS_OK,
+                serialize(&DataOutput::success(
+                    Value::Null,
+                    "The data no account owned was cleared.",
+                )),
+            )
+        }
         Ok(EndOutcome::Ended(user_id)) => {
             core.drop_sessions_of(user_id);
             (
@@ -959,4 +973,33 @@ fn ended(outcome: Result<EndOutcome, StoreError>, core: &Core) -> (c_int, String
         Ok(EndOutcome::OutboxNotEmpty) => refusal(FORTUNA_STATUS_CONFLICT, OUTBOX_NOT_EMPTY),
         Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     }
+}
+
+/// `GET /api/replica/vacancy`: what this core holds before a start, by the very rule the start
+/// refuses a core with (`NativeStore::occupant`). Needs no token: it is asked before there is a
+/// copy. A start whose import is pending or running: 409 `core-not-empty`.
+pub(crate) fn vacancy(request_json: *const c_char) -> (c_int, String) {
+    let Some(core) = current_core() else {
+        return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
+    };
+    if read_json::<Value>(request_json).is_err() {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON);
+    }
+    let holds = match core.store.occupant() {
+        Ok(None) => Value::Null,
+        Ok(Some(Occupant::Replica { ready: true })) => Value::from("replica"),
+        Ok(Some(Occupant::Replica { ready: false })) => {
+            return refusal(FORTUNA_STATUS_CONFLICT, CORE_NOT_EMPTY);
+        }
+        Ok(Some(Occupant::LocalAccount)) => Value::from("localAccount"),
+        Ok(Some(Occupant::Leftovers)) => Value::from("leftovers"),
+        Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    };
+    (
+        FORTUNA_STATUS_OK,
+        serialize(&DataOutput::success(
+            json!({"holds": holds}),
+            "What the core holds was retrieved.",
+        )),
+    )
 }

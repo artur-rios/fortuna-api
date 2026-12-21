@@ -161,6 +161,7 @@ are synchronized.
 | `fortuna_replica_attachment_content` | `{"token":"...","route":{"id":"uuid"},"body":{"content":"<base64>"}}` | `204` |
 | `fortuna_replica_end` | `{"token":"...","body":{"keep":true}}` (`keep:false` also takes `"discardPending":true`) | `200` |
 | `fortuna_replica_forget` | `{}` (no token) | `200` |
+| `fortuna_replica_vacancy` | `{}` (no token) | `200` `{holds}` |
 
 The `fortuna_replica_*` exports are core-only (see Local copies): they are not in `fortuna_capabilities`.
 
@@ -515,7 +516,13 @@ not generated, and described in full in the header's doc comments. Core schema v
   the data-import size limit answers `413` before it is read, and one that isn't a local-copy archive is refused
   with `400` at the call. A start that fails later is undone and its poll
   (`GET /api/me/data-import/{jobId}`, with the token the start answered) then answers `404`. The start keeps one
-  data-import audit row. Without a marker, every other replica export answers `409 not-a-replica`.
+  data-import audit row. Without a marker, every other replica export but `fortuna_replica_vacancy` answers
+  `409 not-a-replica`.
+- **Vacancy.** `fortuna_replica_vacancy` (no token) answers what the core holds before a start, by the start's own
+  rule: `{"holds": "replica" | "localAccount" | "leftovers" | null}`, the first that applies. `leftovers` are rows a
+  start counts (records, or a copy's outbox, conflicts, statements to recompute or ids to refresh) with no marker
+  and no local account to own them; `null` means a start is not refused as `core-not-empty`. `409 core-not-empty`
+  while a start's import still runs, `400` when the request is not JSON.
 - **Device key.** The base64 of 32 bytes the app keeps; only its SHA-256 is stored, and the key and the request
   copy are zeroized and never logged. `fortuna_replica_open` gives a new session for it (`401` for another key); on
   a core `401` the app reopens and retries once, never treating it as a server sign-out.
@@ -563,8 +570,10 @@ not generated, and described in full in the header's doc comments. Core schema v
   changes nothing unless `discardPending` is true (conflicts don't count); a `discardPending` that is present and
   not a boolean answers `400`. `fortuna_replica_forget` erases the copy
   as `keep: false, discardPending: true` does, without a token (for a lost device key): it takes the owner from the
-  marker; `400` when the request is not JSON, `409 not-a-replica` with no marker (a local account stays),
-  `409 core-not-empty` while the start's import still runs.
+  marker; `400` when the request is not JSON, `409 core-not-empty` while the start's import still runs. With no
+  marker and no local account but leftovers, it clears them instead: every profile is erased as
+  `POST /api/me/erasure` does (the audit trail and erasure's row stay) and the rows a start counts go. With a local
+  account, or nothing at all, it answers `409 not-a-replica` and touches nothing.
 
 ## Persistence boundary
 

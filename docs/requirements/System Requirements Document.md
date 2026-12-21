@@ -536,8 +536,9 @@ headers in §5.12 and the core's replica operations in §5.13.
 | FR-SY-31 | The native core shall apply a page of feed entries verbatim — an upsert by public identifier keeping the server's timestamps, lifecycle state and server-owned fields through the archive's record mapping, or a purge — applying a profile entry to the core's own profile as the archive import does, running no business rule, adding no outbox entry, and storing each record's version and the new cursor; it shall refuse a page with `409 Conflict`, code `outbox-not-empty`, while any outbox entry is pending |
 | FR-SY-32 | After the last page of a catch-up, the native core shall recompute the statement offsets of every statement whose record or charges changed in it, so that its totals equal the server's stored ones; applying an entry twice shall leave the copy as applying it once |
 | FR-SY-33 | The native core shall start a local copy only in an empty database, by importing the archive of FR-SY-21 (FR-EX-16, natively) in replica mode, which skips the import jobs and imported records, and recording the cursor reported with it |
-| FR-SY-34 | The native core shall, on the client's request, either end a local copy keeping its data — its pending changes stay applied, its outbox and conflict list are dropped once the client has told the user how many changes will not reach the server, and it becomes free local data that a local account then opens — or erase the copy and its device key, with or without the device key (a copy whose key is lost is forgotten), refusing while entries are pending unless the client says to discard them (`discardPending`) |
+| FR-SY-34 | The native core shall, on the client's request, either end a local copy keeping its data — its pending changes stay applied, its outbox and conflict list are dropped once the client has told the user how many changes will not reach the server, and it becomes free local data that a local account then opens — or erase the copy and its device key, with or without the device key (a copy whose key is lost is forgotten), refusing while entries are pending unless the client says to discard them (`discardPending`); forgetting, in a database with no copy and no local account, clears the rows nothing owns (records and a copy's leftover rows, with the profiles they belonged to), and never touches a local account |
 | FR-SY-35 | With sync on, the server shall refuse, before it runs, every write that carries a replay id unless it also carries the sending copy's feed cursor and that cursor names the caller's current account: a missing or malformed cursor with 400 `invalid-cursor`, and a cursor of another account — a copy taken before the account was erased — with 409 `copy-account-erased`, so a copy's unsent changes never reach the new, empty account of a person who erased theirs. |
+| FR-SY-36 | The native core shall answer, without a session, whether it holds a local copy, a local account, or rows nothing owns, using the same rule its start uses, so that a client can decide before downloading the server's archive |
 
 ---
 
@@ -1233,6 +1234,7 @@ server answer `409 Conflict`, code `replica-server-only` (FR-SY-28).
 | Apply feed entries | A page applied verbatim, refused while the outbox is not empty; offsets recomputed after the last page | FR-SY-31, FR-SY-32 |
 | End a local copy | Keep the data as free local data and drop the outbox and the conflict list | FR-SY-34 |
 | Erase a local copy | Remove the copy and its device key, with or without the key; refused while entries are pending unless the client says to discard them | FR-SY-34 |
+| Read what the core holds | Before a start, without a session: a copy, a local account, rows nothing owns, or nothing, by the start's own rule | FR-SY-36 |
 
 ---
 
@@ -1413,7 +1415,7 @@ its data. A journal row holds no record content, only what record changed and wh
 | F-19 Asynchronous operations | FR-IM-03, FR-IM-04, FR-IM-05, FR-IM-21, FR-IM-22, FR-CU-05, FR-EX-04, FR-EX-09 |
 | F-20 Two-stage deletion, account erasure and audit | FR-RL-01 through FR-RL-13, FR-IM-23 |
 | F-21 Plans and billing | FR-BL-01 through FR-BL-24, FR-EX-16 through FR-EX-22 |
-| F-22 Local copies synced with the server | FR-SY-01 through FR-SY-35 |
+| F-22 Local copies synced with the server | FR-SY-01 through FR-SY-36 |
 
 ### 9.2 Business Rule → Requirements
 
