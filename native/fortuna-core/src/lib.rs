@@ -1040,13 +1040,16 @@ pub extern "C" fn fortuna_replica_attachment_content(
 /// `POST /api/replica/end`, core-only (not in `fortuna_capabilities`): ends the local copy,
 /// keeping or erasing its records.
 ///
-/// Request: `{"token":"...","body":{"keep":true}}`. In one transaction the outbox, the conflicts,
+/// Request: `{"token":"...","body":{"keep":true}}` (`keep: false` also takes
+/// `"discardPending": true`). In one transaction the outbox, the conflicts,
 /// the ids to refresh, the statements to recompute and the replica marker (with the device key's
 /// hash) are removed. `keep: false` then erases the copy's owner as `POST /api/me/erasure` does:
 /// every record, the profile and its jobs, leaving the audit trail and erasure's single
 /// `EraseUserCommand` row. `keep: true` leaves the records, now without a version, the profile
 /// and the audit trail as they are, for the local account `POST /api/local-accounts` creates next,
-/// which then owns them. Every session of the copy's owner ends with it. Answers 200 with
+/// which then owns them. Every session of the copy's owner ends with it. `keep: false` with
+/// entries still in the outbox answers 409 `outbox-not-empty` and changes nothing unless
+/// `discardPending` is true (conflicts don't count). Answers 200 with
 /// `data: null`; 400 when `keep` is missing or not a boolean; 409 `core-not-empty` while the
 /// start's import is pending or running; 409 `not-a-replica` in a core without a copy and 401 for
 /// a token that is not the copy's owner's. The response is library-owned and must be released
@@ -1057,6 +1060,24 @@ pub extern "C" fn fortuna_replica_end(
     response_json: *mut *mut c_char,
 ) -> c_int {
     guarded_call(response_json, || replica::end(request_json))
+}
+
+/// `POST /api/replica/forget`, core-only (not in `fortuna_capabilities`): erases the local
+/// copy without its device key, for a copy whose key is lost.
+///
+/// Request: `{}` (no token). Erases exactly as `fortuna_replica_end` with
+/// `{"keep":false,"discardPending":true}` does: the records, the outbox, the conflicts, the
+/// marker and the key's hash, leaving the audit trail and erasure's single `EraseUserCommand`
+/// row. The owner is the marker's, and every session of it ends. Answers 200 with
+/// `data: null`; 409 `not-a-replica` when the core holds no marker (a plain local account is
+/// untouched); 409 `core-not-empty` while the start's import is pending or running. The
+/// response is library-owned and must be released with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_forget(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::forget(request_json))
 }
 
 /// Mirror `GET /api/accounts/{id}` for the authenticated native local account.
@@ -1703,7 +1724,7 @@ mod tests {
         use super::*;
 
         /// The C exports written by hand in this file; every other export is generated per route.
-        const HAND_WRITTEN_EXPORTS: [&str; 21] = [
+        const HAND_WRITTEN_EXPORTS: [&str; 22] = [
             "fortuna_capabilities",
             "fortuna_initialize",
             "fortuna_shutdown",
@@ -1725,6 +1746,7 @@ mod tests {
             "fortuna_replica_attachments_missing",
             "fortuna_replica_attachment_content",
             "fortuna_replica_end",
+            "fortuna_replica_forget",
         ];
 
         /// Asserts that `symbol` reached an export: the answer is the core's own JSON envelope,
@@ -19184,7 +19206,10 @@ mod tests {
                 let copy = busy_copy(&path);
                 let audited = audit_ids(&path);
 
-                assert_ended(&end_copy(&copy.token, serde_json::json!({"keep": false})));
+                assert_ended(&end_copy(
+                    &copy.token,
+                    serde_json::json!({"keep": false, "discardPending": true}),
+                ));
 
                 assert_no_copy_left(&path);
                 for table in [
@@ -19229,6 +19254,237 @@ mod tests {
                 assert_eq!("c-2", body_of(&summary)["data"]["cursor"]);
                 assert_eq!(0, body_of(&summary)["data"]["pending"]);
                 assert_eq!(0, body_of(&summary)["data"]["conflicts"]);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            const OUTBOX_NOT_EMPTY_MESSAGE: &str =
+                "The changes waiting to be sent must reach the server first.";
+
+            fn pending_copy(path: &Path) -> LocalCopy {
+                let copy = start_copy(path);
+                created_id(&write_as(
+                    fortuna_api_accounts_post,
+                    &copy.token,
+                    serde_json::json!({}),
+                    new_account(),
+                ));
+                assert_eq!(1, rows(path, "SELECT COUNT(*) FROM native_replica_outbox"));
+                copy
+            }
+
+            #[test]
+            fn given_a_pending_entry_when_ended_without_keep_then_outbox_not_empty_and_nothing_changes()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = pending_copy(&path);
+                let records_before = records(&path);
+                let outbox_before = dump(&path, "SELECT * FROM native_replica_outbox ORDER BY 1");
+
+                for body in [
+                    serde_json::json!({"keep": false}),
+                    serde_json::json!({"keep": false, "discardPending": false}),
+                ] {
+                    assert_refused(
+                        &end_copy(&copy.token, body),
+                        FORTUNA_STATUS_CONFLICT,
+                        "outbox-not-empty",
+                        OUTBOX_NOT_EMPTY_MESSAGE,
+                    );
+                }
+
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_replica"));
+                assert_eq!(records_before, records(&path));
+                assert_eq!(
+                    outbox_before,
+                    dump(&path, "SELECT * FROM native_replica_outbox ORDER BY 1")
+                );
+                assert_eq!(FORTUNA_STATUS_OK, state(&copy.token).status);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_a_pending_entry_when_ended_without_keep_discarding_pending_then_the_copy_is_erased()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = pending_copy(&path);
+
+                assert_ended(&end_copy(
+                    &copy.token,
+                    serde_json::json!({"keep": false, "discardPending": true}),
+                ));
+
+                assert_no_copy_left(&path);
+                assert_eq!(0, rows(&path, "SELECT COUNT(*) FROM native_offline_record"));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_only_conflicts_when_ended_without_keep_then_the_copy_is_erased() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                refused_account(&copy.token);
+                assert_eq!(0, rows(&path, "SELECT COUNT(*) FROM native_replica_outbox"));
+                assert_eq!(
+                    1,
+                    rows(&path, "SELECT COUNT(*) FROM native_replica_conflict")
+                );
+
+                assert_ended(&end_copy(&copy.token, serde_json::json!({"keep": false})));
+
+                assert_no_copy_left(&path);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            fn forget() -> Response {
+                call(fortuna_replica_forget, "{}")
+            }
+
+            #[test]
+            fn given_a_ready_copy_when_forgotten_then_records_outbox_conflicts_marker_and_key_are_gone_and_start_is_accepted()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = busy_copy(&path);
+                let audited = audit_ids(&path);
+
+                assert_ended(&forget());
+
+                assert_no_copy_left(&path);
+                for table in [
+                    "native_user_profile",
+                    "native_operation_job",
+                    "native_offline_record",
+                    "native_audit_subject",
+                ] {
+                    assert_eq!(
+                        0,
+                        rows(&path, &format!("SELECT COUNT(*) FROM {table}")),
+                        "{table}"
+                    );
+                }
+                // The audit trail stays, with the erasure's single row added.
+                assert!(audit_ids(&path).is_superset(&audited));
+                assert_eq!(
+                    1,
+                    rows(
+                        &path,
+                        &format!(
+                            "SELECT COUNT(*) FROM native_audit_entry WHERE operation = '{ERASE_AUDIT}'"
+                        )
+                    )
+                );
+                assert_refused(
+                    &open(&copy.key),
+                    FORTUNA_STATUS_CONFLICT,
+                    "not-a-replica",
+                    NOT_A_REPLICA_MESSAGE,
+                );
+
+                let again = start_copy_of(&archive_with_cursor("c-2", 80));
+                assert_eq!(FORTUNA_STATUS_OK, state(&again.token).status);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_no_marker_and_a_local_account_when_forgotten_then_not_a_replica_and_the_account_stays()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let token = create_local_user(&path);
+
+                assert_refused(
+                    &forget(),
+                    FORTUNA_STATUS_CONFLICT,
+                    "not-a-replica",
+                    NOT_A_REPLICA_MESSAGE,
+                );
+
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_local_account"));
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_user_profile"));
+                assert_eq!(FORTUNA_STATUS_OK, list_accounts(&token).status);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_a_start_still_importing_when_forgotten_then_core_not_empty() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let token = create_local_user(&path);
+                let user = texts(&path, "SELECT public_id FROM native_user_profile").remove(0);
+                let job = Uuid::new_v4().to_string();
+                let connection = Connection::open(&path).unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO native_operation_job(public_id, user_id, kind, status,
+                             progress, request_json, created_at, updated_at)
+                         VALUES (?1, ?2, '/api/me/data-import', 1, 0, '{\"mode\":\"replica\"}',
+                             't', 't')",
+                        params![job, user],
+                    )
+                    .unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO native_replica(singleton, user_id, server_address, subject,
+                             cursor, device_key_hash, import_job_id, ready, started_at)
+                         VALUES (1, ?1, 'https://fortuna.example', 'sub-1', NULL,
+                             zeroblob(32), ?2, 0, 't')",
+                        params![user, job],
+                    )
+                    .unwrap();
+                drop(connection);
+
+                assert_refused(
+                    &forget(),
+                    FORTUNA_STATUS_CONFLICT,
+                    "core-not-empty",
+                    CORE_NOT_EMPTY_MESSAGE,
+                );
+
+                assert_eq!(
+                    1,
+                    rows(&path, "SELECT COUNT(*) FROM native_replica WHERE ready = 0")
+                );
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_operation_job"));
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_user_profile"));
+                assert_eq!(FORTUNA_STATUS_OK, list_accounts(&token).status);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_a_forgotten_copy_when_its_old_token_is_used_then_not_a_replica() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+
+                assert_ended(&forget());
+
+                assert_refused(
+                    &state(&copy.token),
+                    FORTUNA_STATUS_CONFLICT,
+                    "not-a-replica",
+                    NOT_A_REPLICA_MESSAGE,
+                );
+                assert_eq!(
+                    FORTUNA_STATUS_UNAUTHORIZED,
+                    list_accounts(&copy.token).status
+                );
                 stop();
                 let _ = std::fs::remove_file(path);
             }

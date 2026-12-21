@@ -1855,21 +1855,39 @@ impl NativeStore {
     }
 }
 
+/// What ending or forgetting a copy did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EndOutcome {
+    /// The copy ended; its owner.
+    Ended(Uuid),
+    /// The core holds no ready copy of the user: no marker, another user's, or (for
+    /// [`NativeStore::forget_replica`]) no marker at all.
+    NotReplica,
+    /// The marker is not ready: the start's import is pending or running.
+    NotReady,
+    /// The outbox holds entries and they were not to be discarded: nothing changed.
+    OutboxNotEmpty,
+}
+
 impl NativeStore {
-    /// Ends `user_id`'s ready copy, in one transaction, and answers its owner; `None` when the
-    /// core holds no ready copy of that user (no marker, another user's, or a start whose import
-    /// is still pending or running, which only its own job ends). The outbox, the conflicts, the statements to recompute, the ids to
-    /// refresh and the marker, with the device key's hash, are removed. `keep: false` then erases
-    /// the owner as `POST /api/me/erasure` does (see [`super::erase_owner_on`]): its records,
-    /// jobs and profile go, the audit trail stays with erasure's own row. `keep: true` only
+    /// Ends `user_id`'s ready copy, in one transaction, and answers its owner;
+    /// [`EndOutcome::NotReplica`] when the core holds no ready copy of that user (no marker,
+    /// another user's, or a start whose import is still pending or running, which only its own
+    /// job ends). The outbox, the conflicts, the statements to recompute, the ids to refresh
+    /// and the marker, with the device key's hash, are removed. `keep: false` then erases the
+    /// owner as `POST /api/me/erasure` does (see [`super::erase_owner_on`]): its records,
+    /// jobs and profile go, the audit trail stays with erasure's own row; with entries still in
+    /// the outbox and `discard_pending` false it changes nothing and answers
+    /// [`EndOutcome::OutboxNotEmpty`] (conflicts don't count). `keep: true` only
     /// forgets the records' versions, which were the server's: the records, the profile, its
     /// jobs and the audit trail stay as they are, for the local account created next.
     pub(crate) fn end_replica(
         &self,
         user_id: Uuid,
         keep: bool,
+        discard_pending: bool,
         timestamp: &str,
-    ) -> Result<Option<Uuid>, StoreError> {
+    ) -> Result<EndOutcome, StoreError> {
         let mut connection = self.open()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1883,27 +1901,81 @@ impl NativeStore {
             )
             .map_err(|_| StoreError)?;
         if !ready {
-            return Ok(None);
+            return Ok(EndOutcome::NotReplica);
         }
-        for sql in [
-            "DELETE FROM native_replica_outbox",
-            "DELETE FROM native_replica_conflict",
-            "DELETE FROM native_replica_dirty_statement",
-            "DELETE FROM native_replica_refresh",
-            "DELETE FROM native_replica",
-        ] {
-            transaction.execute(sql, []).map_err(|_| StoreError)?;
+        if !keep && !discard_pending && outbox_pending(&transaction)? {
+            return Ok(EndOutcome::OutboxNotEmpty);
         }
-        if keep {
-            transaction
-                .execute("UPDATE native_offline_record SET sync_version = NULL", [])
-                .map_err(|_| StoreError)?;
-        } else if super::erase_owner_on(&transaction, user_id, timestamp)?.is_none() {
-            return Err(StoreError);
-        }
+        end_on(&transaction, user_id, keep, timestamp)?;
         transaction.commit().map_err(|_| StoreError)?;
-        Ok(Some(user_id))
+        Ok(EndOutcome::Ended(user_id))
     }
+
+    /// Erases the copy this core holds, whatever its device key: the marker's owner, as
+    /// `end_replica(owner, false, true, ..)` does, with the audit row of the erasure. With no
+    /// marker: [`EndOutcome::NotReplica`], and nothing is touched (a plain local account
+    /// stays); with a marker that is not ready: [`EndOutcome::NotReady`].
+    pub(crate) fn forget_replica(&self, timestamp: &str) -> Result<EndOutcome, StoreError> {
+        let mut connection = self.open()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| StoreError)?;
+        let marker: Option<(String, bool)> = transaction
+            .query_row(
+                "SELECT user_id, ready FROM native_replica WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| StoreError)?;
+        let Some((user, ready)) = marker else {
+            return Ok(EndOutcome::NotReplica);
+        };
+        if !ready {
+            return Ok(EndOutcome::NotReady);
+        }
+        let user_id = Uuid::parse_str(&user).map_err(|_| StoreError)?;
+        end_on(&transaction, user_id, false, timestamp)?;
+        transaction.commit().map_err(|_| StoreError)?;
+        Ok(EndOutcome::Ended(user_id))
+    }
+}
+
+/// Whether the copy's outbox holds an entry.
+fn outbox_pending(connection: &Connection) -> Result<bool, StoreError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_replica_outbox)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError)
+}
+
+/// The erasure `end_replica` and `forget_replica` share, in their transaction.
+fn end_on(
+    transaction: &rusqlite::Transaction<'_>,
+    user_id: Uuid,
+    keep: bool,
+    timestamp: &str,
+) -> Result<(), StoreError> {
+    for sql in [
+        "DELETE FROM native_replica_outbox",
+        "DELETE FROM native_replica_conflict",
+        "DELETE FROM native_replica_dirty_statement",
+        "DELETE FROM native_replica_refresh",
+        "DELETE FROM native_replica",
+    ] {
+        transaction.execute(sql, []).map_err(|_| StoreError)?;
+    }
+    if keep {
+        transaction
+            .execute("UPDATE native_offline_record SET sync_version = NULL", [])
+            .map_err(|_| StoreError)?;
+    } else if super::erase_owner_on(transaction, user_id, timestamp)?.is_none() {
+        return Err(StoreError);
+    }
+    Ok(())
 }
 
 /// See [`NativeStore::discard_replica_start`]: the rows a start, and a restore that did not

@@ -45,5 +45,6 @@ include = [
   "fortuna_replica_attachments_missing",
   "fortuna_replica_attachment_content",
   "fortuna_replica_end",
+  "fortuna_replica_forget",
   "fortuna_string_free",
 ]

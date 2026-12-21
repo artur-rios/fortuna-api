@@ -19,8 +19,8 @@ use super::operation::{
     self, IMPORT_ARCHIVE_NOT_BASE64, IMPORT_ARCHIVE_REQUIRED, archive_too_large,
 };
 use super::persistence::{
-    ApplyOutcome, ContentOutcome, ReplicaMarker, ReplicaStart, RestoreMode, SettleOutcome,
-    StoreError,
+    ApplyOutcome, ContentOutcome, EndOutcome, ReplicaMarker, ReplicaStart, RestoreMode,
+    SettleOutcome, StoreError,
 };
 use super::{
     Core, DataOutput, FORTUNA_STATUS_ACCEPTED, FORTUNA_STATUS_BAD_REQUEST, FORTUNA_STATUS_CONFLICT,
@@ -834,7 +834,8 @@ const KEEP_REQUIRED: &str =
 
 /// `POST /api/replica/end`: the copy ends, its records kept for the local account created next
 /// or erased (`NativeStore::end_replica`), and every session of its owner with it. A start
-/// whose import is still pending or running is not ended: 409 `core-not-empty`.
+/// whose import is still pending or running is not ended: 409 `core-not-empty`. `keep: false`
+/// with entries in the outbox answers 409 `outbox-not-empty` unless `discardPending` is true.
 pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
     let Some(core) = current_core() else {
         return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
@@ -858,8 +859,35 @@ pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
         return refusal(FORTUNA_STATUS_CONFLICT, CORE_NOT_EMPTY);
     }
     let timestamp = wire_timestamp(Utc::now());
-    match core.store.end_replica(user_id, keep, &timestamp) {
-        Ok(Some(user_id)) => {
+    let discard_pending = request
+        .body
+        .as_ref()
+        .and_then(|body| body.get("discardPending"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    ended(
+        core.store
+            .end_replica(user_id, keep, discard_pending, &timestamp),
+        &core,
+    )
+}
+
+/// `POST /api/replica/forget`: the copy erased without its device key, as `end` with
+/// `keep: false, discardPending: true` does, its owner taken from the marker. No token: the
+/// key is lost. No marker: 409 `not-a-replica` and nothing is touched; a start whose import is
+/// pending or running: 409 `core-not-empty`.
+pub(crate) fn forget(_request_json: *const c_char) -> (c_int, String) {
+    let Some(core) = current_core() else {
+        return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
+    };
+    let timestamp = wire_timestamp(Utc::now());
+    ended(core.store.forget_replica(&timestamp), &core)
+}
+
+/// The answer to an end or a forget, dropping the owner's sessions when the copy ended.
+fn ended(outcome: Result<EndOutcome, StoreError>, core: &Core) -> (c_int, String) {
+    match outcome {
+        Ok(EndOutcome::Ended(user_id)) => {
             core.drop_sessions_of(user_id);
             (
                 FORTUNA_STATUS_OK,
@@ -871,7 +899,9 @@ pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
         }
         // Another call ended the copy since its session was checked (and maybe started
         // another, another user's).
-        Ok(None) => refusal(FORTUNA_STATUS_CONFLICT, NOT_A_REPLICA),
+        Ok(EndOutcome::NotReplica) => refusal(FORTUNA_STATUS_CONFLICT, NOT_A_REPLICA),
+        Ok(EndOutcome::NotReady) => refusal(FORTUNA_STATUS_CONFLICT, CORE_NOT_EMPTY),
+        Ok(EndOutcome::OutboxNotEmpty) => refusal(FORTUNA_STATUS_CONFLICT, OUTBOX_NOT_EMPTY),
         Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     }
 }
