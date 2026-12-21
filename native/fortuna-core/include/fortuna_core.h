@@ -313,6 +313,24 @@ int fortuna_replica_attachments_missing(const char *request_json, char **respons
 int fortuna_replica_attachment_content(const char *request_json, char **response_json);
 
 /**
+ * `POST /api/replica/end`, core-only (not in `fortuna_capabilities`): ends the local copy,
+ * keeping or erasing its records.
+ *
+ * Request: `{"token":"...","body":{"keep":true}}`. In one transaction the outbox, the conflicts,
+ * the ids to refresh, the statements to recompute and the replica marker (with the device key's
+ * hash) are removed. `keep: false` then erases the copy's owner as `POST /api/me/erasure` does:
+ * every record, the profile and its jobs, leaving the audit trail and erasure's single
+ * `EraseUserCommand` row. `keep: true` leaves the records, now without a version, the profile
+ * and the audit trail as they are, for the local account `POST /api/local-accounts` creates next,
+ * which then owns them. Every session of the copy's owner ends with it. Answers 200 with
+ * `data: null`; 400 when `keep` is missing or not a boolean; 409 `core-not-empty` while the
+ * start's import is pending or running; 409 `not-a-replica` in a core without a copy and 401 for
+ * a token that is not the copy's owner's. The response is library-owned and must be released
+ * with `fortuna_string_free`.
+ */
+int fortuna_replica_end(const char *request_json, char **response_json);
+
+/**
  * Mirror `GET /api/accounts/{id}` for the authenticated native local account.
  *
  * Transport metadata and route values are carried in one JSON object:

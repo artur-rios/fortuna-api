@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -327,15 +327,42 @@ impl NativeStore {
         if exists {
             return Err(LocalAccountCreationError::AlreadyExists);
         }
-        let user_id = Uuid::new_v4();
-        let account_id = Uuid::new_v4();
-        transaction
-            .execute(
-                "INSERT INTO native_user_profile(public_id, display_name, display_currency, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?4)",
-                params![user_id.to_string(), display_name, DEFAULT_CURRENCY, timestamp],
+        // A local copy ended keeping its records leaves its profile alone in the core: the
+        // account is created for it, so it owns them. Without one, the account gets a new profile.
+        let kept: Option<String> = transaction
+            .query_row(
+                "SELECT public_id FROM native_user_profile
+                 WHERE (SELECT COUNT(*) FROM native_user_profile) = 1",
+                [],
+                |row| row.get(0),
             )
+            .optional()
             .map_err(|_| StoreError)?;
+        let user_id = match kept {
+            Some(kept) => {
+                let user_id = Uuid::parse_str(&kept).map_err(|_| StoreError)?;
+                transaction
+                    .execute(
+                        "UPDATE native_user_profile SET display_name = ?2, updated_at = ?3
+                         WHERE public_id = ?1",
+                        params![kept, display_name, timestamp],
+                    )
+                    .map_err(|_| StoreError)?;
+                user_id
+            }
+            None => {
+                let user_id = Uuid::new_v4();
+                transaction
+                    .execute(
+                        "INSERT INTO native_user_profile(public_id, display_name, display_currency, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?4)",
+                        params![user_id.to_string(), display_name, DEFAULT_CURRENCY, timestamp],
+                    )
+                    .map_err(|_| StoreError)?;
+                user_id
+            }
+        };
+        let account_id = Uuid::new_v4();
         transaction
             .execute(
                 "INSERT INTO native_local_account(public_id, user_id, name, secret_hash, created_at, updated_at)
@@ -706,6 +733,8 @@ impl NativeStore {
         audit_entries_on(&*self.open()?, user_id)
     }
 
+    /// Erases `user_id` and every record, credential and job it owns, in one transaction, as
+    /// `POST /api/me/erasure` does; `None` when there is no such user. See [`erase_owner_on`].
     pub(crate) fn erase_user(
         &self,
         user_id: Uuid,
@@ -715,99 +744,11 @@ impl NativeStore {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError)?;
-        let user = user_id.to_string();
-        let exists: bool = transaction
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM native_user_profile WHERE public_id = ?1)",
-                params![user],
-                |row| row.get(0),
-            )
-            .map_err(|_| StoreError)?;
-        if !exists {
-            return Ok(None);
+        let erased = erase_owner_on(&transaction, user_id, timestamp)?;
+        if erased.is_some() {
+            transaction.commit().map_err(|_| StoreError)?;
         }
-
-        let local_accounts = count(&transaction, "native_local_account", &user)?;
-        let recovery_codes: i64 = transaction
-            .query_row(
-                "SELECT count(*) FROM native_local_recovery_code
-                 WHERE local_account_id IN (
-                     SELECT public_id FROM native_local_account WHERE user_id = ?1)",
-                params![user],
-                |row| row.get(0),
-            )
-            .map_err(|_| StoreError)?;
-        let records = count(&transaction, "native_offline_record", &user)?;
-        let jobs = count(&transaction, "native_operation_job", &user)?;
-        let subject_reference = audit_subject(&transaction, user_id).map_err(|_| StoreError)?;
-
-        transaction
-            .execute(
-                "DELETE FROM native_local_recovery_code
-                 WHERE local_account_id IN (
-                     SELECT public_id FROM native_local_account WHERE user_id = ?1)",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        transaction
-            .execute(
-                "DELETE FROM native_local_account WHERE user_id = ?1",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        transaction
-            .execute(
-                "DELETE FROM native_offline_record WHERE user_id = ?1",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        // Schema-version-1 account rows were copied into native_offline_record by the version-2
-        // migration, but the legacy table keeps an ON DELETE RESTRICT reference to the profile.
-        transaction
-            .execute(
-                "DELETE FROM native_financial_account WHERE user_id = ?1",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        transaction
-            .execute(
-                "DELETE FROM native_operation_job WHERE user_id = ?1",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        transaction
-            .execute(
-                "INSERT INTO native_audit_entry(
-                    public_id, subject_reference, entity_type, entity_id, operation, outcome, occurred_at)
-                 VALUES (?1, ?2, NULL, NULL, 'EraseUserCommand', 'Succeeded', ?3)",
-                params![Uuid::new_v4().to_string(), subject_reference, timestamp],
-            )
-            .map_err(|_| StoreError)?;
-        transaction
-            .execute(
-                "DELETE FROM native_audit_subject WHERE user_id = ?1",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        transaction
-            .execute(
-                "DELETE FROM native_user_profile WHERE public_id = ?1",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        transaction.commit().map_err(|_| StoreError)?;
-
-        Ok(Some(serde_json::json!({
-            "erased": {
-                "profiles": 1,
-                "credentials": local_accounts,
-                "recoveryCodes": recovery_codes,
-                "financialRecords": records,
-                "jobs": jobs
-            },
-            "revokedConnections": 0,
-            "irreversible": true
-        })))
+        Ok(erased)
     }
 
     pub(crate) fn create_job(
@@ -2402,6 +2343,108 @@ fn audit_subject(
         params![user_id.to_string(), reference],
     )?;
     Ok(reference)
+}
+
+/// Erases `user_id` in `transaction`: its profile, local account and recovery codes, records and
+/// jobs, and its audit subject, which detaches the audit trail it leaves behind; the one row it
+/// adds is the trail's `EraseUserCommand`. Answers what was erased, as `POST /api/me/erasure`
+/// does, or `None` (and writes nothing) when there is no such user. The caller commits.
+fn erase_owner_on(
+    transaction: &Transaction<'_>,
+    user_id: Uuid,
+    timestamp: &str,
+) -> Result<Option<Value>, StoreError> {
+    let user = user_id.to_string();
+    let exists: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_user_profile WHERE public_id = ?1)",
+            params![user],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError)?;
+    if !exists {
+        return Ok(None);
+    }
+
+    let local_accounts = count(transaction, "native_local_account", &user)?;
+    let recovery_codes: i64 = transaction
+        .query_row(
+            "SELECT count(*) FROM native_local_recovery_code
+             WHERE local_account_id IN (
+                 SELECT public_id FROM native_local_account WHERE user_id = ?1)",
+            params![user],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError)?;
+    let records = count(transaction, "native_offline_record", &user)?;
+    let jobs = count(transaction, "native_operation_job", &user)?;
+    let subject_reference = audit_subject(transaction, user_id).map_err(|_| StoreError)?;
+
+    transaction
+        .execute(
+            "DELETE FROM native_local_recovery_code
+             WHERE local_account_id IN (
+                 SELECT public_id FROM native_local_account WHERE user_id = ?1)",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    transaction
+        .execute(
+            "DELETE FROM native_local_account WHERE user_id = ?1",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    transaction
+        .execute(
+            "DELETE FROM native_offline_record WHERE user_id = ?1",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    // Schema-version-1 account rows were copied into native_offline_record by the version-2
+    // migration, but the legacy table keeps an ON DELETE RESTRICT reference to the profile.
+    transaction
+        .execute(
+            "DELETE FROM native_financial_account WHERE user_id = ?1",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    transaction
+        .execute(
+            "DELETE FROM native_operation_job WHERE user_id = ?1",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    transaction
+        .execute(
+            "INSERT INTO native_audit_entry(
+                public_id, subject_reference, entity_type, entity_id, operation, outcome, occurred_at)
+             VALUES (?1, ?2, NULL, NULL, 'EraseUserCommand', 'Succeeded', ?3)",
+            params![Uuid::new_v4().to_string(), subject_reference, timestamp],
+        )
+        .map_err(|_| StoreError)?;
+    transaction
+        .execute(
+            "DELETE FROM native_audit_subject WHERE user_id = ?1",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    transaction
+        .execute(
+            "DELETE FROM native_user_profile WHERE public_id = ?1",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    Ok(Some(serde_json::json!({
+        "erased": {
+            "profiles": 1,
+            "credentials": local_accounts,
+            "recoveryCodes": recovery_codes,
+            "financialRecords": records,
+            "jobs": jobs
+        },
+        "revokedConnections": 0,
+        "irreversible": true
+    })))
 }
 
 fn count(

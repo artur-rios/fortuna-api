@@ -299,7 +299,7 @@ fn generate_rust(operations: &[Operation]) -> String {
 
 /// The C exports written by hand in src/lib.rs. Every other request export is generated per
 /// route above. `fortuna_string_free` is not a request and is never dispatched.
-const HAND_WRITTEN_EXPORTS: [&str; 20] = [
+const HAND_WRITTEN_EXPORTS: [&str; 21] = [
     "fortuna_capabilities",
     "fortuna_initialize",
     "fortuna_shutdown",
@@ -320,6 +320,7 @@ const HAND_WRITTEN_EXPORTS: [&str; 20] = [
     "fortuna_replica_conflict_refused",
     "fortuna_replica_attachments_missing",
     "fortuna_replica_attachment_content",
+    "fortuna_replica_end",
 ];
 
 /// `export_by_symbol`, which finds a request export by its C ABI symbol: the hand-written ones

@@ -326,6 +326,14 @@ impl Core {
             .ok_or(AuthError::InvalidCredentials)
     }
 
+    /// Ends every session of `user_id`: its tokens no longer authorize anything.
+    fn drop_sessions_of(&self, user_id: Uuid) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, session| session.user_id != user_id);
+    }
+
     fn issue_session(&self, user_id: Uuid, expires_at: DateTime<Utc>) -> AuthenticationOutput {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let token_hash = Sha256::digest(token.as_bytes()).into();
@@ -1020,6 +1028,28 @@ pub extern "C" fn fortuna_replica_attachment_content(
     guarded_call(response_json, || replica::attachment_content(request_json))
 }
 
+/// `POST /api/replica/end`, core-only (not in `fortuna_capabilities`): ends the local copy,
+/// keeping or erasing its records.
+///
+/// Request: `{"token":"...","body":{"keep":true}}`. In one transaction the outbox, the conflicts,
+/// the ids to refresh, the statements to recompute and the replica marker (with the device key's
+/// hash) are removed. `keep: false` then erases the copy's owner as `POST /api/me/erasure` does:
+/// every record, the profile and its jobs, leaving the audit trail and erasure's single
+/// `EraseUserCommand` row. `keep: true` leaves the records, now without a version, the profile
+/// and the audit trail as they are, for the local account `POST /api/local-accounts` creates next,
+/// which then owns them. Every session of the copy's owner ends with it. Answers 200 with
+/// `data: null`; 400 when `keep` is missing or not a boolean; 409 `core-not-empty` while the
+/// start's import is pending or running; 409 `not-a-replica` in a core without a copy and 401 for
+/// a token that is not the copy's owner's. The response is library-owned and must be released
+/// with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_end(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::end(request_json))
+}
+
 /// Mirror `GET /api/accounts/{id}` for the authenticated native local account.
 ///
 /// Transport metadata and route values are carried in one JSON object:
@@ -1664,7 +1694,7 @@ mod tests {
         use super::*;
 
         /// The C exports written by hand in this file; every other export is generated per route.
-        const HAND_WRITTEN_EXPORTS: [&str; 20] = [
+        const HAND_WRITTEN_EXPORTS: [&str; 21] = [
             "fortuna_capabilities",
             "fortuna_initialize",
             "fortuna_shutdown",
@@ -1685,6 +1715,7 @@ mod tests {
             "fortuna_replica_conflict_refused",
             "fortuna_replica_attachments_missing",
             "fortuna_replica_attachment_content",
+            "fortuna_replica_end",
         ];
 
         /// Asserts that `symbol` reached an export: the answer is the core's own JSON envelope,
@@ -18000,6 +18031,509 @@ mod tests {
                     }
                     end(path);
                 }
+            }
+        }
+
+        // Ending a copy, keeping or erasing its data (Task 10).
+        mod ending {
+            use std::collections::BTreeSet;
+
+            use super::*;
+
+            const KEEP_REQUIRED: &str =
+                "The body must say whether the copy's records are kept: {keep: true|false}.";
+            const NOT_A_REPLICA_MESSAGE: &str = "This core does not hold a local copy.";
+            /// The audit row a copy's start writes: start restores as an empty import (C26).
+            const START_AUDIT: &str = "ImportPersonalDataArchive";
+            /// The audit row an erasure writes, an erasing end's included (C18).
+            const ERASE_AUDIT: &str = "EraseUserCommand";
+            const KEPT_NAME: &str = "Kept User";
+            const KEPT_SECRET: &str = "correct-horse-battery-staple";
+
+            fn end_copy(token: &str, body: Value) -> Response {
+                call(
+                    fortuna_replica_end,
+                    &serde_json::json!({"token": token, "body": body}).to_string(),
+                )
+            }
+
+            fn assert_ended(response: &Response) {
+                assert_eq!(FORTUNA_STATUS_OK, response.status, "{}", response.body);
+                let body = body_of(response);
+                assert_eq!(true, body["success"], "{}", response.body);
+                assert_eq!(Value::Null, body["data"], "{}", response.body);
+            }
+
+            /// Every row of `sql`'s single text column, in its order.
+            fn texts(path: &Path, sql: &str) -> Vec<String> {
+                let connection = Connection::open(path).unwrap();
+                let mut statement = connection.prepare(sql).unwrap();
+                statement
+                    .query_map([], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap()
+            }
+
+            /// Every raw row of `sql`, each column as written.
+            fn dump(path: &Path, sql: &str) -> Vec<Vec<String>> {
+                let connection = Connection::open(path).unwrap();
+                let mut statement = connection.prepare(sql).unwrap();
+                let columns = statement.column_count();
+                statement
+                    .query_map([], |row| {
+                        (0..columns)
+                            .map(|index| Ok(format!("{:?}", row.get_ref(index)?)))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap()
+            }
+
+            /// The records, every column but their version.
+            fn records(path: &Path) -> Vec<Vec<String>> {
+                dump(
+                    path,
+                    "SELECT public_id, user_id, resource, body_json, is_deleted, created_at,
+                         updated_at, archive_extra_json
+                     FROM native_offline_record ORDER BY user_id, resource, public_id",
+                )
+            }
+
+            fn audit_ids(path: &Path) -> BTreeSet<String> {
+                texts(path, "SELECT public_id FROM native_audit_entry")
+                    .into_iter()
+                    .collect()
+            }
+
+            fn copy_user(path: &Path) -> String {
+                texts(path, "SELECT user_id FROM native_replica").remove(0)
+            }
+
+            /// The copy's pending entry for a new account, refused by the server: one
+            /// conflict, and its ids to refresh.
+            fn refused_account(token: &str) {
+                created_id(&write_as(
+                    fortuna_api_accounts_post,
+                    token,
+                    serde_json::json!({}),
+                    new_account(),
+                ));
+                let sequence = entries_of(token)[0]["sequence"].clone();
+                let refused = call(
+                    fortuna_replica_refuse,
+                    &serde_json::json!({"token": token, "route": {"sequence": sequence},
+                        "body": {"status": 422, "code": "account-invalid",
+                            "message": "The account is invalid."}})
+                    .to_string(),
+                );
+                assert_eq!(FORTUNA_STATUS_OK, refused.status, "{}", refused.body);
+            }
+
+            /// A copy with a conflict, ids to refresh, a pending entry and a statement to
+            /// recompute.
+            fn busy_copy(path: &Path) -> LocalCopy {
+                let copy = start_copy(path);
+                refused_account(&copy.token);
+                let renamed = rename_account(&copy.token, FIXTURE_ACCOUNT);
+                assert_eq!(FORTUNA_STATUS_OK, renamed.status, "{}", renamed.body);
+                Connection::open(path)
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO native_replica_dirty_statement(statement_id)
+                         VALUES ('00000007-0000-4000-8000-000000000001')",
+                        [],
+                    )
+                    .unwrap();
+                for table in [
+                    "native_replica_outbox",
+                    "native_replica_conflict",
+                    "native_replica_refresh",
+                    "native_replica_dirty_statement",
+                ] {
+                    assert!(
+                        rows(path, &format!("SELECT COUNT(*) FROM {table}")) > 0,
+                        "{table}"
+                    );
+                }
+                copy
+            }
+
+            const REPLICA_TABLES: [&str; 5] = [
+                "native_replica",
+                "native_replica_outbox",
+                "native_replica_conflict",
+                "native_replica_dirty_statement",
+                "native_replica_refresh",
+            ];
+
+            fn assert_no_copy_left(path: &Path) {
+                for table in REPLICA_TABLES {
+                    assert_eq!(
+                        0,
+                        rows(path, &format!("SELECT COUNT(*) FROM {table}")),
+                        "{table}"
+                    );
+                }
+            }
+
+            fn create_kept_account() -> Response {
+                call(
+                    fortuna_api_local_accounts_post,
+                    &serde_json::json!({"displayName": KEPT_NAME, "secret": KEPT_SECRET,
+                        "storageMode": 1})
+                    .to_string(),
+                )
+            }
+
+            fn authenticate_kept() -> String {
+                let authenticated = call(
+                    fortuna_api_local_accounts_authenticate_post,
+                    &serde_json::json!({"name": KEPT_NAME, "secret": KEPT_SECRET}).to_string(),
+                );
+                assert_eq!(
+                    FORTUNA_STATUS_OK, authenticated.status,
+                    "{}",
+                    authenticated.body
+                );
+                token_from(&authenticated)
+            }
+
+            fn list_accounts(token: &str) -> Response {
+                call(
+                    fortuna_api_accounts_get,
+                    &serde_json::json!({"token": token}).to_string(),
+                )
+            }
+
+            #[test]
+            fn given_copy_when_ended_erasing_then_core_is_empty_and_a_new_start_is_accepted() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = busy_copy(&path);
+                let audited = audit_ids(&path);
+
+                assert_ended(&end_copy(&copy.token, serde_json::json!({"keep": false})));
+
+                assert_no_copy_left(&path);
+                for table in [
+                    "native_user_profile",
+                    "native_local_account",
+                    "native_operation_job",
+                    "native_offline_record",
+                    "native_audit_subject",
+                ] {
+                    assert_eq!(
+                        0,
+                        rows(&path, &format!("SELECT COUNT(*) FROM {table}")),
+                        "{table}"
+                    );
+                }
+                // The audit trail stays, as an erasure leaves it: the start's import row, the
+                // copy's own writes, and the erasure's single row, the only one the end added.
+                let after = audit_ids(&path);
+                assert!(after.is_superset(&audited));
+                let added: Vec<String> = texts(
+                    &path,
+                    "SELECT public_id || ' ' || operation FROM native_audit_entry",
+                )
+                .into_iter()
+                .filter(|row| !audited.contains(row.split(' ').next().unwrap()))
+                .map(|row| row.split(' ').nth(1).unwrap().to_owned())
+                .collect();
+                assert_eq!(vec![ERASE_AUDIT.to_owned()], added);
+                assert_eq!(
+                    1,
+                    rows(
+                        &path,
+                        &format!(
+                            "SELECT COUNT(*) FROM native_audit_entry WHERE operation = '{START_AUDIT}'"
+                        )
+                    )
+                );
+
+                let again = start_copy_of(&archive_with_cursor("c-2", 80));
+                let summary = state(&again.token);
+                assert_eq!(FORTUNA_STATUS_OK, summary.status, "{}", summary.body);
+                assert_eq!("c-2", body_of(&summary)["data"]["cursor"]);
+                assert_eq!(0, body_of(&summary)["data"]["pending"]);
+                assert_eq!(0, body_of(&summary)["data"]["conflicts"]);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_copy_with_pending_and_conflicts_when_ended_keeping_then_records_stay_outbox_and_conflicts_go()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = busy_copy(&path);
+                let records_before = records(&path);
+                let profiles_before = dump(&path, "SELECT * FROM native_user_profile");
+                let jobs_before = dump(&path, "SELECT * FROM native_operation_job ORDER BY 1");
+                let audit_before = dump(&path, "SELECT * FROM native_audit_entry ORDER BY 1");
+                let subjects_before = dump(&path, "SELECT * FROM native_audit_subject ORDER BY 1");
+                assert!(
+                    rows(
+                        &path,
+                        "SELECT COUNT(*) FROM native_offline_record WHERE sync_version IS NOT NULL"
+                    ) > 0
+                );
+
+                assert_ended(&end_copy(&copy.token, serde_json::json!({"keep": true})));
+
+                assert_no_copy_left(&path);
+                assert_eq!(records_before, records(&path));
+                assert_eq!(
+                    0,
+                    rows(
+                        &path,
+                        "SELECT COUNT(*) FROM native_offline_record WHERE sync_version IS NOT NULL"
+                    )
+                );
+                assert_eq!(
+                    profiles_before,
+                    dump(&path, "SELECT * FROM native_user_profile")
+                );
+                assert_eq!(
+                    jobs_before,
+                    dump(&path, "SELECT * FROM native_operation_job ORDER BY 1")
+                );
+                // Keeping adds no audit row at all: the start's import row and the copy's
+                // writes are the trail as it was.
+                assert_eq!(
+                    audit_before,
+                    dump(&path, "SELECT * FROM native_audit_entry ORDER BY 1")
+                );
+                assert_eq!(
+                    subjects_before,
+                    dump(&path, "SELECT * FROM native_audit_subject ORDER BY 1")
+                );
+                assert_eq!(0, rows(&path, "SELECT COUNT(*) FROM native_local_account"));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_kept_copy_when_a_local_account_is_created_then_it_owns_the_records() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                let user = copy_user(&path);
+                assert_ended(&end_copy(&copy.token, serde_json::json!({"keep": true})));
+
+                let created = create_kept_account();
+
+                assert_eq!(FORTUNA_STATUS_CREATED, created.status, "{}", created.body);
+                assert_eq!(user, body_of(&created)["data"]["userId"]);
+                assert_eq!(KEPT_NAME, body_of(&created)["data"]["displayName"]);
+                assert_eq!(
+                    vec![user.clone()],
+                    texts(&path, "SELECT public_id FROM native_user_profile")
+                );
+                assert_eq!(
+                    vec![KEPT_NAME.to_owned()],
+                    texts(&path, "SELECT display_name FROM native_user_profile")
+                );
+                assert_eq!(
+                    vec![user.clone()],
+                    texts(&path, "SELECT user_id FROM native_local_account")
+                );
+                let token = authenticate_kept();
+                let listed = list_accounts(&token);
+                assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+                let mut ids: Vec<String> = body_of(&listed)["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|account| account["id"].as_str().unwrap().to_owned())
+                    .collect();
+                ids.sort();
+                let stored = texts(
+                    &path,
+                    "SELECT public_id FROM native_offline_record
+                     WHERE resource = 'accounts' AND is_deleted = 0 ORDER BY public_id",
+                );
+                assert!(ids.contains(&FIXTURE_ACCOUNT.to_owned()), "{ids:?}");
+                assert_eq!(stored, ids);
+                created_id(&write_as(
+                    fortuna_api_accounts_post,
+                    &token,
+                    serde_json::json!({}),
+                    new_account(),
+                ));
+                assert_eq!(0, outbox_rows(&path));
+                assert_refused(
+                    &state(&token),
+                    FORTUNA_STATUS_CONFLICT,
+                    "not-a-replica",
+                    NOT_A_REPLICA_MESSAGE,
+                );
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_ended_copy_then_open_answers_409_not_a_replica_and_the_old_token_is_401() {
+                for keep in [true, false] {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let opened = open(&copy.key);
+                    assert_eq!(FORTUNA_STATUS_OK, opened.status, "{}", opened.body);
+                    let reopened = token_from(&opened);
+
+                    assert_ended(&end_copy(&copy.token, serde_json::json!({"keep": keep})));
+
+                    assert_refused(
+                        &open(&copy.key),
+                        FORTUNA_STATUS_CONFLICT,
+                        "not-a-replica",
+                        NOT_A_REPLICA_MESSAGE,
+                    );
+                    for token in [&copy.token, &reopened] {
+                        let refused = list_accounts(token);
+                        assert_eq!(
+                            FORTUNA_STATUS_UNAUTHORIZED, refused.status,
+                            "keep {keep}: {}",
+                            refused.body
+                        );
+                    }
+                    assert_refused(
+                        &end_copy(&copy.token, serde_json::json!({"keep": keep})),
+                        FORTUNA_STATUS_CONFLICT,
+                        "not-a-replica",
+                        NOT_A_REPLICA_MESSAGE,
+                    );
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+
+            #[test]
+            fn given_end_without_keep_then_400() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                let records_before =
+                    dump(&path, "SELECT * FROM native_offline_record ORDER BY 1, 3");
+
+                for body in [
+                    Value::Null,
+                    serde_json::json!({}),
+                    serde_json::json!({"keep": null}),
+                    serde_json::json!({"keep": "true"}),
+                    serde_json::json!({"keep": 1}),
+                    serde_json::json!([true]),
+                ] {
+                    let refused = end_copy(&copy.token, body.clone());
+                    assert_eq!(
+                        FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                        "{body}: {}",
+                        refused.body
+                    );
+                    assert_eq!(
+                        serde_json::json!([KEEP_REQUIRED]),
+                        body_of(&refused)["errors"]
+                    );
+                }
+
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_replica"));
+                assert_eq!(
+                    records_before,
+                    dump(&path, "SELECT * FROM native_offline_record ORDER BY 1, 3")
+                );
+                assert_eq!(FORTUNA_STATUS_OK, state(&copy.token).status);
+                assert_eq!(
+                    FORTUNA_STATUS_UNAUTHORIZED,
+                    end_copy("nobody", serde_json::json!({"keep": false})).status
+                );
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_replica"));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_start_still_importing_when_ended_then_409_core_not_empty_and_nothing_changes()
+            {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                // A start whose import is pending: its marker not ready, its job queued. Both
+                // are written by hand, as the inline import of a single-connection build is
+                // done before the start answers.
+                let token = create_local_user(&path);
+                let user = texts(&path, "SELECT public_id FROM native_user_profile").remove(0);
+                let job = Uuid::new_v4().to_string();
+                let connection = Connection::open(&path).unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO native_operation_job(public_id, user_id, kind, status,
+                             progress, request_json, created_at, updated_at)
+                         VALUES (?1, ?2, '/api/me/data-import', 1, 0, '{\"mode\":\"replica\"}',
+                             't', 't')",
+                        params![job, user],
+                    )
+                    .unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO native_replica(singleton, user_id, server_address, subject,
+                             cursor, device_key_hash, import_job_id, ready, started_at)
+                         VALUES (1, ?1, 'https://fortuna.example', 'sub-1', NULL,
+                             zeroblob(32), ?2, 0, 't')",
+                        params![user, job],
+                    )
+                    .unwrap();
+                drop(connection);
+
+                for keep in [false, true] {
+                    assert_refused(
+                        &end_copy(&token, serde_json::json!({"keep": keep})),
+                        FORTUNA_STATUS_CONFLICT,
+                        "core-not-empty",
+                        CORE_NOT_EMPTY_MESSAGE,
+                    );
+                }
+
+                assert_eq!(
+                    1,
+                    rows(&path, "SELECT COUNT(*) FROM native_replica WHERE ready = 0")
+                );
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_operation_job"));
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_user_profile"));
+                let listed = list_accounts(&token);
+                assert_eq!(FORTUNA_STATUS_OK, listed.status, "{}", listed.body);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_core_without_copy_when_ended_then_409_not_a_replica_and_uninitialized_503() {
+                let _guard = test_guard();
+                stop();
+                assert_eq!(
+                    FORTUNA_STATUS_NOT_INITIALIZED,
+                    end_copy("any", serde_json::json!({"keep": false})).status
+                );
+                let path = temp_database();
+                let token = create_local_user(&path);
+
+                assert_refused(
+                    &end_copy(&token, serde_json::json!({"keep": false})),
+                    FORTUNA_STATUS_CONFLICT,
+                    "not-a-replica",
+                    NOT_A_REPLICA_MESSAGE,
+                );
+
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_local_account"));
+                stop();
+                let _ = std::fs::remove_file(path);
             }
         }
     }

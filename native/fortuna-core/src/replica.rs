@@ -825,3 +825,49 @@ pub(crate) fn attachment_content(request_json: *const c_char) -> (c_int, String)
         Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     }
 }
+
+const KEEP_REQUIRED: &str =
+    "The body must say whether the copy's records are kept: {keep: true|false}.";
+
+/// `POST /api/replica/end`: the copy ends, its records kept for the local account created next
+/// or erased (`NativeStore::end_replica`), and every session of its owner with it. A start
+/// whose import is still pending or running is not ended: 409 `core-not-empty`.
+pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
+    let Some(core) = current_core() else {
+        return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
+    };
+    let Ok(mut request) = read_json::<ReplicaRequest>(request_json) else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON);
+    };
+    let marker = match copy_session(&core, &mut request) {
+        Ok((marker, _)) => marker,
+        Err(refused) => return refused,
+    };
+    let Some(keep) = request
+        .body
+        .as_ref()
+        .and_then(|body| body.get("keep"))
+        .and_then(Value::as_bool)
+    else {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, KEEP_REQUIRED);
+    };
+    if !marker.ready {
+        return refusal(FORTUNA_STATUS_CONFLICT, CORE_NOT_EMPTY);
+    }
+    let timestamp = wire_timestamp(Utc::now());
+    match core.store.end_replica(keep, &timestamp) {
+        Ok(Some(user_id)) => {
+            core.drop_sessions_of(user_id);
+            (
+                FORTUNA_STATUS_OK,
+                serialize(&DataOutput::success(
+                    Value::Null,
+                    "The local copy was ended.",
+                )),
+            )
+        }
+        // Another call ended the copy since its session was checked.
+        Ok(None) => refusal(FORTUNA_STATUS_CONFLICT, NOT_A_REPLICA),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}

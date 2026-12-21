@@ -1818,6 +1818,57 @@ impl NativeStore {
     }
 }
 
+impl NativeStore {
+    /// Ends the ready copy, in one transaction, and answers its owner; `None` when the core holds
+    /// no ready copy (no marker, or a start whose import is still pending or running, which only
+    /// its own job ends). The outbox, the conflicts, the statements to recompute, the ids to
+    /// refresh and the marker, with the device key's hash, are removed. `keep: false` then erases
+    /// the owner as `POST /api/me/erasure` does (see [`super::erase_owner_on`]): its records,
+    /// jobs and profile go, the audit trail stays with erasure's own row. `keep: true` only
+    /// forgets the records' versions, which were the server's: the records, the profile, its
+    /// jobs and the audit trail stay as they are, for the local account created next.
+    pub(crate) fn end_replica(
+        &self,
+        keep: bool,
+        timestamp: &str,
+    ) -> Result<Option<Uuid>, StoreError> {
+        let mut connection = self.open()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| StoreError)?;
+        let Some(user) = transaction
+            .query_row(
+                "SELECT user_id FROM native_replica WHERE singleton = 1 AND ready = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| StoreError)?
+        else {
+            return Ok(None);
+        };
+        let user_id = Uuid::parse_str(&user).map_err(|_| StoreError)?;
+        for sql in [
+            "DELETE FROM native_replica_outbox",
+            "DELETE FROM native_replica_conflict",
+            "DELETE FROM native_replica_dirty_statement",
+            "DELETE FROM native_replica_refresh",
+            "DELETE FROM native_replica",
+        ] {
+            transaction.execute(sql, []).map_err(|_| StoreError)?;
+        }
+        if keep {
+            transaction
+                .execute("UPDATE native_offline_record SET sync_version = NULL", [])
+                .map_err(|_| StoreError)?;
+        } else if super::erase_owner_on(&transaction, user_id, timestamp)?.is_none() {
+            return Err(StoreError);
+        }
+        transaction.commit().map_err(|_| StoreError)?;
+        Ok(Some(user_id))
+    }
+}
+
 /// See [`NativeStore::discard_replica_start`]: the rows a start, and a restore that did not
 /// roll back, wrote for `user`, children first.
 fn discard_start_on(connection: &Connection, user: &str) -> rusqlite::Result<()> {
