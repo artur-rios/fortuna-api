@@ -2817,6 +2817,13 @@ mod tests {
                          public_id, display_name, display_currency, created_at, updated_at)
                      VALUES (?1, 'Owner', 'BRL', 't', 't')",
                     [user.to_string()],
+                )?;
+                connection.execute(
+                    "INSERT INTO native_replica(singleton, user_id, server_address, subject,
+                         cursor, device_key_hash, import_job_id, ready, started_at)
+                     VALUES (1, ?1, 'https://fortuna.example', 'sub-1', 'c-1', zeroblob(32),
+                         ?2, 1, 't')",
+                    [user.to_string(), Uuid::new_v4().to_string()],
                 )
             })
             .unwrap();
@@ -2864,6 +2871,53 @@ mod tests {
         });
         assert!(again.is_err());
         assert_eq!((1, 1), counts());
+        drop(call);
+        drop(store);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_captured_call_when_the_core_holds_no_copy_then_its_write_fails_and_nothing_is_written()
+    {
+        // The copy was ended between the call's capture and its write.
+        let path = temp_database();
+        let store = NativeStore::initialize(path.clone()).unwrap();
+        let user = Uuid::new_v4();
+        store
+            .with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO native_user_profile(
+                         public_id, display_name, display_currency, created_at, updated_at)
+                     VALUES (?1, 'Owner', 'BRL', 't', 't')",
+                    [user.to_string()],
+                )
+            })
+            .unwrap();
+        let call = capture::begin(capture::CapturedRequest {
+            method: "POST",
+            route: "/api/tags".to_owned(),
+            query: Value::Object(Map::new()),
+            body: Some(serde_json::json!({"name": "Groceries"})),
+            upload: None,
+            target: None,
+        });
+
+        let written = store.write(user, "2026-12-20T10:00:00Z", |records| {
+            records.insert(Role::Id, "tags", serde_json::json!({"name": "Groceries"}))
+        });
+
+        assert!(written.is_err());
+        let counts = store
+            .with_connection(|connection| {
+                connection.query_row(
+                    "SELECT (SELECT COUNT(*) FROM native_offline_record)
+                          + (SELECT COUNT(*) FROM native_replica_outbox)",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(0, counts);
         drop(call);
         drop(store);
         remove_database(&path);

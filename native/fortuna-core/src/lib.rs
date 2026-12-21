@@ -13051,7 +13051,22 @@ mod tests {
                 .unwrap()
         }
 
-        /// The raw tables hold nothing a start writes.
+        /// A row in each table a copy keeps beside its marker: an entry, a conflict, a
+        /// statement to recompute and an id to refresh.
+        const REPLICA_WORK_ROWS: [&str; 4] = [
+            "INSERT INTO native_replica_outbox(replay_id, method, route, query_json,
+                 assigned_ids_json, base_versions_json, touched_json, made_at)
+             VALUES ('r-1', 'POST', '/api/tags', '{}', '{}', '{}', '[]', 't')",
+            "INSERT INTO native_replica_conflict(id, sequence, replay_id, method, route,
+                 query_json, assigned_ids_json, base_versions_json, touched_json, made_at,
+                 refused_at, status, message)
+             VALUES ('c-1', 900, 'r-2', 'POST', '/api/tags', '{}', '{}', '{}', '[]', 't', 't',
+                 412, 'changed')",
+            "INSERT INTO native_replica_dirty_statement(statement_id) VALUES ('s-1')",
+            "INSERT INTO native_replica_refresh(record_id) VALUES ('x-1')",
+        ];
+
+        /// The raw tables hold nothing a start writes, nor anything a copy keeps.
         fn assert_core_is_empty(path: &Path) {
             for table in [
                 "native_user_profile",
@@ -13060,6 +13075,10 @@ mod tests {
                 "native_offline_record",
                 "native_audit_subject",
                 "native_audit_entry",
+                "native_replica_outbox",
+                "native_replica_conflict",
+                "native_replica_dirty_statement",
+                "native_replica_refresh",
             ] {
                 assert_eq!(
                     0,
@@ -13257,6 +13276,33 @@ mod tests {
             let _ = std::fs::remove_file(path);
         }
 
+        #[test]
+        fn given_copy_rows_left_without_a_copy_when_started_then_409_core_not_empty() {
+            let _guard = test_guard();
+            for sql in REPLICA_WORK_ROWS {
+                stop();
+                let path = temp_database();
+                assert_eq!(FORTUNA_STATUS_OK, initialize(&path, true).status);
+                Connection::open(&path).unwrap().execute(sql, []).unwrap();
+
+                let refused = start(&key(), &archive_with_cursor("c-1", 77));
+
+                assert_refused(
+                    &refused,
+                    FORTUNA_STATUS_CONFLICT,
+                    "core-not-empty",
+                    CORE_NOT_EMPTY_MESSAGE,
+                );
+                assert_eq!(
+                    0,
+                    rows(&path, "SELECT COUNT(*) FROM native_replica"),
+                    "{sql}"
+                );
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+        }
+
         const SYNC_POSITION_MISSING: &str = "manifest.json has no syncCursor or syncSequence: the archive was not made for a local copy.";
 
         /// Starting with `content` is refused at the call with 400 `reason`, nothing written.
@@ -13397,6 +13443,10 @@ mod tests {
                         Uuid::new_v4()
                     ))
                     .unwrap();
+                // What a write that raced the start's end could have left beside it.
+                for sql in REPLICA_WORK_ROWS {
+                    connection.execute(sql, []).unwrap();
+                }
                 drop(connection);
                 stop();
 

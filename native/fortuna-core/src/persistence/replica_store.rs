@@ -137,6 +137,8 @@ pub(crate) fn sync_version(
 /// `timestamp`, in that write's transaction. A call writes in one transaction, its entry's
 /// (the transaction PUT runs its statement plan in its update's): a second transaction of the
 /// same call that touches records is refused by the entry's unique replay id, and rolls back.
+/// Without the copy's marker (the copy ended since the call was captured) it is a
+/// [`StoreError`], so the write rolls back too.
 pub(crate) fn record_entry(
     connection: &Connection,
     call: &CallCapture,
@@ -154,12 +156,15 @@ pub(crate) fn record_entry(
         }
         None => json!({}),
     };
-    connection
+    // Only while the copy exists, read in this transaction: a write whose copy was ended after
+    // its call was captured fails whole, rather than leaving an entry no copy owns.
+    let written = connection
         .execute(
             "INSERT INTO native_replica_outbox(replay_id, method, route, query_json, body_json,
                  upload_json, assigned_ids_json, base_versions_json, target_id, touched_json,
                  made_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+             WHERE EXISTS(SELECT 1 FROM native_replica WHERE singleton = 1)",
             params![
                 call.replay_id.to_string(),
                 request.method,
@@ -175,7 +180,11 @@ pub(crate) fn record_entry(
             ],
         )
         .map_err(|_| StoreError)?;
-    Ok(())
+    if written == 1 {
+        Ok(())
+    } else {
+        Err(StoreError)
+    }
 }
 
 /// The columns an outbox entry has, in both [`ENTRY_TABLES`], in the order [`entry_of`] reads.
@@ -284,8 +293,9 @@ impl NativeStore {
         .transpose()
     }
 
-    /// Starts a local copy, in one transaction, unless the core holds a local account, a record
-    /// or a copy already: a new profile, the copy's marker (not ready, no cursor) and the
+    /// Starts a local copy, in one transaction, unless the core holds a local account, a record,
+    /// a copy already, or a row of a copy's outbox, conflicts, statements to recompute or ids
+    /// to refresh: a new profile, the copy's marker (not ready, no cursor) and the
     /// pending archive import (`{"mode": "replica"}`) that restores the copy.
     pub(crate) fn begin_replica(
         &self,
@@ -303,7 +313,11 @@ impl NativeStore {
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM native_local_account)
                      OR EXISTS(SELECT 1 FROM native_offline_record)
-                     OR EXISTS(SELECT 1 FROM native_replica)",
+                     OR EXISTS(SELECT 1 FROM native_replica)
+                     OR EXISTS(SELECT 1 FROM native_replica_outbox)
+                     OR EXISTS(SELECT 1 FROM native_replica_conflict)
+                     OR EXISTS(SELECT 1 FROM native_replica_dirty_statement)
+                     OR EXISTS(SELECT 1 FROM native_replica_refresh)",
                 [],
                 |row| row.get(0),
             )
@@ -1883,7 +1897,8 @@ impl NativeStore {
 }
 
 /// See [`NativeStore::discard_replica_start`]: the rows a start, and a restore that did not
-/// roll back, wrote for `user`, children first.
+/// roll back, wrote for `user`, children first, and whatever the copy's outbox, conflicts,
+/// statements to recompute and ids to refresh hold.
 fn discard_start_on(connection: &Connection, user: &str) -> rusqlite::Result<()> {
     let unfinished: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM native_replica
@@ -1893,6 +1908,15 @@ fn discard_start_on(connection: &Connection, user: &str) -> rusqlite::Result<()>
     )?;
     if !unfinished {
         return Ok(());
+    }
+    // The copy's own tables hold nothing of another copy: there is one marker.
+    for sql in [
+        "DELETE FROM native_replica_outbox",
+        "DELETE FROM native_replica_conflict",
+        "DELETE FROM native_replica_dirty_statement",
+        "DELETE FROM native_replica_refresh",
+    ] {
+        connection.execute(sql, [])?;
     }
     for sql in [
         "DELETE FROM native_replica WHERE user_id = ?1",
