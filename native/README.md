@@ -517,7 +517,7 @@ not generated, and described in full in the header's doc comments. Core schema v
   isn't a local-copy archive is refused with `400` at the call. A start that fails later is undone and its poll
   (`GET /api/me/data-import/{jobId}`, with the token the start answered) then answers `404`. The start keeps one
   data-import audit row. Without a marker, every other replica export but `fortuna_replica_vacancy` answers
-  `409 not-a-replica`.
+  `409 not-a-replica`, except that `fortuna_replica_forget` clears leftovers instead (below).
 - **Vacancy.** `fortuna_replica_vacancy` (no token) answers what the core holds before a start, by the start's own
   rule: `{"holds": "replica" | "localAccount" | "keptData" | "leftovers" | null}`, the first that applies. With no
   marker and no local account, `keptData` is exactly one profile, with or without records, and no row of a copy's

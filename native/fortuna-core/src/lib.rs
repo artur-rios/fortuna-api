@@ -13179,8 +13179,7 @@ mod tests {
             assert_eq!(serde_json::json!([message]), body["errors"]);
         }
 
-        const CORE_NOT_EMPTY_MESSAGE: &str =
-            "A local copy starts only in a core with no local account and no records.";
+        const CORE_NOT_EMPTY_MESSAGE: &str = "A local copy starts only in an empty core.";
 
         #[test]
         fn given_empty_core_when_started_and_polled_then_copy_is_ready_with_the_manifest_cursor() {

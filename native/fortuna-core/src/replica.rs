@@ -64,9 +64,7 @@ const DEVICE_KEY_BYTES: usize = 32;
 pub(crate) fn refusal(status: c_int, code: &str) -> (c_int, String) {
     let message = match code {
         NOT_A_REPLICA => "This core does not hold a local copy.",
-        CORE_NOT_EMPTY => {
-            "A local copy starts only in a core with no local account and no records."
-        }
+        CORE_NOT_EMPTY => "A local copy starts only in an empty core.",
         REPLICA_SERVER_ONLY => "In a local copy this route runs on the server.",
         OUTBOX_NOT_EMPTY => "The changes waiting to be sent must reach the server first.",
         ATTACHMENT_NOT_DOWNLOADED => "The attachment's file is not on this device yet.",
