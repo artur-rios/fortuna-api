@@ -906,16 +906,19 @@ pub extern "C" fn fortuna_replica_records(
 ///
 /// Request: `{"token":"...","route":{"sequence":3},"body":{"versions":{"<id>":42},
 /// "purged":["<id>"],"superseded":{"<device id>":"<server id>"},"records":[Change]}}`: the
-/// server's `Fortuna-Versions` and `Fortuna-Superseded` answers, and the bodies, read through
-/// `GET /api/sync/records`, of every versioned id but the entry's target and the records it
-/// created that were not superseded. In this order: each superseded device id is rewritten to the
-/// server's in every record and every other entry and conflict (its record removed when the
-/// server's is stored or carried in `records`, else re-keyed); `records` are applied verbatim, at
-/// their own versions; the `versions` of the entry's target and of the records it created that
-/// were not superseded are stored and substituted into later entries' base versions, except for
-/// the ids in `records`, and every other version is not taken (its record keeps the version it
-/// has: never a version without its body); `purged` ids are removed; the entry's assigned ids
-/// neither versioned nor superseded are dropped; the entry is removed. Answers 200 with
+/// server's `Fortuna-Versions` and `Fortuna-Superseded` answers, and as `records` the bodies,
+/// read through `GET /api/sync/records`, of the union of `observed` and (versions - {target,
+/// unsuperseded assigned ids}) (R41): an observed id is sent with its body even when it is one
+/// of the entry's assigned ids, since the body has no `observed` key and the core would
+/// otherwise take it for a record this write created. In this order: each superseded device id
+/// is rewritten to the server's in every record and every other entry and conflict (its record
+/// removed when the server's is stored or carried in `records`, else re-keyed); `records` are
+/// applied verbatim, at their own versions; the `versions` of the entry's target and of the
+/// records it created that were not superseded are stored and substituted into later entries'
+/// base versions, except for the ids in `records`, which are stored at their own version and
+/// never substituted (R38a), and every other version is not taken (its record keeps the version
+/// it has: never a version without its body); `purged` ids are removed; the entry's assigned
+/// ids neither versioned nor superseded are dropped; the entry is removed. Answers 200 with
 /// `data: null`; 400 for a body with an unknown key (a `range` included), an id that is not a
 /// GUID, a version that is not a positive whole number, or a refused record, changing nothing;
 /// 404 when no pending entry has that sequence; 409 `not-a-replica` in a core without a copy;
@@ -17181,6 +17184,88 @@ mod tests {
                         entries[0]["baseVersions"]
                     );
                     assert_eq!(START_SEQUENCE, entries[0]["ifMatch"]);
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                /// Creates an account offline and renames it: answers the account's id and the
+                /// entries, the rename queued against the device's own creation body (base 0).
+                fn create_then_rename_an_account(token: &str) -> (String, Vec<Value>) {
+                    let account = created_id(&write_as(
+                        fortuna_api_accounts_post,
+                        token,
+                        json!({}),
+                        new_account(),
+                    ));
+                    let renamed = rename_account(token, &account);
+                    assert_eq!(FORTUNA_STATUS_OK, renamed.status, "{}", renamed.body);
+                    let entries = entries_of(token);
+                    assert_eq!(2, entries.len(), "{entries:?}");
+                    assert_eq!(json!({account.clone(): 0}), entries[1]["baseVersions"]);
+                    assert_eq!(0, entries[1]["ifMatch"]);
+                    (account, entries)
+                }
+
+                /// The server's account `id`, which another write has changed since this
+                /// device created it.
+                fn server_account(id: &str) -> Value {
+                    let mut account = record_of("financial-accounts", FIXTURE_ACCOUNT);
+                    account["publicId"] = json!(id);
+                    account["name"] = json!("Changed elsewhere");
+                    account["updatedAt"] = json!("2026-12-20T10:00:00+00:00");
+                    account
+                }
+
+                #[test]
+                fn given_observed_assigned_id_with_its_body_when_settled_then_stored_but_not_substituted()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (account, entries) = create_then_rename_an_account(&copy.token);
+
+                    // The server reports the created id as observed (a repeat, or a crash-rule
+                    // answer whose record a later write took): the app read its body (R41).
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {account.clone(): 90},
+                            "records": [upsert("financial-accounts",
+                                server_account(&account), 90)]}),
+                    ));
+
+                    let stored = row(&path, &account).unwrap();
+                    assert_eq!(Some(90), stored.version);
+                    assert_eq!("Changed elsewhere", stored.body["name"]);
+                    assert_eq!("2026-12-20T10:00:00+00:00", stored.updated_at);
+                    // The rename was made against the device's creation body, not the
+                    // server's: records are never substituted (R38a), so the server judges it.
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(1, entries.len(), "{entries:?}");
+                    assert_eq!(json!({account.clone(): 0}), entries[0]["baseVersions"]);
+                    assert_eq!(0, entries[0]["ifMatch"]);
+                    stop();
+                    let _ = std::fs::remove_file(path);
+
+                    // The contrast: without its body the core takes the id as created by this
+                    // write and substitutes its version, which for an observed id would put
+                    // the rename over a body this device has not seen.
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (account, entries) = create_then_rename_an_account(&copy.token);
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {account.clone(): 90}}),
+                    ));
+
+                    assert_eq!(Some(90), version_of(&path, &account));
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(1, entries.len(), "{entries:?}");
+                    assert_eq!(json!({account.clone(): 90}), entries[0]["baseVersions"]);
+                    assert_eq!(90, entries[0]["ifMatch"]);
                     stop();
                     let _ = std::fs::remove_file(path);
                 }

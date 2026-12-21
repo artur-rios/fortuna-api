@@ -219,16 +219,19 @@ int fortuna_replica_records(const char *request_json, char **response_json);
  *
  * Request: `{"token":"...","route":{"sequence":3},"body":{"versions":{"<id>":42},
  * "purged":["<id>"],"superseded":{"<device id>":"<server id>"},"records":[Change]}}`: the
- * server's `Fortuna-Versions` and `Fortuna-Superseded` answers, and the bodies, read through
- * `GET /api/sync/records`, of every versioned id but the entry's target and the records it
- * created that were not superseded. In this order: each superseded device id is rewritten to the
- * server's in every record and every other entry and conflict (its record removed when the
- * server's is stored or carried in `records`, else re-keyed); `records` are applied verbatim, at
- * their own versions; the `versions` of the entry's target and of the records it created that
- * were not superseded are stored and substituted into later entries' base versions, except for
- * the ids in `records`, and every other version is not taken (its record keeps the version it
- * has: never a version without its body); `purged` ids are removed; the entry's assigned ids
- * neither versioned nor superseded are dropped; the entry is removed. Answers 200 with
+ * server's `Fortuna-Versions` and `Fortuna-Superseded` answers, and as `records` the bodies,
+ * read through `GET /api/sync/records`, of the union of `observed` and (versions - {target,
+ * unsuperseded assigned ids}) (R41): an observed id is sent with its body even when it is one
+ * of the entry's assigned ids, since the body has no `observed` key and the core would
+ * otherwise take it for a record this write created. In this order: each superseded device id
+ * is rewritten to the server's in every record and every other entry and conflict (its record
+ * removed when the server's is stored or carried in `records`, else re-keyed); `records` are
+ * applied verbatim, at their own versions; the `versions` of the entry's target and of the
+ * records it created that were not superseded are stored and substituted into later entries'
+ * base versions, except for the ids in `records`, which are stored at their own version and
+ * never substituted (R38a), and every other version is not taken (its record keeps the version
+ * it has: never a version without its body); `purged` ids are removed; the entry's assigned
+ * ids neither versioned nor superseded are dropped; the entry is removed. Answers 200 with
  * `data: null`; 400 for a body with an unknown key (a `range` included), an id that is not a
  * GUID, a version that is not a positive whole number, or a refused record, changing nothing;
  * 404 when no pending entry has that sequence; 409 `not-a-replica` in a core without a copy;
