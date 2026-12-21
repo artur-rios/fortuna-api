@@ -1050,10 +1050,10 @@ pub extern "C" fn fortuna_replica_attachment_content(
 /// which then owns them. Every session of the copy's owner ends with it. `keep: false` with
 /// entries still in the outbox answers 409 `outbox-not-empty` and changes nothing unless
 /// `discardPending` is true (conflicts don't count). Answers 200 with
-/// `data: null`; 400 when `keep` is missing or not a boolean; 409 `core-not-empty` while the
-/// start's import is pending or running; 409 `not-a-replica` in a core without a copy and 401 for
-/// a token that is not the copy's owner's. The response is library-owned and must be released
-/// with `fortuna_string_free`.
+/// `data: null`; 400 when `keep` is missing or not a boolean, or `discardPending` is present and
+/// not a boolean; 409 `core-not-empty` while the start's import is pending or running; 409
+/// `not-a-replica` in a core without a copy and 401 for a token that is not the copy's owner's.
+/// The response is library-owned and must be released with `fortuna_string_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn fortuna_replica_end(
     request_json: *const c_char,
@@ -1065,13 +1065,13 @@ pub extern "C" fn fortuna_replica_end(
 /// `POST /api/replica/forget`, core-only (not in `fortuna_capabilities`): erases the local
 /// copy without its device key, for a copy whose key is lost.
 ///
-/// Request: `{}` (no token). Erases exactly as `fortuna_replica_end` with
-/// `{"keep":false,"discardPending":true}` does: the records, the outbox, the conflicts, the
-/// marker and the key's hash, leaving the audit trail and erasure's single `EraseUserCommand`
-/// row. The owner is the marker's, and every session of it ends. Answers 200 with
-/// `data: null`; 409 `not-a-replica` when the core holds no marker (a plain local account is
-/// untouched); 409 `core-not-empty` while the start's import is pending or running. The
-/// response is library-owned and must be released with `fortuna_string_free`.
+/// Request: `{}` (no token; a body that is not JSON answers 400). Erases exactly as
+/// `fortuna_replica_end` with `{"keep":false,"discardPending":true}` does: the records, the
+/// outbox, the conflicts, the marker and the key's hash, leaving the audit trail and erasure's
+/// single `EraseUserCommand` row. The owner is the marker's, and every session of it ends.
+/// Answers 200 with `data: null`; 409 `not-a-replica` when the core holds no marker (a plain
+/// local account is untouched); 409 `core-not-empty` while the start's import is pending or
+/// running. The response is library-owned and must be released with `fortuna_string_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn fortuna_replica_forget(
     request_json: *const c_char,
@@ -18923,6 +18923,57 @@ mod tests {
                 }
 
                 #[test]
+                fn given_an_unknown_conflict_when_conflict_settled_with_an_invalid_body_then_404_as_discard_does()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let before = everything(&path);
+
+                    for body in [Value::Null, json!({"records": {}}), json!({"nope": 1})] {
+                        let settled =
+                            conflict_settle(&copy.token, &Uuid::new_v4().to_string(), body.clone());
+
+                        assert_not_found(&settled, CONFLICT_NOT_FOUND);
+                        assert_eq!(before, everything(&path), "{body}");
+                    }
+                    end(path);
+                }
+
+                #[test]
+                fn given_a_superseded_device_id_in_to_refresh_when_conflict_settled_then_to_refresh_names_the_server_id()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (_, device) = record_naming_corner_shop(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    let refused = refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    assert!(refused.contains(&device), "{refused:?}");
+                    let conflict = conflicts_of(&copy.token).remove(0);
+                    let server = Uuid::new_v4().to_string();
+
+                    let settled = conflict_settle(
+                        &copy.token,
+                        conflict["id"].as_str().unwrap(),
+                        json!({"superseded": {device.clone(): server.clone()}, "records": []}),
+                    );
+
+                    assert_no_content(&settled);
+                    let to_refresh = summary_of(&copy.token)["toRefresh"].clone();
+                    let to_refresh = to_refresh.as_array().unwrap();
+                    assert!(!to_refresh.contains(&json!(device)), "{to_refresh:?}");
+                    assert!(to_refresh.contains(&json!(server)), "{to_refresh:?}");
+                    end(path);
+                }
+
+                #[test]
                 fn given_core_without_copy_or_foreign_token_when_refusing_or_listing_then_409_or_401()
                  {
                     let _guard = test_guard();
@@ -19683,6 +19734,63 @@ mod tests {
 
             fn forget() -> Response {
                 call(fortuna_replica_forget, "{}")
+            }
+
+            #[test]
+            fn given_a_non_boolean_discard_pending_when_ended_then_400_and_nothing_changes() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = pending_copy(&path);
+                let records_before = records(&path);
+
+                for value in [
+                    serde_json::json!("true"),
+                    serde_json::json!(1),
+                    serde_json::json!(null),
+                    serde_json::json!([]),
+                ] {
+                    let ended = end_copy(
+                        &copy.token,
+                        serde_json::json!({"keep": false, "discardPending": value}),
+                    );
+
+                    assert_eq!(FORTUNA_STATUS_BAD_REQUEST, ended.status, "{}", ended.body);
+                    assert_eq!(
+                        serde_json::json!(["discardPending, when present, must be true or false."]),
+                        body_of(&ended)["errors"]
+                    );
+                }
+
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_replica"));
+                assert_eq!(records_before, records(&path));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_an_invalid_json_request_when_forgotten_then_400_and_nothing_changes() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let _copy = busy_copy(&path);
+                let records_before = records(&path);
+
+                let forgotten = call(fortuna_replica_forget, "not json");
+
+                assert_eq!(
+                    FORTUNA_STATUS_BAD_REQUEST, forgotten.status,
+                    "{}",
+                    forgotten.body
+                );
+                assert_eq!(
+                    serde_json::json!([INVALID_JSON]),
+                    body_of(&forgotten)["errors"]
+                );
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_replica"));
+                assert_eq!(records_before, records(&path));
+                stop();
+                let _ = std::fs::remove_file(path);
             }
 
             #[test]

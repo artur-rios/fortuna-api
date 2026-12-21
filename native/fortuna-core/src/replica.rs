@@ -771,13 +771,19 @@ pub(crate) fn conflict_settle(request_json: *const c_char) -> (c_int, String) {
         Ok(session) => session,
         Err(refused) => return refused,
     };
+    let Some(id) = route_conflict(request.route.get("id")) else {
+        return failure(FORTUNA_STATUS_NOT_FOUND, CONFLICT_NOT_FOUND);
+    };
     let Ok(settlement) =
         serde_json::from_value::<ConflictSettlement>(request.body.take().unwrap_or(Value::Null))
     else {
-        return failure(FORTUNA_STATUS_BAD_REQUEST, CONFLICT_SETTLEMENT_INVALID);
-    };
-    let Some(id) = route_conflict(request.route.get("id")) else {
-        return failure(FORTUNA_STATUS_NOT_FOUND, CONFLICT_NOT_FOUND);
+        // The conflict is checked first, as discard does: an unknown one answers 404 whatever
+        // the body.
+        return match core.store.conflict_exists(&id) {
+            Ok(true) => failure(FORTUNA_STATUS_BAD_REQUEST, CONFLICT_SETTLEMENT_INVALID),
+            Ok(false) => failure(FORTUNA_STATUS_NOT_FOUND, CONFLICT_NOT_FOUND),
+            Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+        };
     };
     match core.store.settle_conflict(&id, &settlement) {
         Ok(SettleOutcome::Settled) => no_content("The conflict was settled."),
@@ -868,13 +874,15 @@ pub(crate) fn attachment_content(request_json: *const c_char) -> (c_int, String)
     }
 }
 
+const DISCARD_PENDING_INVALID: &str = "discardPending, when present, must be true or false.";
 const KEEP_REQUIRED: &str =
     "The body must say whether the copy's records are kept: {keep: true|false}.";
 
 /// `POST /api/replica/end`: the copy ends, its records kept for the local account created next
 /// or erased (`NativeStore::end_replica`), and every session of its owner with it. A start
 /// whose import is still pending or running is not ended: 409 `core-not-empty`. `keep: false`
-/// with entries in the outbox answers 409 `outbox-not-empty` unless `discardPending` is true.
+/// with entries in the outbox answers 409 `outbox-not-empty` unless `discardPending` is true; a
+/// `discardPending` that is present and not a boolean answers 400.
 pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
     let Some(core) = current_core() else {
         return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
@@ -898,12 +906,17 @@ pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
         return refusal(FORTUNA_STATUS_CONFLICT, CORE_NOT_EMPTY);
     }
     let timestamp = wire_timestamp(Utc::now());
-    let discard_pending = request
+    let discard_pending = match request
         .body
         .as_ref()
         .and_then(|body| body.get("discardPending"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    {
+        None => false,
+        Some(value) => match value.as_bool() {
+            Some(discard) => discard,
+            None => return failure(FORTUNA_STATUS_BAD_REQUEST, DISCARD_PENDING_INVALID),
+        },
+    };
     ended(
         core.store
             .end_replica(user_id, keep, discard_pending, &timestamp),
@@ -915,10 +928,13 @@ pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
 /// `keep: false, discardPending: true` does, its owner taken from the marker. No token: the
 /// key is lost. No marker: 409 `not-a-replica` and nothing is touched; a start whose import is
 /// pending or running: 409 `core-not-empty`.
-pub(crate) fn forget(_request_json: *const c_char) -> (c_int, String) {
+pub(crate) fn forget(request_json: *const c_char) -> (c_int, String) {
     let Some(core) = current_core() else {
         return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
     };
+    if read_json::<Value>(request_json).is_err() {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON);
+    }
     let timestamp = wire_timestamp(Utc::now());
     ended(core.store.forget_replica(&timestamp), &core)
 }

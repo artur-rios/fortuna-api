@@ -259,6 +259,17 @@ impl NativeStore {
             .collect()
     }
 
+    /// Whether there is a conflict `id`.
+    pub(crate) fn conflict_exists(&self, id: &str) -> Result<bool, StoreError> {
+        self.with_connection(|connection| {
+            connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_replica_conflict WHERE id = ?1)",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )
+        })
+    }
+
     /// Removes the conflict `id` (a lowercase GUID): whether there was one.
     pub(crate) fn discard_conflict(&self, id: &str) -> Result<bool, StoreError> {
         self.with_connection(|connection| {

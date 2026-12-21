@@ -1751,6 +1751,19 @@ fn bring_in(
                 )
             })
             .map_err(|_| StoreError)?;
+        // A superseded device id must not stay in the ids still to refresh.
+        connection
+            .execute(
+                "UPDATE OR IGNORE native_replica_refresh SET record_id = ?2 WHERE record_id = ?1",
+                params![from, to],
+            )
+            .and_then(|_| {
+                connection.execute(
+                    "DELETE FROM native_replica_refresh WHERE record_id = ?1",
+                    [&from],
+                )
+            })
+            .map_err(|_| StoreError)?;
         supersede_record(connection, user, &from, &to, carried.contains(&to), applied)?;
     }
     // 2. Records: the bodies the app read from the server, verbatim, each at its own version.

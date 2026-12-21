@@ -335,10 +335,10 @@ int fortuna_replica_attachment_content(const char *request_json, char **response
  * which then owns them. Every session of the copy's owner ends with it. `keep: false` with
  * entries still in the outbox answers 409 `outbox-not-empty` and changes nothing unless
  * `discardPending` is true (conflicts don't count). Answers 200 with
- * `data: null`; 400 when `keep` is missing or not a boolean; 409 `core-not-empty` while the
- * start's import is pending or running; 409 `not-a-replica` in a core without a copy and 401 for
- * a token that is not the copy's owner's. The response is library-owned and must be released
- * with `fortuna_string_free`.
+ * `data: null`; 400 when `keep` is missing or not a boolean, or `discardPending` is present and
+ * not a boolean; 409 `core-not-empty` while the start's import is pending or running; 409
+ * `not-a-replica` in a core without a copy and 401 for a token that is not the copy's owner's.
+ * The response is library-owned and must be released with `fortuna_string_free`.
  */
 int fortuna_replica_end(const char *request_json, char **response_json);
 
@@ -346,13 +346,13 @@ int fortuna_replica_end(const char *request_json, char **response_json);
  * `POST /api/replica/forget`, core-only (not in `fortuna_capabilities`): erases the local
  * copy without its device key, for a copy whose key is lost.
  *
- * Request: `{}` (no token). Erases exactly as `fortuna_replica_end` with
- * `{"keep":false,"discardPending":true}` does: the records, the outbox, the conflicts, the
- * marker and the key's hash, leaving the audit trail and erasure's single `EraseUserCommand`
- * row. The owner is the marker's, and every session of it ends. Answers 200 with
- * `data: null`; 409 `not-a-replica` when the core holds no marker (a plain local account is
- * untouched); 409 `core-not-empty` while the start's import is pending or running. The
- * response is library-owned and must be released with `fortuna_string_free`.
+ * Request: `{}` (no token; a body that is not JSON answers 400). Erases exactly as
+ * `fortuna_replica_end` with `{"keep":false,"discardPending":true}` does: the records, the
+ * outbox, the conflicts, the marker and the key's hash, leaving the audit trail and erasure's
+ * single `EraseUserCommand` row. The owner is the marker's, and every session of it ends.
+ * Answers 200 with `data: null`; 409 `not-a-replica` when the core holds no marker (a plain
+ * local account is untouched); 409 `core-not-empty` while the start's import is pending or
+ * running. The response is library-owned and must be released with `fortuna_string_free`.
  */
 int fortuna_replica_forget(const char *request_json, char **response_json);
 

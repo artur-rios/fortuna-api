@@ -560,10 +560,11 @@ not generated, and described in full in the header's doc comments. Core schema v
   owner as `POST /api/me/erasure` does (the audit trail and erasure's `EraseUserCommand` row stay); `keep: true`
   leaves the records, now unversioned, and a local account created afterwards owns them. `409 core-not-empty`
   while the start's import still runs. `keep: false` with entries in the outbox answers `409 outbox-not-empty` and
-  changes nothing unless `discardPending` is true (conflicts don't count). `fortuna_replica_forget` erases the copy
+  changes nothing unless `discardPending` is true (conflicts don't count); a `discardPending` that is present and
+  not a boolean answers `400`. `fortuna_replica_forget` erases the copy
   as `keep: false, discardPending: true` does, without a token (for a lost device key): it takes the owner from the
-  marker; `409 not-a-replica` with no marker (a local account stays), `409 core-not-empty` while the start's import
-  still runs.
+  marker; `400` when the request is not JSON, `409 not-a-replica` with no marker (a local account stays),
+  `409 core-not-empty` while the start's import still runs.
 
 ## Persistence boundary
 
