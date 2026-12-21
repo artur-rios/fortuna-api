@@ -93,7 +93,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     `syncSequence`, the account's position when the archive was read.
   - **Settings:** `FORTUNA_SYNC_ENABLED`, `FORTUNA_SYNC_TOMBSTONE_DAYS` (default 180) and
     `FORTUNA_SYNC_RECEIPT_DAYS` (default 90), the two day counts read only with sync on. A daily clean-up removes the
-    tombstones and the replay receipts older than them.
+    tombstones and the replay receipts older than them; the deletion of an ended subscription's data (FR-BL-16) also
+    deletes the account's replay receipts and superseded-id mappings; the tombstones stay.
   - **Migration:** `AddSyncJournal`, in both databases (SQLite and PostgreSQL).
   - **Native core:** lists `/api/sync/**` as unavailable in `fortuna_capabilities`; a copy never serves the feed
     itself. No export is added or removed.
@@ -113,7 +114,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **Refusals:** `not-a-replica`, `core-not-empty`, `outbox-not-empty`, `replica-server-only` (imports, import
     jobs, reconciliation, manual rates, data import, erasure and local accounts run on the server) and
     `attachment-not-downloaded`.
-  - **Ending:** a copy ends keeping or erasing its records.
+  - **Ending:** a copy ends keeping or erasing its records; erasing refuses while changes wait to be sent unless
+    told to discard them (`discardPending`); `forget` erases a copy whose device key is lost.
   - **Status:** `FORTUNA_STATUS_NO_CONTENT` (204). Core schema version 11.
 
 ### Changed
@@ -133,12 +135,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   or a budget, goal or recurring transaction refuses it with `409` in the API's wording, so its archives never hold a
   dangling reference; one left by a hand-edited database is written as `null` (or dropped from a list), and a required
   one fails the export naming it.
-
-### Fixed
-
-- The deletion of an ended subscription's data (30 days after it ends) also deletes the account's replay receipts,
-  whose response bodies hold personal data, and its superseded-id mappings; they were kept up to 90 days. The
-  tombstones stay, so the account's local copies still learn of the deletion.
 
 ## [4.5.1] - 2026-12-19
 
