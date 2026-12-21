@@ -16252,6 +16252,56 @@ mod tests {
             }
 
             #[test]
+            fn given_ids_to_refresh_named_by_a_pending_entry_when_records_apply_them_then_409_and_they_stay_to_refresh()
+             {
+                // A refresh at the cycle's start, or after a refusal, while a later entry
+                // still names a record: the app goes on to send and retries the refresh once
+                // that entry settled or became a conflict (R39).
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                let connection = Connection::open(&path).unwrap();
+                for id in [TRANSACTION, OTHER_TAG] {
+                    connection
+                        .execute(
+                            "INSERT INTO native_replica_refresh(record_id) VALUES (?1)",
+                            [id],
+                        )
+                        .unwrap();
+                }
+                drop(connection);
+                edit_transaction(&copy.token);
+                let mut server = record_of("transactions", TRANSACTION);
+                server["description"] = json!("The server's");
+
+                let refused = apply_records(
+                    &copy.token,
+                    vec![
+                        upsert("transactions", server, 120),
+                        purge("tags", OTHER_TAG, 0),
+                    ],
+                );
+
+                assert_refused(
+                    &refused,
+                    FORTUNA_STATUS_CONFLICT,
+                    "outbox-not-empty",
+                    OUTBOX_NOT_EMPTY_MESSAGE,
+                );
+                let summary = state(&copy.token);
+                assert_eq!(
+                    json!([OTHER_TAG, TRANSACTION]),
+                    body_of(&summary)["data"]["toRefresh"],
+                    "{}",
+                    summary.body
+                );
+                assert_eq!(1, body_of(&summary)["data"]["pending"]);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
             fn given_purge_with_null_resource_in_records_then_the_record_is_removed() {
                 let _guard = test_guard();
                 stop();
