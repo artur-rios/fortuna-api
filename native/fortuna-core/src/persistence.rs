@@ -1709,13 +1709,19 @@ impl RecordTransaction<'_> {
     }
 
     /// Stores a new record, which plays `role` in the write; the identifier may be chosen by the
-    /// caller, the lifecycle fields never are.
+    /// caller, the lifecycle fields never are. In a local copy's captured call a role names one
+    /// record: a second record under a role the write already assigned is a [`StoreError`], so
+    /// the write rolls back rather than send an entry that lost an assigned id.
     pub(crate) fn insert(
         &self,
         role: Role<'_>,
         resource: &str,
         mut body: Value,
     ) -> Result<Value, StoreError> {
+        let key = role.key();
+        if capture::with_call(|_| ()).is_some() && self.notes.borrow().assigned.contains_key(&key) {
+            return Err(StoreError);
+        }
         let object = body.as_object_mut().ok_or(StoreError)?;
         let id = object
             .get("id")
@@ -1748,7 +1754,7 @@ impl RecordTransaction<'_> {
             .map_err(|_| StoreError)?;
         self.audit(resource, id, "Create")?;
         let mut notes = self.notes.borrow_mut();
-        notes.assigned.insert(role.key(), id);
+        notes.assigned.insert(key, id);
         notes.touched.insert(id);
         Ok(body)
     }
@@ -2872,6 +2878,95 @@ mod tests {
         assert!(again.is_err());
         assert_eq!((1, 1), counts());
         drop(call);
+        drop(store);
+        remove_database(&path);
+    }
+
+    /// A store at a new database holding `user`'s profile and a ready copy of it.
+    fn store_with_copy(path: &std::path::Path, user: Uuid) -> NativeStore {
+        let store = NativeStore::initialize(path.to_path_buf()).unwrap();
+        store
+            .with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO native_user_profile(
+                         public_id, display_name, display_currency, created_at, updated_at)
+                     VALUES (?1, 'Owner', 'BRL', 't', 't')",
+                    [user.to_string()],
+                )?;
+                connection.execute(
+                    "INSERT INTO native_replica(singleton, user_id, server_address, subject,
+                         cursor, device_key_hash, import_job_id, ready, started_at)
+                     VALUES (1, ?1, 'https://fortuna.example', 'sub-1', 'c-1', zeroblob(32),
+                         ?2, 1, 't')",
+                    [user.to_string(), Uuid::new_v4().to_string()],
+                )
+            })
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn given_captured_call_when_a_write_assigns_one_role_twice_then_it_fails_and_nothing_is_written()
+     {
+        let path = temp_database();
+        let user = Uuid::new_v4();
+        let store = store_with_copy(&path, user);
+        let call = capture::begin(capture::CapturedRequest {
+            method: "POST",
+            route: "/api/tags".to_owned(),
+            query: Value::Object(Map::new()),
+            body: Some(serde_json::json!({"name": "Groceries"})),
+            upload: None,
+            target: None,
+        });
+
+        let written = store.write(user, "2026-12-20T10:00:00Z", |records| {
+            records.insert(Role::Id, "tags", serde_json::json!({"name": "Groceries"}))?;
+            records.insert(Role::Id, "tags", serde_json::json!({"name": "Dining"}))
+        });
+
+        assert!(written.is_err());
+        let counts = store
+            .with_connection(|connection| {
+                connection.query_row(
+                    "SELECT (SELECT COUNT(*) FROM native_offline_record)
+                          + (SELECT COUNT(*) FROM native_replica_outbox)",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(0, counts);
+        drop(call);
+        // Outside a copy's call, one role for many records stays allowed (an import's rows).
+        let imported = store.write(user, "2026-12-20T10:00:01Z", |records| {
+            records.insert(Role::Id, "tags", serde_json::json!({"name": "Groceries"}))?;
+            records.insert(Role::Id, "tags", serde_json::json!({"name": "Dining"}))
+        });
+        assert!(imported.is_ok());
+        drop(store);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_ready_copy_when_another_user_ends_it_then_nothing_ends() {
+        let path = temp_database();
+        let user = Uuid::new_v4();
+        let store = store_with_copy(&path, user);
+
+        let ended = store
+            .end_replica(Uuid::new_v4(), true, "2026-12-20T10:00:00Z")
+            .unwrap();
+
+        assert_eq!(None, ended);
+        assert!(store.replica_marker().unwrap().is_some());
+        assert_eq!(
+            Some(user),
+            store
+                .end_replica(user, true, "2026-12-20T10:00:01Z")
+                .unwrap()
+        );
+        assert!(store.replica_marker().unwrap().is_none());
         drop(store);
         remove_database(&path);
     }

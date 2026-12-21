@@ -425,8 +425,8 @@ impl NativeStore {
         .collect()
     }
 
-    /// Stores `content` as the file of the attachment `id`, when it holds exactly the bytes the
-    /// record's `sizeInBytes` states. The file is the device's copy of what the server holds, so
+    /// Stores `content` as the file of the live attachment `id` (a deleted one is not found),
+    /// when it holds exactly the bytes the record's `sizeInBytes` states. The file is the device's copy of what the server holds, so
     /// it stamps nothing and adds no outbox or audit entry.
     pub(crate) fn store_attachment_content(
         &self,
@@ -437,7 +437,7 @@ impl NativeStore {
             let Some(size) = connection
                 .query_row(
                     "SELECT json_extract(body_json, '$.sizeInBytes') FROM native_offline_record
-                     WHERE resource = 'attachments' AND public_id = ?1",
+                     WHERE resource = 'attachments' AND public_id = ?1 AND is_deleted = 0",
                     [id.to_string()],
                     |row| row.get::<_, Option<i64>>(0),
                 )
@@ -451,7 +451,7 @@ impl NativeStore {
             connection.execute(
                 "UPDATE native_offline_record
                  SET body_json = json_set(body_json, '$.content', ?2)
-                 WHERE resource = 'attachments' AND public_id = ?1",
+                 WHERE resource = 'attachments' AND public_id = ?1 AND is_deleted = 0",
                 params![id.to_string(), STANDARD.encode(content)],
             )?;
             Ok(ContentOutcome::Stored)
@@ -1846,9 +1846,9 @@ impl NativeStore {
 }
 
 impl NativeStore {
-    /// Ends the ready copy, in one transaction, and answers its owner; `None` when the core holds
-    /// no ready copy (no marker, or a start whose import is still pending or running, which only
-    /// its own job ends). The outbox, the conflicts, the statements to recompute, the ids to
+    /// Ends `user_id`'s ready copy, in one transaction, and answers its owner; `None` when the
+    /// core holds no ready copy of that user (no marker, another user's, or a start whose import
+    /// is still pending or running, which only its own job ends). The outbox, the conflicts, the statements to recompute, the ids to
     /// refresh and the marker, with the device key's hash, are removed. `keep: false` then erases
     /// the owner as `POST /api/me/erasure` does (see [`super::erase_owner_on`]): its records,
     /// jobs and profile go, the audit trail stays with erasure's own row. `keep: true` only
@@ -1856,6 +1856,7 @@ impl NativeStore {
     /// jobs and the audit trail stay as they are, for the local account created next.
     pub(crate) fn end_replica(
         &self,
+        user_id: Uuid,
         keep: bool,
         timestamp: &str,
     ) -> Result<Option<Uuid>, StoreError> {
@@ -1863,18 +1864,17 @@ impl NativeStore {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError)?;
-        let Some(user) = transaction
+        let ready: bool = transaction
             .query_row(
-                "SELECT user_id FROM native_replica WHERE singleton = 1 AND ready = 1",
-                [],
-                |row| row.get::<_, String>(0),
+                "SELECT EXISTS(SELECT 1 FROM native_replica
+                               WHERE singleton = 1 AND ready = 1 AND user_id = ?1)",
+                [user_id.to_string()],
+                |row| row.get(0),
             )
-            .optional()
-            .map_err(|_| StoreError)?
-        else {
+            .map_err(|_| StoreError)?;
+        if !ready {
             return Ok(None);
-        };
-        let user_id = Uuid::parse_str(&user).map_err(|_| StoreError)?;
+        }
         for sql in [
             "DELETE FROM native_replica_outbox",
             "DELETE FROM native_replica_conflict",

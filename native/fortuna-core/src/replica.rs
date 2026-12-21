@@ -839,8 +839,8 @@ pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
     let Ok(mut request) = read_json::<ReplicaRequest>(request_json) else {
         return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON);
     };
-    let marker = match copy_session(&core, &mut request) {
-        Ok((marker, _)) => marker,
+    let (marker, user_id) = match copy_session(&core, &mut request) {
+        Ok(session) => session,
         Err(refused) => return refused,
     };
     let Some(keep) = request
@@ -855,7 +855,7 @@ pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
         return refusal(FORTUNA_STATUS_CONFLICT, CORE_NOT_EMPTY);
     }
     let timestamp = wire_timestamp(Utc::now());
-    match core.store.end_replica(keep, &timestamp) {
+    match core.store.end_replica(user_id, keep, &timestamp) {
         Ok(Some(user_id)) => {
             core.drop_sessions_of(user_id);
             (
@@ -866,7 +866,8 @@ pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
                 )),
             )
         }
-        // Another call ended the copy since its session was checked.
+        // Another call ended the copy since its session was checked (and maybe started
+        // another, another user's).
         Ok(None) => refusal(FORTUNA_STATUS_CONFLICT, NOT_A_REPLICA),
         Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     }

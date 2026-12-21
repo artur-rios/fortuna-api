@@ -14668,6 +14668,7 @@ mod tests {
             use std::collections::{BTreeMap, BTreeSet};
 
             use regex::Regex;
+            use serde_json::json;
 
             /// The core's copy of the shared fixture, and the server's (contract §2).
             const FIXTURE: &str = "tests/fixtures/sync-roles.json";
@@ -14801,6 +14802,49 @@ mod tests {
                 (200..300).contains(&response.status)
             }
 
+            /// The resource a record created under `role` by a request to `path` belongs to,
+            /// and the body fields that say which record of it the role names.
+            fn expected_record(role: &str, path: &str) -> (String, Vec<(&'static str, Value)>) {
+                let parts: Vec<&str> = role.split(':').collect();
+                let resource = |name: &str| name.to_owned();
+                match parts.as_slice() {
+                    ["id"] => {
+                        let collection = match path {
+                            "/api/investments/{id}/movements" => "investment-movements",
+                            "/api/investments/{id}/valuations" => "investment-valuations",
+                            "/api/transactions/{id}/attachments" => "attachments",
+                            _ => path.split('/').nth(2).unwrap(),
+                        };
+                        (resource(collection), vec![])
+                    }
+                    ["outbound"] => (resource("transactions"), vec![("direction", json!(1))]),
+                    ["inbound"] => (resource("transactions"), vec![("direction", json!(2))]),
+                    ["transfer"] => (resource("transfers"), vec![]),
+                    ["charge", number] => (
+                        resource("transactions"),
+                        vec![("installmentNumber", json!(number.parse::<i64>().unwrap()))],
+                    ),
+                    ["statement", card, closing] => (
+                        resource("statements"),
+                        vec![
+                            ("creditCardId", json!(card)),
+                            ("closingDate", json!(closing)),
+                        ],
+                    ),
+                    ["occurrence", rule, date] => (
+                        resource("transactions"),
+                        vec![
+                            ("recurringTransactionId", json!(rule)),
+                            ("occurredOn", json!(date)),
+                        ],
+                    ),
+                    ["counterparty", _] => (resource("counterparties"), vec![]),
+                    ["tag", _] => (resource("tags"), vec![]),
+                    ["category", _] => (resource("categories"), vec![]),
+                    _ => panic!("unknown role {role}"),
+                }
+            }
+
             /// Runs `case` in the copy whose database is `path`: its `given` steps, then its
             /// request, whose entry must assign exactly `roles` + `deviceOnly`, each to a
             /// stored record.
@@ -14834,16 +14878,39 @@ mod tests {
                 if roles != expected {
                     return Err(format!("assigned {roles:?}, expected {expected:?}"));
                 }
+                let route_path = case["request"]["path"].as_str().unwrap();
+                let connection = Connection::open(path).unwrap();
                 for (role, id) in &assigned {
-                    let stored = rows(
-                        path,
-                        &format!(
-                            "SELECT COUNT(*) FROM native_offline_record WHERE public_id = '{}'",
-                            id.as_str().unwrap()
-                        ),
-                    );
-                    if stored != 1 {
+                    let stored: Vec<(String, String)> = {
+                        let mut statement = connection
+                            .prepare(
+                                "SELECT resource, body_json FROM native_offline_record
+                                 WHERE public_id = ?1",
+                            )
+                            .unwrap();
+                        statement
+                            .query_map([id.as_str().unwrap()], |row| Ok((row.get(0)?, row.get(1)?)))
+                            .unwrap()
+                            .collect::<rusqlite::Result<_>>()
+                            .unwrap()
+                    };
+                    let [(resource, body)] = stored.as_slice() else {
                         return Err(format!("{role}: {id} is not a stored record"));
+                    };
+                    let (expected, fields) = expected_record(role, route_path);
+                    if *resource != expected {
+                        return Err(format!(
+                            "{role}: {id} is a record of {resource}, not {expected}"
+                        ));
+                    }
+                    let body: Value = serde_json::from_str(body).unwrap();
+                    for (field, value) in fields {
+                        if body[field] != value {
+                            return Err(format!(
+                                "{role}: {id} has {field} {}, not {value}",
+                                body[field]
+                            ));
+                        }
                     }
                 }
                 Ok(())
@@ -16109,6 +16176,28 @@ mod tests {
                 );
                 assert_eq!(FORTUNA_STATUS_NOT_FOUND, unknown.status, "{}", unknown.body);
                 assert_eq!(vec![SECOND, FIRST], missing_ids(&copy.token));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_soft_deleted_attachment_when_its_content_is_put_then_404_and_nothing_stored() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = copy_with_two_missing_files(&path);
+                let mut deleted = feed_attachment(FIRST, "2026-09-01T12:00:00+00:00", 5);
+                deleted["isDeleted"] = json!(true);
+                assert_applied(&apply(
+                    &copy.token,
+                    page(vec![upsert("attachments", deleted, 203)], "c-3", false),
+                ));
+                let before = row(&path, FIRST).unwrap();
+
+                let refused = put_content(&copy.token, FIRST, &STANDARD.encode(b"hello"));
+
+                assert_eq!(FORTUNA_STATUS_NOT_FOUND, refused.status, "{}", refused.body);
+                assert_eq!(before, row(&path, FIRST).unwrap());
                 stop();
                 let _ = std::fs::remove_file(path);
             }
