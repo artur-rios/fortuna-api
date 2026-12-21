@@ -557,9 +557,12 @@ pub(crate) fn records(request_json: *const c_char) -> (c_int, String) {
 }
 
 /// What the server answered for an outbox entry it accepted (contract section 4, settle): the
-/// `Fortuna-Versions` lists, the `Fortuna-Superseded` map, and the bodies of the observed ids
-/// the app read before settling. Every field may be left out; any other key (a `range` among
-/// them: the app turns a range into lists before it settles) is refused.
+/// `Fortuna-Versions` lists, the `Fortuna-Superseded` map, and as `records` the bodies the app
+/// read before settling: the union of `observed` and (versions - {target, unsuperseded
+/// assigned ids}) (R41). `observed` itself is not sent, so an observed assigned id comes with
+/// its body, which is stored at its own version and never substituted (R38a). Every field may
+/// be left out; any other key (a `range` among them: the app turns a range into lists before it
+/// settles) is refused.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settlement {

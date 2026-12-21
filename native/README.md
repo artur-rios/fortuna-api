@@ -530,11 +530,15 @@ not generated, and described in full in the header's doc comments. Core schema v
 - **Settling.** `fortuna_replica_settle` takes the server's `Fortuna-Versions` and `Fortuna-Superseded` answers as
   `{versions, purged, superseded, records}`: superseded ids are rewritten, `records` applied, versions stored and
   substituted into later entries' base versions, purged ids removed. It takes a version without its body only for
-  the entry's target and the records the write created under the device's ids; every other record the server
-  versions (observed ids, superseded server records, a charge's statement, what a reassignment or merge moved)
-  keeps its version unless the app passes its body, read with `GET /api/sync/records`, in `records`. Ids in
-  `records` are never substituted, so an edit queued against the old body is refused by the server
-  (`412 changed-since`), never applied over a body this device has not seen.
+  the entry's target and the records the write created under the device's ids (its unsuperseded assigned ids);
+  every other record the server versions (superseded server records, a charge's statement, what a reassignment or
+  merge moved) keeps its version unless the app passes its body in `records`. The app reads, with
+  `GET /api/sync/records`, the bodies of **observed ∪ (versions − {target, unsuperseded assigned ids})** and
+  passes them as `records` (R41): an observed id that is also an assigned id (a repeat's record, or one a later
+  write took in a crash-rule answer) is in it, because the settlement has no `observed` key and the core would
+  otherwise take that id for one this write created. Ids in `records` are stored at their own version and never
+  substituted (R38a), so an edit queued against the old body is refused by the server (`412 changed-since`),
+  never applied over a body this device has not seen.
 - **Conflicts.** `fortuna_replica_refuse` moves the refused entry and every later entry that names or touched its
   records to the conflicts (a dependant: code `depends-on-refused-change`) and answers the ids to read again, kept in
   the state's `toRefresh`. `fortuna_replica_conflicts` lists them, `fortuna_replica_discard` removes one and
