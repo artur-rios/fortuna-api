@@ -9,7 +9,7 @@ namespace ArturRios.Fortuna.WebApi.Tests.Sync;
 /// </summary>
 public sealed class SyncOpenApiTests
 {
-    private static readonly string[] SyncRequestHeaders = ["Fortuna-Assigned-Ids", "Fortuna-Replay-Id"];
+    private static readonly string[] SyncRequestHeaders = ["Fortuna-Assigned-Ids", "Fortuna-Replay-Id", "Fortuna-Copy-Cursor"];
     private static readonly string[] SyncResponseHeaders = ["Fortuna-Versions", "Fortuna-Superseded", "Fortuna-Replayed"];
 
     [UnitFact]

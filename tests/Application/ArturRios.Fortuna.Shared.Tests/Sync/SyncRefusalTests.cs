@@ -12,6 +12,8 @@ public sealed class SyncRefusalTests
     [InlineData(SyncMessages.ChangedSince, "changed-since")]
     [InlineData(SyncMessages.CursorExpired, "cursor-expired")]
     [InlineData(SyncMessages.InvalidCursor, "invalid-cursor")]
+    [InlineData(SyncMessages.CopyAccountErased, "copy-account-erased")]
+    [InlineData(SyncMessages.CopyCursorInvalid, "invalid-cursor")]
     public void GivenRefusalMessage_WhenMapped_ThenItsCode(string message, string code)
     {
         Assert.Equal(code, SyncRefusal.ForMessage(message)?.Code);

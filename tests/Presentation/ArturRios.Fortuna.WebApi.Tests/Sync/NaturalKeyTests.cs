@@ -699,6 +699,7 @@ public sealed class NaturalKeyTests : IAsyncLifetime
         if (replayId is { } replay)
         {
             request.Headers.TryAddWithoutValidation(SyncHeaders.ReplayId, replay.ToString("D"));
+            request.Headers.TryAddWithoutValidation(SyncHeaders.CopyCursor, await SyncTestHost.CopyCursorAsync(client));
         }
 
         return await client.SendAsync(request);

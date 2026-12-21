@@ -15,6 +15,7 @@ public static class SyncHeaders
 {
     public const string AssignedIds = "Fortuna-Assigned-Ids";
     public const string ReplayId = "Fortuna-Replay-Id";
+    public const string CopyCursor = "Fortuna-Copy-Cursor";
     public const string Versions = "Fortuna-Versions";
     public const string Superseded = "Fortuna-Superseded";
     public const string Replayed = "Fortuna-Replayed";

@@ -170,13 +170,162 @@ public sealed class SyncHeadersTests : IAsyncLifetime
     }
 
     [FunctionalFact]
-    public async Task GivenReplayId_WhenWrite_ThenTheJournalRowCarriesIt()
+    public async Task GivenReplayIdWithoutCopyCursor_WhenWrite_Then400InvalidCursor()
     {
         await using var factory = Start(syncOn: true);
         using var client = await SignedAsync(factory);
+        using var request = Counterparty("Acme");
+        request.Headers.Add(SyncHeaders.ReplayId, Guid.NewGuid().ToString("D"));
+
+        using var response = await client.SendAsync(request);
+
+        await GateSupport.AssertRefusalAsync(response, HttpStatusCode.BadRequest, SyncRefusal.InvalidCursor);
+        Assert.Equal(SyncMessages.CopyCursorInvalid, await FirstErrorAsync(response));
+        await using var context = CreateContext();
+        Assert.False(await context.Counterparties.AnyAsync());
+    }
+
+    [FunctionalFact]
+    public async Task GivenMalformedCopyCursor_WhenWrite_Then400InvalidCursor()
+    {
+        await using var factory = Start(syncOn: true);
+        using var client = await SignedAsync(factory);
+        using var request = Counterparty("Acme");
+        request.Headers.Add(SyncHeaders.ReplayId, Guid.NewGuid().ToString("D"));
+        request.Headers.Add(SyncHeaders.CopyCursor, "nope");
+
+        using var response = await client.SendAsync(request);
+
+        await GateSupport.AssertRefusalAsync(response, HttpStatusCode.BadRequest, SyncRefusal.InvalidCursor);
+        Assert.Equal(SyncMessages.CopyCursorInvalid, await FirstErrorAsync(response));
+        await using var context = CreateContext();
+        Assert.False(await context.Counterparties.AnyAsync());
+    }
+
+    [FunctionalFact]
+    public async Task GivenCopyCursorOfAnotherAccount_WhenWrite_Then409CopyAccountErased()
+    {
+        await using var factory = Start(syncOn: true);
+        using var client = await SignedAsync(factory);
+        using var request = Counterparty("Acme");
+        request.Headers.Add(SyncHeaders.ReplayId, Guid.NewGuid().ToString("D"));
+        request.Headers.Add(SyncHeaders.CopyCursor, SyncCursor.Start(Guid.NewGuid()).Encode());
+
+        using var response = await client.SendAsync(request);
+
+        await GateSupport.AssertRefusalAsync(response, HttpStatusCode.Conflict, SyncRefusal.CopyAccountErased);
+        Assert.Equal(SyncMessages.CopyAccountErased, await FirstErrorAsync(response));
+        await using var context = CreateContext();
+        Assert.False(await context.Counterparties.AnyAsync());
+    }
+
+    [FunctionalFact]
+    public async Task GivenCopyCursorOfTheAccount_WhenWrite_ThenWritten()
+    {
+        await using var factory = Start(syncOn: true);
+        var (client, cursor) = await SignedWithCursorAsync(factory);
+        using var _ = client;
+        using var request = Counterparty("Acme");
+        request.Headers.Add(SyncHeaders.ReplayId, Guid.NewGuid().ToString("D"));
+        request.Headers.Add(SyncHeaders.CopyCursor, cursor);
+
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        Assert.True(response.Headers.Contains(SyncHeaders.Versions));
+    }
+
+    [FunctionalFact]
+    public async Task GivenErasedAccount_WhenTheOldCopyWrites_Then409AndNothingRecreated()
+    {
+        await using var factory = Start(syncOn: true);
+        var subject = Guid.NewGuid();
+        using var client = GateSupport.Signed(factory, subject);
+        (await client.GetAsync("/api/me")).EnsureSuccessStatusCode();
+        var cursor = await CursorOfAsync(subject);
+        using var first = Counterparty("Acme");
+        first.Headers.Add(SyncHeaders.ReplayId, Guid.NewGuid().ToString("D"));
+        first.Headers.Add(SyncHeaders.CopyCursor, cursor);
+        (await client.SendAsync(first)).EnsureSuccessStatusCode();
+        using var erased = await client.PostAsJsonAsync("/api/me/erasure", new { Confirmation = "ERASE" });
+        Assert.True(erased.IsSuccessStatusCode, await erased.Content.ReadAsStringAsync());
+
+        using var request = Counterparty("Beta");
+        request.Headers.Add(SyncHeaders.ReplayId, Guid.NewGuid().ToString("D"));
+        request.Headers.Add(SyncHeaders.CopyCursor, cursor);
+        using var response = await client.SendAsync(request);
+
+        await GateSupport.AssertRefusalAsync(response, HttpStatusCode.Conflict, SyncRefusal.CopyAccountErased);
+        Assert.Equal(SyncMessages.CopyAccountErased, await FirstErrorAsync(response));
+        await using var context = CreateContext();
+        Assert.False(await context.Counterparties.AnyAsync());
+    }
+
+    [FunctionalFact]
+    public async Task GivenOldAccountsReplayId_WhenRefused_ThenNoReceiptAnswers()
+    {
+        await using var factory = Start(syncOn: true);
+        var subject = Guid.NewGuid();
+        using var client = GateSupport.Signed(factory, subject);
+        (await client.GetAsync("/api/me")).EnsureSuccessStatusCode();
+        var cursor = await CursorOfAsync(subject);
+        var replay = Guid.NewGuid();
+        using var first = Counterparty("Acme");
+        first.Headers.Add(SyncHeaders.ReplayId, replay.ToString("D"));
+        first.Headers.Add(SyncHeaders.CopyCursor, cursor);
+        (await client.SendAsync(first)).EnsureSuccessStatusCode();
+        (await client.PostAsJsonAsync("/api/me/erasure", new { Confirmation = "ERASE" })).EnsureSuccessStatusCode();
+
+        using var again = Counterparty("Acme");
+        again.Headers.Add(SyncHeaders.ReplayId, replay.ToString("D"));
+        again.Headers.Add(SyncHeaders.CopyCursor, cursor);
+        using var response = await client.SendAsync(again);
+
+        await GateSupport.AssertRefusalAsync(response, HttpStatusCode.Conflict, SyncRefusal.CopyAccountErased);
+        Assert.False(response.Headers.Contains(SyncHeaders.Replayed));
+    }
+
+    [FunctionalTheory]
+    [InlineData(null)]
+    [InlineData("nope")]
+    public async Task GivenSyncOff_WhenCopyCursorMissingOrMalformed_ThenWritten(string? cursor)
+    {
+        await using var factory = Start(syncOn: false);
+        using var client = await SignedAsync(factory);
+        using var request = Counterparty("Acme");
+        request.Headers.Add(SyncHeaders.ReplayId, Guid.NewGuid().ToString("D"));
+        if (cursor is not null)
+        {
+            request.Headers.Add(SyncHeaders.CopyCursor, cursor);
+        }
+
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+    }
+
+    [FunctionalFact]
+    public async Task GivenNoReplayId_WhenWriteWithoutCopyCursor_ThenWritten()
+    {
+        await using var factory = Start(syncOn: true);
+        using var client = await SignedAsync(factory);
+        using var request = Counterparty("Acme");
+
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+    }
+
+    [FunctionalFact]
+    public async Task GivenReplayId_WhenWrite_ThenTheJournalRowCarriesIt()
+    {
+        await using var factory = Start(syncOn: true);
+        var (client, cursor) = await SignedWithCursorAsync(factory);
+        using var _ = client;
         var replay = Guid.NewGuid();
         using var request = Counterparty("Acme");
         request.Headers.Add(SyncHeaders.ReplayId, replay.ToString("D").ToUpperInvariant());
+        request.Headers.Add(SyncHeaders.CopyCursor, cursor);
 
         using var response = await client.SendAsync(request);
 
@@ -462,6 +611,24 @@ public sealed class SyncHeadersTests : IAsyncLifetime
         (await client.GetAsync("/api/me")).EnsureSuccessStatusCode();
 
         return client;
+    }
+
+    /// <summary>A provisioned client and the feed cursor of its account, as a copy of that account would send.</summary>
+    private async Task<(HttpClient Client, string Cursor)> SignedWithCursorAsync(WebApplicationFactory<Program> factory)
+    {
+        var subject = Guid.NewGuid();
+        var client = GateSupport.Signed(factory, subject);
+        (await client.GetAsync("/api/me")).EnsureSuccessStatusCode();
+
+        return (client, await CursorOfAsync(subject));
+    }
+
+    private async Task<string> CursorOfAsync(Guid subject)
+    {
+        await using var context = CreateContext();
+        var profile = await context.UserProfiles.SingleAsync(item => item.ExternalSubject == subject.ToString("D"));
+
+        return SyncCursor.Start(profile.PublicId).Encode();
     }
 
     private static HttpRequestMessage Counterparty(string name) =>
