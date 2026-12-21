@@ -192,18 +192,38 @@ pub(crate) struct PlannedProfile {
 }
 
 /// Everything a restore writes: the profile, the records in the order they are written
-/// (dependencies first), the import jobs, and the records restored per part.
+/// (dependencies first), the import jobs, and the records restored per part. A local copy's
+/// plan also carries the manifest's `syncCursor` and `syncSequence`, `None` for an account's.
 #[derive(Debug, Default)]
 pub(crate) struct RestorePlan {
     pub(crate) profile: Option<PlannedProfile>,
     pub(crate) records: Vec<PlannedRecord>,
     pub(crate) jobs: Vec<PlannedRecord>,
     pub(crate) counts: BTreeMap<String, i64>,
+    pub(crate) sync_cursor: Option<String>,
+    pub(crate) sync_sequence: Option<i64>,
 }
+
+/// What an archive is read for: an account's restore (UC-92), or the start of a local copy of
+/// a server account (`POST /api/replica/start`), which skips the account's imports and needs
+/// the manifest's sync position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadMode {
+    Account,
+    Replica,
+}
+
+/// The parts a local copy does not read: the server keeps the imports (spec §3.6). A
+/// transaction's `importedRecordId` stays a plain number.
+pub(crate) const NOT_REPLICATED: [&str; 2] = ["import-jobs", "imported-records"];
+
+/// A local copy's statement's archived `purchaseTotal` and `amountDue`, kept aside.
+pub(crate) const SYNCED_PURCHASE_TOTAL: &str = "syncedPurchaseTotal";
+pub(crate) const SYNCED_AMOUNT_DUE: &str = "syncedAmountDue";
 
 const MANIFEST: &str = "manifest.json";
 const ARCHIVE_TYPE: &str = "fortuna-personal-data";
-const MANIFEST_FIELDS: [&str; 7] = [
+const MANIFEST_FIELDS: [&str; 9] = [
     "schemaVersion",
     "archiveType",
     "generatedAt",
@@ -211,6 +231,8 @@ const MANIFEST_FIELDS: [&str; 7] = [
     "parts",
     "attachments",
     "missingAttachments",
+    "syncCursor",
+    "syncSequence",
 ];
 const PART_ITEM_FIELDS: [&str; 4] = ["name", "path", "schema", "count"];
 const PART_FIELDS: [&str; 2] = ["schemaVersion", "records"];
@@ -230,15 +252,51 @@ const ARCHIVE_TYPE_UNSUPPORTED: &str = "manifest.json declares another archive t
 const MISSING_ATTACHMENT_UNKNOWN: &str =
     "manifest.json lists a missing attachment that no attachment record names.";
 const ENTRY_DUPLICATED_UNNAMED: &str = "The archive holds an entry more than once.";
+const SYNC_POSITION_MISSING: &str =
+    "manifest.json has no syncCursor or syncSequence: the archive was not made for a local copy.";
 
-/// Reads and checks the archive `content`: the plan of its restore, or the reason it is refused.
-pub(crate) fn read(content: &[u8], limits: &ReadLimits) -> Result<RestorePlan, String> {
+/// Checks, from the ZIP's directory and its manifest alone (no part is inflated), that
+/// `content` was made for a local copy: what `read` would refuse in [`ReadMode::Replica`] before
+/// it reads any part. A local copy's start answers this at the call, before it writes anything.
+pub(crate) fn check_replica_manifest(content: &[u8], limits: &ReadLimits) -> Result<(), String> {
     let mut archive = Archive::open(content, *limits)?;
-    let manifest = archive.manifest()?;
+    let manifest = archive.manifest(ReadMode::Replica)?;
+    sync_position(&manifest).map(|_| ())
+}
 
-    // Every restored part, read and mapped: the archive's record beside the core's.
+/// The manifest's `syncCursor` and `syncSequence`, which a local copy's archive must carry.
+fn sync_position(manifest: &Manifest) -> Result<(String, i64), String> {
+    match (&manifest.sync_cursor, manifest.sync_sequence) {
+        (Some(cursor), Some(sequence)) => Ok((cursor.clone(), sequence)),
+        _ => Err(SYNC_POSITION_MISSING.to_owned()),
+    }
+}
+
+/// Reads and checks the archive `content` for `mode`: the plan of its restore, or the reason it
+/// is refused.
+pub(crate) fn read(
+    content: &[u8],
+    limits: &ReadLimits,
+    mode: ReadMode,
+) -> Result<RestorePlan, String> {
+    let mut archive = Archive::open(content, *limits)?;
+    let manifest = archive.manifest(mode)?;
+    let (sync_cursor, sync_sequence) = match mode {
+        ReadMode::Account => (None, None),
+        ReadMode::Replica => {
+            let (cursor, sequence) = sync_position(&manifest)?;
+            (Some(cursor), Some(sequence))
+        }
+    };
+
+    // Every restored part, read and mapped: the archive's record beside the core's. A part a
+    // local copy does not read enters as an empty one, so nothing below sees its records.
     let mut parts: BTreeMap<&'static str, Vec<(Value, PlannedRecord)>> = BTreeMap::new();
     for part in RESTORED_PARTS {
+        if mode == ReadMode::Replica && NOT_REPLICATED.contains(&part) {
+            parts.insert(part, Vec::new());
+            continue;
+        }
         let (path, count) = manifest.parts[part].clone();
         let records = archive.records(part, &path, count)?;
         let mut mapped = Vec::with_capacity(records.len());
@@ -260,12 +318,16 @@ pub(crate) fn read(content: &[u8], limits: &ReadLimits) -> Result<RestorePlan, S
     }
 
     let ids = identities(&parts)?;
-    check_references(&parts, &ids)?;
+    check_references(&parts, &ids, mode)?;
     check_currencies(&parts)?;
     attach_files(&mut archive, &manifest, &mut parts)?;
-    derive(&mut parts);
+    derive(&mut parts, mode);
 
-    let mut plan = RestorePlan::default();
+    let mut plan = RestorePlan {
+        sync_cursor,
+        sync_sequence,
+        ..RestorePlan::default()
+    };
     for part in RESTORED_PARTS {
         let records = parts.remove(part).unwrap_or_default();
         plan.counts.insert(part.to_owned(), records.len() as i64);
@@ -302,11 +364,14 @@ fn profile_of(body: Value) -> PlannedProfile {
 }
 
 /// What the manifest says: each restored part's path and record count, the attachment files it
-/// lists and the attachments whose file was missing.
+/// lists, the attachments whose file was missing, and the account's sync position when the
+/// archive was made for a local copy (a non-empty cursor, a non-negative sequence).
 struct Manifest {
     parts: HashMap<&'static str, (String, u64)>,
     attachments: HashSet<String>,
     missing: HashSet<String>,
+    sync_cursor: Option<String>,
+    sync_sequence: Option<i64>,
 }
 
 /// An open archive: every entry is read through [`Archive::entry`], which counts what it
@@ -443,9 +508,10 @@ impl<'a> Archive<'a> {
         }
     }
 
-    /// Checks the manifest: one of ours at schema version 1, listing every restored part, each
-    /// of which is in the archive, and attachment files that are all there.
-    fn manifest(&mut self) -> Result<Manifest, String> {
+    /// Checks the manifest: one of ours at schema version 1, listing every restored part (but
+    /// the ones a local copy does not read, when read for one), each of which is in the archive,
+    /// and attachment files that are all there.
+    fn manifest(&mut self, mode: ReadMode) -> Result<Manifest, String> {
         if !self.contains(MANIFEST) {
             return Err(MANIFEST_MISSING.to_owned());
         }
@@ -498,6 +564,9 @@ impl<'a> Archive<'a> {
             let Some(part) = RESTORED_PARTS.iter().find(|part| **part == name) else {
                 continue;
             };
+            if mode == ReadMode::Replica && NOT_REPLICATED.contains(part) {
+                continue;
+            }
             let count = item
                 .get("count")
                 .and_then(Value::as_u64)
@@ -528,10 +597,10 @@ impl<'a> Archive<'a> {
         }
         // Both sides write every part: a manifest that leaves one out is truncated, and in
         // replace mode the records it left out would be lost without a word.
-        if let Some(part) = RESTORED_PARTS
-            .iter()
-            .find(|part| !parts.contains_key(*part))
-        {
+        if let Some(part) = RESTORED_PARTS.iter().find(|part| {
+            !parts.contains_key(*part)
+                && !(mode == ReadMode::Replica && NOT_REPLICATED.contains(*part))
+        }) {
             return Err(format!("manifest.json does not list the part {part}."));
         }
 
@@ -570,6 +639,15 @@ impl<'a> Archive<'a> {
             parts,
             attachments,
             missing,
+            sync_cursor: manifest
+                .get("syncCursor")
+                .and_then(Value::as_str)
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned),
+            sync_sequence: manifest
+                .get("syncSequence")
+                .and_then(Value::as_i64)
+                .filter(|sequence| *sequence >= 0),
         })
     }
 
@@ -953,10 +1031,13 @@ fn identities(
     Ok(ids)
 }
 
-/// Every reference names a record of the archive (`docs/archive-format.md`, "References").
+/// Every reference names a record of the archive (`docs/archive-format.md`, "References"). A
+/// local copy has no imported records: a reconciled transaction's `importedRecordId` is the
+/// server's, kept as a plain number and not checked.
 fn check_references(
     parts: &BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>,
     ids: &HashMap<&'static str, HashSet<String>>,
+    mode: ReadMode,
 ) -> Result<(), String> {
     let unknown = |part: &str, record: &Value, index: usize, field: &str| {
         format!(
@@ -980,6 +1061,9 @@ fn check_references(
                 return Err(unknown(part, record, index, field));
             }
         }
+    }
+    if mode == ReadMode::Replica {
+        return Ok(());
     }
     let numbers = &ids["imported-records"];
     for (index, (record, _)) in parts["transactions"].iter().enumerate() {
@@ -1084,8 +1168,10 @@ fn attach_files(
 /// What the core derives from other records when it serves them, set on the restored records
 /// (`docs/archive-format.md`, *derived, not archived*): a transfer's legs, a reconciled
 /// transaction's import, a transfer's figures from its legs, an imported record's own id, and a
-/// statement's totals as offsets from its charges.
-fn derive(parts: &mut BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>) {
+/// statement's totals as offsets from its charges. A local copy also keeps each statement's
+/// archived totals aside, as `syncedPurchaseTotal` and `syncedAmountDue`: they are derived
+/// fields, dropped when the record is mapped, and the copy recomputes its offsets from them.
+fn derive(parts: &mut BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>, mode: ReadMode) {
     let body_by_id = |part: &str, parts: &BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>| {
         parts[part]
             .iter()
@@ -1118,24 +1204,15 @@ fn derive(parts: &mut BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>) {
         .collect();
 
     // Transactions: the transfer each leg belongs to, and the import a reconciled one names.
-    let mut legs = HashMap::new();
-    for (_, transfer) in &parts["transfers"] {
-        for side in ["outboundTransactionId", "inboundTransactionId"] {
-            if let Some(leg) = transfer.body[side].as_str() {
-                legs.insert(leg.to_owned(), transfer.body["id"].clone());
-            }
-        }
-    }
+    // The transfers' figures read the records as the archive holds them, before anything below
+    // changes them.
+    let source = PlanSource::of(parts);
     for (_, planned) in parts.get_mut("transactions").into_iter().flatten() {
-        let id = planned.body["id"].as_str().unwrap_or_default().to_owned();
         let record = imported.get(&planned.body["importedRecordId"].to_string());
         let Some(body) = planned.body.as_object_mut() else {
             continue;
         };
-        if let Some(transfer) = legs.get(&id) {
-            body.insert("isTransfer".to_owned(), Value::Bool(true));
-            body.insert("transferId".to_owned(), transfer.clone());
-        }
+        derive_leg(body, &source);
         if let Some(record) = record {
             body.insert("importJobId".to_owned(), record["importJobId"].clone());
             body.insert("importedAmount".to_owned(), record["amount"].clone());
@@ -1148,72 +1225,9 @@ fn derive(parts: &mut BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>) {
 
     // Transfers: their figures, copied from the legs (or the movement an account-to-investment
     // transfer funded).
-    let transactions = body_by_id("transactions", parts);
-    let movements = body_by_id("investment-movements", parts);
-    let investments = body_by_id("investments", parts);
-    let settled: HashMap<String, Value> = parts["credit-card-statements"]
-        .iter()
-        .filter_map(|(_, planned)| {
-            Some((
-                planned.body["settlementTransactionId"].as_str()?.to_owned(),
-                planned.body["id"].clone(),
-            ))
-        })
-        .collect();
     for (_, planned) in parts.get_mut("transfers").into_iter().flatten() {
-        let leg = |side: &str| {
-            planned.body[side]
-                .as_str()
-                .and_then(|id| transactions.get(id))
-                .cloned()
-        };
-        let (outbound, inbound) = (leg("outboundTransactionId"), leg("inboundTransactionId"));
-        let movement = planned
-            .extra
-            .as_ref()
-            .and_then(|extra| extra["inboundInvestmentMovementId"].as_str())
-            .and_then(|id| movements.get(id))
-            .cloned();
-        let statement = [&outbound, &inbound]
-            .into_iter()
-            .flatten()
-            .find_map(|leg| leg["id"].as_str().and_then(|id| settled.get(id)))
-            .cloned();
-        let Some(body) = planned.body.as_object_mut() else {
-            continue;
-        };
-        let mut set = |name: &str, value: &Value| {
-            if !value.is_null() {
-                body.insert(name.to_owned(), value.clone());
-            }
-        };
-        if let Some(outbound) = &outbound {
-            set("originFinancialAccountId", &outbound["financialAccountId"]);
-            set("outboundAmount", &outbound["amount"]);
-            set("outboundCurrencyCode", &outbound["currencyCode"]);
-            set("occurredOn", &outbound["occurredOn"]);
-        }
-        if let Some(inbound) = &inbound {
-            set(
-                "destinationFinancialAccountId",
-                &inbound["financialAccountId"],
-            );
-            set("destinationCreditCardId", &inbound["creditCardId"]);
-            set("inboundAmount", &inbound["amount"]);
-            set("inboundCurrencyCode", &inbound["currencyCode"]);
-        }
-        if let Some(movement) = &movement {
-            set("destinationInvestmentId", &movement["investmentId"]);
-            set("inboundAmount", &movement["amount"]);
-            if let Some(investment) = movement["investmentId"]
-                .as_str()
-                .and_then(|id| investments.get(id))
-            {
-                set("inboundCurrencyCode", &investment["currencyCode"]);
-            }
-        }
-        if let Some(statement) = &statement {
-            set("destinationStatementId", statement);
+        if let Some(body) = planned.body.as_object_mut() {
+            derive_transfer(body, planned.extra.as_ref(), &source);
         }
     }
 
@@ -1233,29 +1247,218 @@ fn derive(parts: &mut BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>) {
         .into_iter()
         .flatten()
     {
-        let figure = |name: &str| value_decimal(&record[name]).unwrap_or(Decimal::ZERO);
         let id = planned.body["id"].as_str().unwrap_or_default();
-        let derived =
-            crate::statement::purchase_total(charges.get(id).map_or(&[][..], Vec::as_slice));
-        let purchases = figure("purchaseTotal");
-        let due = figure("previousBalance") - figure("paymentsReceived")
-            + purchases
-            + figure("foreignTaxTotal")
-            + figure("otherEntries");
-        for (name, offset) in [
-            (PURCHASE_TOTAL_OFFSET, purchases - derived),
-            (AMOUNT_DUE_OFFSET, figure("amountDue") - due),
-        ] {
-            if offset.is_zero() {
-                continue;
-            }
+        let mut kept =
+            statement_offsets(record, charges.get(id).map_or(&[][..], Vec::as_slice)).to_vec();
+        kept.retain(|(_, offset)| !offset.is_zero());
+        if mode == ReadMode::Replica {
+            let figure = |name: &str| value_decimal(&record[name]).unwrap_or(Decimal::ZERO);
+            kept.push((SYNCED_PURCHASE_TOTAL, figure("purchaseTotal")));
+            kept.push((SYNCED_AMOUNT_DUE, figure("amountDue")));
+        }
+        for (name, value) in kept {
             let extra = planned
                 .extra
                 .get_or_insert_with(|| Value::Object(Map::new()));
             if let Some(extra) = extra.as_object_mut() {
-                extra.insert(name.to_owned(), Value::Number(decimal_number(offset)));
+                extra.insert(name.to_owned(), Value::Number(decimal_number(value)));
             }
         }
+    }
+}
+
+/// Where the records a derivation reads come from: an archive being read, or a local copy's
+/// stored records. Records are the core's bodies, by the core's resource.
+pub(crate) trait DeriveSource {
+    /// The body of the record `id` of the core's `resource`, deleted or not.
+    fn record(&self, resource: &str, id: &str) -> Option<Value>;
+    /// The id of the transfer, deleted or not, whose outbound or inbound leg is `transaction`.
+    fn transfer_of_leg(&self, transaction: &str) -> Option<Value>;
+    /// The id of the statement, deleted or not, that `transaction` settled.
+    fn statement_settled_by(&self, transaction: &str) -> Option<Value>;
+}
+
+/// Marks the transaction `body` as the leg of the transfer that names it (`isTransfer`,
+/// `transferId`), or as no leg when no transfer does.
+pub(crate) fn derive_leg(body: &mut Map<String, Value>, source: &impl DeriveSource) {
+    let transfer = body
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| source.transfer_of_leg(id));
+    match transfer {
+        Some(transfer) => {
+            body.insert("isTransfer".to_owned(), Value::Bool(true));
+            body.insert("transferId".to_owned(), transfer);
+        }
+        None => {
+            body.remove("isTransfer");
+            body.remove("transferId");
+        }
+    }
+}
+
+/// A transfer's fields the core derives from its legs, its funding movement and the statement a
+/// leg settled (`docs/archive-format.md`, `transfers`, *derived, not archived*).
+const TRANSFER_DERIVED: [&str; 12] = [
+    "originFinancialAccountId",
+    "destinationFinancialAccountId",
+    "outboundAmount",
+    "outboundCurrencyCode",
+    "inboundAmount",
+    "inboundCurrencyCode",
+    "occurredOn",
+    "outboundIsDeleted",
+    "inboundIsDeleted",
+    "destinationStatementId",
+    "destinationCreditCardId",
+    "destinationInvestmentId",
+];
+
+/// Sets the transfer `body`'s figures from its legs, or from the investment movement its
+/// kept-aside `extra` names, and the statement a leg settled. Its derived fields are dropped
+/// first, so a figure nothing gives any more (a statement no longer settled by a leg) is gone; an
+/// archive's transfer has none to drop.
+pub(crate) fn derive_transfer(
+    body: &mut Map<String, Value>,
+    extra: Option<&Value>,
+    source: &impl DeriveSource,
+) {
+    for field in TRANSFER_DERIVED {
+        body.remove(field);
+    }
+    let leg = |side: &str| {
+        body.get(side)
+            .and_then(Value::as_str)
+            .and_then(|id| source.record("transactions", id))
+    };
+    let (outbound, inbound) = (leg("outboundTransactionId"), leg("inboundTransactionId"));
+    let movement = extra
+        .and_then(|extra| extra["inboundInvestmentMovementId"].as_str())
+        .and_then(|id| source.record("investment-movements", id));
+    let statement = [&outbound, &inbound].into_iter().flatten().find_map(|leg| {
+        leg["id"]
+            .as_str()
+            .and_then(|id| source.statement_settled_by(id))
+    });
+    let mut set = |name: &str, value: &Value| {
+        if !value.is_null() {
+            body.insert(name.to_owned(), value.clone());
+        }
+    };
+    if let Some(outbound) = &outbound {
+        set("originFinancialAccountId", &outbound["financialAccountId"]);
+        set("outboundAmount", &outbound["amount"]);
+        set("outboundCurrencyCode", &outbound["currencyCode"]);
+        set("occurredOn", &outbound["occurredOn"]);
+    }
+    if let Some(inbound) = &inbound {
+        set(
+            "destinationFinancialAccountId",
+            &inbound["financialAccountId"],
+        );
+        set("destinationCreditCardId", &inbound["creditCardId"]);
+        set("inboundAmount", &inbound["amount"]);
+        set("inboundCurrencyCode", &inbound["currencyCode"]);
+    }
+    if let Some(movement) = &movement {
+        set("destinationInvestmentId", &movement["investmentId"]);
+        set("inboundAmount", &movement["amount"]);
+        if let Some(investment) = movement["investmentId"]
+            .as_str()
+            .and_then(|id| source.record("investments", id))
+        {
+            set("inboundCurrencyCode", &investment["currencyCode"]);
+        }
+    }
+    if let Some(statement) = &statement {
+        set("destinationStatementId", statement);
+    }
+}
+
+/// What a statement's `figures` (its `purchaseTotal`, `amountDue`, `previousBalance`,
+/// `paymentsReceived`, `foreignTaxTotal` and `otherEntries`, by the archive's names) differ by
+/// from the totals the core derives from its live `charges`: the purchase total's offset and the
+/// amount due's, zero or not.
+pub(crate) fn statement_offsets(
+    figures: &Value,
+    charges: &[Value],
+) -> [(&'static str, Decimal); 2] {
+    let figure = |name: &str| value_decimal(&figures[name]).unwrap_or(Decimal::ZERO);
+    let derived = crate::statement::purchase_total(charges);
+    let purchases = figure("purchaseTotal");
+    let due = figure("previousBalance") - figure("paymentsReceived")
+        + purchases
+        + figure("foreignTaxTotal")
+        + figure("otherEntries");
+    [
+        (PURCHASE_TOTAL_OFFSET, purchases - derived),
+        (AMOUNT_DUE_OFFSET, figure("amountDue") - due),
+    ]
+}
+
+/// The archive's records a restore derives from: the bodies of the transactions, investment
+/// movements and investments, the transfer of each leg and the statement each settlement paid.
+struct PlanSource {
+    records: HashMap<&'static str, HashMap<String, Value>>,
+    legs: HashMap<String, Value>,
+    settled: HashMap<String, Value>,
+}
+
+impl PlanSource {
+    fn of(parts: &BTreeMap<&'static str, Vec<(Value, PlannedRecord)>>) -> Self {
+        let mut records = HashMap::new();
+        for (part, resource) in [
+            ("transactions", "transactions"),
+            ("investment-movements", "investment-movements"),
+            ("investments", "investments"),
+        ] {
+            let bodies = parts[part]
+                .iter()
+                .filter_map(|(_, planned)| {
+                    Some((
+                        planned.body["id"].as_str()?.to_owned(),
+                        planned.body.clone(),
+                    ))
+                })
+                .collect();
+            records.insert(resource, bodies);
+        }
+        let mut legs = HashMap::new();
+        for (_, transfer) in &parts["transfers"] {
+            for side in ["outboundTransactionId", "inboundTransactionId"] {
+                if let Some(leg) = transfer.body[side].as_str() {
+                    legs.insert(leg.to_owned(), transfer.body["id"].clone());
+                }
+            }
+        }
+        let settled = parts["credit-card-statements"]
+            .iter()
+            .filter_map(|(_, planned)| {
+                Some((
+                    planned.body["settlementTransactionId"].as_str()?.to_owned(),
+                    planned.body["id"].clone(),
+                ))
+            })
+            .collect();
+        Self {
+            records,
+            legs,
+            settled,
+        }
+    }
+}
+
+impl DeriveSource for PlanSource {
+    fn record(&self, resource: &str, id: &str) -> Option<Value> {
+        self.records.get(resource)?.get(id).cloned()
+    }
+
+    fn transfer_of_leg(&self, transaction: &str) -> Option<Value> {
+        self.legs.get(transaction).cloned()
+    }
+
+    fn statement_settled_by(&self, transaction: &str) -> Option<Value> {
+        self.settled.get(transaction).cloned()
     }
 }
 
@@ -1268,7 +1471,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::{ZipArchive, ZipWriter};
 
-    use super::{ReadLimits, read};
+    use super::{ReadLimits, ReadMode, check_replica_manifest, read};
 
     const API_FIXTURE: &str = "tests/fixtures/archives/api-v1.zip";
 
@@ -1316,7 +1519,7 @@ mod tests {
     }
 
     fn refusal_within(content: &[u8], limits: ReadLimits) -> String {
-        match read(content, &limits) {
+        match read(content, &limits, ReadMode::Account) {
             Ok(_) => panic!("the archive was not refused"),
             Err(reason) => reason,
         }
@@ -1324,7 +1527,7 @@ mod tests {
 
     #[test]
     fn given_api_fixture_when_read_then_every_restored_part_is_planned() {
-        let plan = read(&zip_of(&fixture()), &ReadLimits::DEFAULT).unwrap();
+        let plan = read(&zip_of(&fixture()), &ReadLimits::DEFAULT, ReadMode::Account).unwrap();
 
         assert_eq!(Some(&18), plan.counts.get("transactions"));
         assert_eq!(Some(&4), plan.counts.get("imported-records"));
@@ -1898,7 +2101,7 @@ mod tests {
             serde_json::to_vec(&attachments).unwrap(),
         );
 
-        let plan = read(&zip_of(&entries), &ReadLimits::DEFAULT).unwrap();
+        let plan = read(&zip_of(&entries), &ReadLimits::DEFAULT, ReadMode::Account).unwrap();
 
         let attachment = plan
             .records
@@ -2029,6 +2232,166 @@ mod tests {
         let reason = refusal_within(&zip_of(&fixture()), limits);
 
         assert!(reason.contains("20000"), "{reason}");
+    }
+
+    /// The API's fixture with the manifest fields a local copy reads.
+    fn synced(cursor: Value, sequence: Value) -> Vec<u8> {
+        changed("manifest.json", |manifest| {
+            manifest["syncCursor"] = cursor;
+            manifest["syncSequence"] = sequence;
+        })
+    }
+
+    #[test]
+    fn given_sync_fields_when_read_for_an_account_then_they_are_ignored() {
+        let plan = read(
+            &synced(json!("c-1"), json!(77)),
+            &ReadLimits::DEFAULT,
+            ReadMode::Account,
+        )
+        .unwrap();
+
+        assert_eq!(None, plan.sync_cursor);
+        assert_eq!(None, plan.sync_sequence);
+        assert_eq!(Some(&4), plan.counts.get("imported-records"));
+    }
+
+    #[test]
+    fn given_sync_fields_when_read_for_a_replica_then_the_imports_are_skipped() {
+        let plan = read(
+            &synced(json!("c-1"), json!(77)),
+            &ReadLimits::DEFAULT,
+            ReadMode::Replica,
+        )
+        .unwrap();
+
+        assert_eq!(Some("c-1"), plan.sync_cursor.as_deref());
+        assert_eq!(Some(77), plan.sync_sequence);
+        assert!(plan.jobs.is_empty());
+        assert!(
+            plan.records
+                .iter()
+                .all(|record| record.resource != "imported-records")
+        );
+        // A reconciled transaction keeps its imported record's number, a plain field.
+        assert!(
+            plan.records
+                .iter()
+                .any(|record| record.resource == "transactions"
+                    && record.body["importedRecordId"].is_number())
+        );
+    }
+
+    #[test]
+    fn given_replica_manifest_without_imports_listed_when_read_then_planned() {
+        let content = changed("manifest.json", |manifest| {
+            manifest["syncCursor"] = json!("c-1");
+            manifest["syncSequence"] = json!(0);
+            manifest["parts"].as_array_mut().unwrap().retain(|part| {
+                !matches!(
+                    part["name"].as_str(),
+                    Some("import-jobs" | "imported-records")
+                )
+            });
+        });
+
+        let plan = read(&content, &ReadLimits::DEFAULT, ReadMode::Replica).unwrap();
+
+        assert_eq!(Some(0), plan.sync_sequence);
+    }
+
+    #[test]
+    fn given_replica_manifest_without_a_usable_cursor_or_sequence_when_read_then_refused() {
+        for (cursor, sequence) in [
+            (Value::Null, json!(77)),
+            (json!(""), json!(77)),
+            (json!("c-1"), Value::Null),
+            (json!("c-1"), json!(-1)),
+            (json!("c-1"), json!(1.5)),
+            (json!("c-1"), json!("77")),
+        ] {
+            let reason = match read(
+                &synced(cursor.clone(), sequence.clone()),
+                &ReadLimits::DEFAULT,
+                ReadMode::Replica,
+            ) {
+                Ok(_) => panic!("{cursor} {sequence} was not refused"),
+                Err(reason) => reason,
+            };
+
+            assert_eq!(
+                "manifest.json has no syncCursor or syncSequence: the archive was not made for a local copy.",
+                reason,
+                "{cursor} {sequence}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_replica_manifest_without_a_usable_cursor_or_sequence_when_checked_then_refused() {
+        for (cursor, sequence) in [(Value::Null, json!(77)), (json!("c-1"), json!(-1))] {
+            let reason = check_replica_manifest(
+                &synced(cursor.clone(), sequence.clone()),
+                &ReadLimits::DEFAULT,
+            )
+            .expect_err("the manifest was accepted");
+
+            assert_eq!(
+                "manifest.json has no syncCursor or syncSequence: the archive was not made for a local copy.",
+                reason,
+                "{cursor} {sequence}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_replica_manifest_when_checked_then_only_the_manifest_is_read() {
+        // A part whose content is broken: the check never inflates it.
+        let mut entries = unzip(&synced(json!("c-1"), json!(77)));
+        entries.insert("data/transactions.json".to_owned(), b"not json".to_vec());
+
+        assert_eq!(
+            Ok(()),
+            check_replica_manifest(&zip_of(&entries), &ReadLimits::DEFAULT)
+        );
+        assert_eq!(
+            Err("The archive is not a ZIP file.".to_owned()),
+            check_replica_manifest(b"not a zip", &ReadLimits::DEFAULT)
+        );
+    }
+
+    #[test]
+    fn given_statements_when_read_for_a_replica_then_their_archived_totals_are_kept_aside() {
+        let plan = read(
+            &synced(json!("c-1"), json!(77)),
+            &ReadLimits::DEFAULT,
+            ReadMode::Replica,
+        )
+        .unwrap();
+
+        let statement = plan
+            .records
+            .iter()
+            .find(|record| {
+                record.resource == "statements"
+                    && record.body["id"] == "00000007-0000-4000-8000-000000000001"
+            })
+            .unwrap();
+        let extra = statement.extra.as_ref().unwrap();
+        assert_eq!(json!(100), extra["syncedPurchaseTotal"]);
+        assert_eq!(json!(100), extra["syncedAmountDue"]);
+        let account = read(
+            &synced(json!("c-1"), json!(77)),
+            &ReadLimits::DEFAULT,
+            ReadMode::Account,
+        )
+        .unwrap();
+        assert!(account.records.iter().all(|record| {
+            record
+                .extra
+                .as_ref()
+                .is_none_or(|extra| extra.get("syncedPurchaseTotal").is_none())
+        }));
     }
 
     pub(super) fn unzip(content: &[u8]) -> BTreeMap<String, Vec<u8>> {

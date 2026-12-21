@@ -17,6 +17,7 @@ use zeroize::Zeroize;
 
 use super::aggregation;
 use super::archive_import;
+use super::capture::{self, CaptureGuard, CapturedRequest, Role};
 use super::classification::{self, CounterpartyLink, CounterpartyRename};
 use super::export;
 use super::hard_delete;
@@ -54,8 +55,8 @@ const LOCAL_ACCOUNT_EXISTS: &str = "A local account already exists on this insta
 const IMPORT_EMPTY: &str = "empty";
 const IMPORT_REPLACE: &str = "replace";
 const IMPORT_MODE_INVALID: &str = "The mode must be empty or replace.";
-const IMPORT_ARCHIVE_REQUIRED: &str = "An archive file is required.";
-const IMPORT_ARCHIVE_NOT_BASE64: &str = "The archive is not valid base64.";
+pub(crate) const IMPORT_ARCHIVE_REQUIRED: &str = "An archive file is required.";
+pub(crate) const IMPORT_ARCHIVE_NOT_BASE64: &str = "The archive is not valid base64.";
 const IMPORT_NOT_FOUND: &str = "The personal data archive import was not found.";
 const IMPORT_RESTORE_FAILED: &str = "The archive could not be restored.";
 /// Mirrors `LocalAccountInputLimits` in the HTTP host. Lengths count characters, not bytes.
@@ -64,6 +65,8 @@ const NAME_MAXIMUM_LENGTH: usize = 200;
 const ATTACHMENT_MAXIMUM_BYTES: usize = 10 * 1024 * 1024;
 const ATTACHMENT_CONTENT_TYPES: [&str; 3] = ["application/pdf", "image/jpeg", "image/png"];
 const ATTACHMENT_FILE_REQUIRED: &str = "A document file is required.";
+/// The route that uploads a transaction's attachment.
+const ATTACHMENTS: &str = "/api/transactions/{id}/attachments";
 const SECRET_MINIMUM_LENGTH: usize = 8;
 /// Bounds the input handed to Argon2 from anonymous requests.
 const SECRET_MAXIMUM_LENGTH: usize = 1024;
@@ -235,6 +238,17 @@ pub(crate) fn execute(operation: OperationSpec, request_json: *const c_char) -> 
         return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON);
     };
 
+    if let Some(refused) =
+        super::replica::refuse_server_only(&core, operation.method, operation.path)
+    {
+        return refused;
+    }
+    // In a local copy, the writes this call commits are recorded in its outbox entry, until the
+    // guard is dropped with the call.
+    let _capture = match begin_capture(&core, operation, &request) {
+        Ok(capture) => capture,
+        Err(response) => return response,
+    };
     let response = match (operation.method, operation.path) {
         ("POST", "/api/local-accounts") => create_local_account(&core, &mut request),
         ("GET", "/api/local-accounts/status") => local_account_status(&core),
@@ -246,6 +260,92 @@ pub(crate) fn execute(operation: OperationSpec, request_json: *const c_char) -> 
         _ => execute_authenticated(&core, operation, &mut request),
     };
     normalize_decimal_response(operation, response)
+}
+
+/// Begins capturing `request` when this core holds a local copy and records `operation` in its
+/// outbox (see [`super::replica::captured`]), before the route reads or consumes the request.
+fn begin_capture(
+    core: &Core,
+    operation: OperationSpec,
+    request: &OperationRequest,
+) -> Result<Option<CaptureGuard>, (c_int, String)> {
+    if !super::replica::captured(operation.method, operation.path) {
+        return Ok(None);
+    }
+    match core.store.replica_marker() {
+        Ok(Some(_)) => Ok(Some(capture::begin(captured_request(operation, request)))),
+        Ok(None) => Ok(None),
+        Err(_) => Err(failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR)),
+    }
+}
+
+/// The request `operation` executes, as its outbox entry replays it: the values the route reads
+/// (a missing `body` or route value falls back to the request's top level, as
+/// [`request_body`] and [`route_value`] do), an attachment's file apart from its body, and the
+/// record the route targets.
+fn captured_request(operation: OperationSpec, request: &OperationRequest) -> CapturedRequest {
+    let mut body = request.body.clone().or_else(|| {
+        (!request.extra.is_empty())
+            .then(|| Value::Object(request.extra.clone().into_iter().collect()))
+    });
+    let mut upload = None;
+    let uploads = (operation.method, operation.path) == ("POST", ATTACHMENTS);
+    if uploads && let Some(Value::Object(fields)) = body.as_mut() {
+        let file: Map<String, Value> = ["fileName", "contentType", "content"]
+            .into_iter()
+            .map(|name| (name.to_owned(), fields.remove(name).unwrap_or(Value::Null)))
+            .collect();
+        upload = Some(Value::Object(file));
+        if fields.is_empty() {
+            body = None;
+        }
+    }
+    // The records a route adds to its parent are not the parent's changes: their base version
+    // is not the parent's.
+    let adds_to_parent = matches!(
+        (operation.method, operation.path),
+        (
+            "POST",
+            "/api/investments/{id}/movements" | "/api/investments/{id}/valuations" | ATTACHMENTS
+        )
+    );
+    let target = if adds_to_parent || !operation.path.contains("{id}") {
+        None
+    } else {
+        route_uuid(request, "id")
+    };
+    CapturedRequest {
+        method: operation.method,
+        route: concrete_route(operation.path, request),
+        query: Value::Object(request.query.clone().into_iter().collect()),
+        body,
+        upload,
+        target,
+    }
+}
+
+/// `path` with each `{name}` replaced by the request's route value, an id in its canonical
+/// (lowercase, hyphenated) form.
+fn concrete_route(path: &str, request: &OperationRequest) -> String {
+    let mut route = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some((before, after)) = rest.split_once('{') {
+        let Some((name, remainder)) = after.split_once('}') else {
+            break;
+        };
+        route.push_str(before);
+        match route_value(request, name) {
+            Some(Value::String(text)) => match Uuid::parse_str(text) {
+                Ok(id) => route.push_str(&id.to_string()),
+                Err(_) => route.push_str(text),
+            },
+            Some(other) => route.push_str(&other.to_string()),
+            None => {}
+        }
+        rest = remainder;
+    }
+    route.push_str(rest);
+    route
 }
 
 fn execute_authenticated(
@@ -546,6 +646,11 @@ fn request_data_import(
         Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     }
     let replace = mode == IMPORT_REPLACE;
+    let restore = if replace {
+        persistence::RestoreMode::Replace
+    } else {
+        persistence::RestoreMode::Empty
+    };
     match core.store.holds_records(user_id) {
         Ok(true) if !replace => {
             return failure(FORTUNA_STATUS_CONFLICT, persistence::ACCOUNT_NOT_EMPTY);
@@ -575,7 +680,7 @@ fn request_data_import(
         return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR);
     };
     let store = core.store.clone();
-    core.spawn_worker(move || run_data_import(&store, user_id, job_id, replace, content));
+    core.spawn_worker(move || run_data_import(&store, user_id, job_id, restore, content));
     success(
         FORTUNA_STATUS_ACCEPTED,
         serde_json::json!({"jobId": job_id, "mode": mode, "status": 1}),
@@ -583,41 +688,55 @@ fn request_data_import(
     )
 }
 
-fn archive_too_large(limit: usize) -> String {
+pub(crate) fn archive_too_large(limit: usize) -> String {
     format!("The archive exceeds the configured size limit of {limit} bytes.")
 }
 
 /// `PersonalDataImportJobHandler`: reads and checks the archive, then restores it in one
 /// transaction, or fails the import with the reason. A finished import is readable for as
-/// long as a personal-data archive is.
-fn run_data_import(
+/// long as a personal-data archive is. A local copy's start (`mode` `Replica`) that fails is
+/// undone instead: the core is left as it was before the start, and its job is gone.
+pub(crate) fn run_data_import(
     store: &persistence::NativeStore,
     user_id: Uuid,
     job_id: Uuid,
-    replace: bool,
+    mode: persistence::RestoreMode,
     content: Vec<u8>,
 ) {
+    let replica = mode == persistence::RestoreMode::Replica;
     let now = || wire_timestamp(Utc::now());
     let expiry = || wire_timestamp(Utc::now() + Duration::hours(24));
+    let fail = |reason: &str| {
+        if replica {
+            // Undone if the store still can be written; otherwise the next initialization
+            // undoes it as unfinished.
+            let _ = store.discard_replica_start(user_id);
+        } else {
+            let _ = store.fail_data_import(user_id, job_id, reason, &now(), &expiry());
+        }
+    };
     if store.begin_data_import(user_id, job_id, &now()).is_err() {
         // Failed if the store still can be written; otherwise the next start fails it as
         // interrupted, with its expiry.
-        let _ = store.fail_data_import(user_id, job_id, IMPORT_RESTORE_FAILED, &now(), &expiry());
+        fail(IMPORT_RESTORE_FAILED);
         return;
     }
-    let plan = archive_import::read(&content, &archive_import::ReadLimits::DEFAULT);
+    let read_mode = if replica {
+        archive_import::ReadMode::Replica
+    } else {
+        archive_import::ReadMode::Account
+    };
+    let plan = archive_import::read(&content, &archive_import::ReadLimits::DEFAULT, read_mode);
     drop(content);
     let reason = match plan {
         Err(reason) => reason,
-        Ok(plan) => {
-            match store.restore_archive(user_id, job_id, plan, replace, &now(), &expiry()) {
-                Ok(persistence::RestoreOutcome::Restored) => return,
-                Ok(persistence::RestoreOutcome::Refused(reason)) => reason,
-                Err(_) => IMPORT_RESTORE_FAILED.to_owned(),
-            }
-        }
+        Ok(plan) => match store.restore_archive(user_id, job_id, plan, mode, &now(), &expiry()) {
+            Ok(persistence::RestoreOutcome::Restored) => return,
+            Ok(persistence::RestoreOutcome::Refused(reason)) => reason,
+            Err(_) => IMPORT_RESTORE_FAILED.to_owned(),
+        },
     };
-    let _ = store.fail_data_import(user_id, job_id, &reason, &now(), &expiry());
+    fail(&reason);
 }
 
 /// Answers `GET /api/me/data-import/{jobId}` as `GetPersonalDataImportQueryHandler` does: another
@@ -935,7 +1054,7 @@ fn execute_record_operation(
                 if resource == "transactions" {
                     statement::assign(records, &mut body)?;
                 }
-                records.insert(resource, body)
+                records.insert(Role::Id, resource, body)
             })
         } else {
             core.store.create_record(user_id, resource, body, timestamp)
@@ -964,11 +1083,26 @@ fn execute_record_operation(
                     .transpose()
             });
         return match found {
-            Ok(Some(record)) => success(
-                FORTUNA_STATUS_OK,
-                project_payload(operation.response_schema, &record),
-                format!("{} retrieved successfully.", operation.area),
-            ),
+            Ok(Some(record)) => {
+                // A local copy holds an attachment's file only once it was downloaded.
+                if resource == "attachments" && record.get("content").is_none_or(Value::is_null) {
+                    match core.store.replica_marker() {
+                        Ok(Some(_)) => {
+                            return crate::replica::refusal(
+                                FORTUNA_STATUS_NOT_FOUND,
+                                crate::replica::ATTACHMENT_NOT_DOWNLOADED,
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+                    }
+                }
+                success(
+                    FORTUNA_STATUS_OK,
+                    project_payload(operation.response_schema, &record),
+                    format!("{} retrieved successfully.", operation.area),
+                )
+            }
             Ok(None) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
@@ -1002,20 +1136,6 @@ fn execute_record_operation(
                 Ok(Some(error)) => return failure(FORTUNA_STATUS_BAD_REQUEST, error),
                 Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
             }
-            let plan = core.store.write(user_id, timestamp, |records| {
-                statement::plan_update(records, id, &body)
-            });
-            match plan {
-                Ok(UpdatePlan::Keep) => {}
-                Ok(UpdatePlan::Frozen) => {
-                    return failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN);
-                }
-                Ok(UpdatePlan::Assign(statement_id, late)) => {
-                    body["statementId"] = Value::String(statement_id.to_string());
-                    body["isLateArriving"] = Value::Bool(late);
-                }
-                Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
-            }
         }
         if resource == "counterparties" {
             return rename_counterparty(core, operation, &body, user_id, id, timestamp);
@@ -1026,36 +1146,50 @@ fn execute_record_operation(
                 Err((status, error)) => return failure(status, error),
             };
             core.store.write(user_id, timestamp, |records| {
+                // A transaction's statement plan commits with its update, or neither does.
+                if resource == "transactions" {
+                    match statement::plan_update(records, id, &body)? {
+                        UpdatePlan::Keep => {}
+                        UpdatePlan::Frozen => return Ok(Err(statement::TRANSACTION_FROZEN)),
+                        UpdatePlan::Assign(statement_id, late) => {
+                            body["statementId"] = Value::String(statement_id.to_string());
+                            body["isLateArriving"] = Value::Bool(late);
+                        }
+                    }
+                }
                 // Nothing, not even a counterparty, is created for a record that is not live.
                 if matches!(link, CounterpartyLink::Unchanged) {
-                    return records.update_with(resource, id, |_| body);
+                    return records.update_with(resource, id, |_| body).map(Ok);
                 }
                 let live = records
                     .records(resource, false)?
                     .iter()
                     .any(|record| persistence::record_id(record) == Some(id));
                 if !live {
-                    return Ok(None);
+                    return Ok(Ok(None));
                 }
                 classification::apply_counterparty_link(records, &mut body, link)?;
-                records.update_with(resource, id, |_| body)
+                records.update_with(resource, id, |_| body).map(Ok)
             })
         } else {
             core.store
                 .update_record(user_id, resource, id, body, timestamp)
+                .map(Ok)
         };
-        let updated = updated.and_then(|record| {
-            record
-                .map(|record| named(core, user_id, resource, record))
-                .transpose()
+        let updated = updated.and_then(|updated| match updated {
+            Ok(Some(record)) => {
+                named(core, user_id, resource, record).map(|record| Ok(Some(record)))
+            }
+            other => Ok(other),
         });
         return match updated {
-            Ok(Some(record)) => success(
+            Ok(Ok(Some(record))) => success(
                 FORTUNA_STATUS_OK,
                 project_payload(operation.response_schema, &record),
                 format!("{} updated successfully.", operation.area),
             ),
-            Ok(None) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(Ok(None)) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(Err(frozen)) => failure(FORTUNA_STATUS_CONFLICT, frozen),
             Err(_) => failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_REQUEST),
         };
     }
@@ -1182,15 +1316,14 @@ fn nested_operation(
         _ => {}
     }
     // The HTTP host validates a file before it looks for the transaction it is for.
-    let attachment_body =
-        if operation.method == "POST" && operation.path == "/api/transactions/{id}/attachments" {
-            match attachment_upload(request_body(request)) {
-                Ok(body) => Some(body),
-                Err(errors) => return failures(FORTUNA_STATUS_BAD_REQUEST, errors),
-            }
-        } else {
-            None
-        };
+    let attachment_body = if operation.method == "POST" && operation.path == ATTACHMENTS {
+        match attachment_upload(request_body(request)) {
+            Ok(body) => Some(body),
+            Err(errors) => return failures(FORTUNA_STATUS_BAD_REQUEST, errors),
+        }
+    } else {
+        None
+    };
     let parent_resource = resource_for(operation.path);
     let Ok(Some(parent)) = core
         .store

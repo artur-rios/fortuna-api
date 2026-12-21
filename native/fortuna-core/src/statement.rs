@@ -16,6 +16,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::capture::Role;
 use super::operation::{
     OperationRequest, OperationSpec, currency_minor_units, decimal_number, failure, paginated,
     query_value, request_body, route_uuid, success, value_decimal,
@@ -223,7 +224,7 @@ fn settle(
         return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR);
     };
     let paid = core.store.write(user_id, timestamp, |records| {
-        pay(records, id, account, amount, payment_date)
+        pay(records, id, account, amount, payment_date, Role::Transfer)
     });
     match paid {
         Ok(Ok(settlement)) => success(FORTUNA_STATUS_OK, settlement, SETTLED_SUCCESSFULLY),
@@ -257,16 +258,18 @@ fn settlement_errors(id: Option<Uuid>, body: &Value, today: NaiveDate) -> Vec<St
     errors.into_iter().map(str::to_owned).collect()
 }
 
-/// Pays statement `id` from `account_id`, as `EfCreditCardStatementStore.SettleAsync` does: an
-/// expense on the account and an earning on the card, paired as a transfer; the statement is
-/// settled by the earning, and what the payment leaves unpaid carries to the next statement that
-/// is not settled. Answers the settlement, or the refusal's status and message.
+/// Pays statement `id` with `amount` from account `account_id` on `payment_date`, as
+/// `EfCreditCardStatementStore.SettleAsync` does: an expense on the account and an earning on the
+/// card, paired as a transfer that plays `transfer_role` in the write; the statement is settled
+/// by the earning, and what the payment leaves unpaid carries to the next statement that is not
+/// settled. Answers the settlement, or the refusal's status and message.
 pub(crate) fn pay(
     records: &RecordTransaction<'_>,
     id: Uuid,
     account_id: Uuid,
     amount: Decimal,
     payment_date: &str,
+    transfer_role: Role<'_>,
 ) -> Result<Result<Value, (c_int, &'static str)>, StoreError> {
     let Some((mut statement, card)) = live_statement(records, id)? else {
         return Ok(Err((FORTUNA_STATUS_NOT_FOUND, NOT_FOUND)));
@@ -331,6 +334,7 @@ pub(crate) fn pay(
         leg
     };
     records.insert(
+        Role::Outbound,
         TRANSACTIONS,
         leg(
             outbound_id,
@@ -354,10 +358,11 @@ pub(crate) fn pay(
         inbound["appliedRate"] = Value::Number(decimal_number(*rate));
         inbound["rateDate"] = Value::String(rate_date.clone());
     }
-    records.insert(TRANSACTIONS, inbound)?;
+    records.insert(Role::Inbound, TRANSACTIONS, inbound)?;
     let applied_rate = conversion.as_ref().map(|(rate, _)| decimal_number(*rate));
     let rate_date = conversion.as_ref().map(|(_, date)| date.clone());
     records.insert(
+        transfer_role,
         TRANSFERS,
         json!({
             "id": transfer_id,
@@ -807,7 +812,8 @@ fn get_or_create(
     }
 }
 
-/// Stores a new open statement of card `card_id` for `cycle`, closing on its last day.
+/// Stores a new open statement of card `card_id` for `cycle`, closing on its last day: the
+/// card's statement for that closing date in the write.
 pub(crate) fn insert(
     records: &RecordTransaction<'_>,
     card_id: Uuid,
@@ -815,6 +821,10 @@ pub(crate) fn insert(
 ) -> Result<Value, StoreError> {
     let end = cycle.period_end.to_string();
     records.insert(
+        Role::Statement {
+            card: card_id,
+            closing: cycle.period_end,
+        },
         STATEMENTS,
         json!({
             "creditCardId": card_id,

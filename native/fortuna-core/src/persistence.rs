@@ -1,16 +1,34 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::archive_format;
 use crate::archive_import::RestorePlan;
+use crate::capture::{self, Role, WriteNotes};
 use crate::connection::{Connections, Lent};
 use crate::operation::DEFAULT_CURRENCY;
 use crate::personal_archive::{self, PersonalDataSnapshot, StoredRecord};
+
+mod replica_store;
+
+pub(crate) use replica_store::{
+    ApplyOutcome, ContentOutcome, ReplicaMarker, ReplicaStart, SettleOutcome,
+};
+
+/// How an archive is restored: into an account that holds no records (`empty`), over the
+/// account's records (`replace`), or as the start of a local copy (`replica`: as `empty`, into
+/// the profile the start made, without the archive's import jobs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestoreMode {
+    Empty,
+    Replace,
+    Replica,
+}
 
 /// What a soft delete, a restore or a hard delete did to a record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +175,7 @@ impl NativeStore {
             connections: Arc::new(Connections::new(database_path)),
         };
         migrate(&mut *store.open()?).map_err(|_| StoreError)?;
+        store.discard_unfinished_replica()?;
         store.fail_interrupted_jobs()?;
         store.link_named_counterparties()?;
         store.assign_statements()?;
@@ -308,15 +327,42 @@ impl NativeStore {
         if exists {
             return Err(LocalAccountCreationError::AlreadyExists);
         }
-        let user_id = Uuid::new_v4();
-        let account_id = Uuid::new_v4();
-        transaction
-            .execute(
-                "INSERT INTO native_user_profile(public_id, display_name, display_currency, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?4)",
-                params![user_id.to_string(), display_name, DEFAULT_CURRENCY, timestamp],
+        // A local copy ended keeping its records leaves its profile alone in the core: the
+        // account is created for it, so it owns them. Without one, the account gets a new profile.
+        let kept: Option<String> = transaction
+            .query_row(
+                "SELECT public_id FROM native_user_profile
+                 WHERE (SELECT COUNT(*) FROM native_user_profile) = 1",
+                [],
+                |row| row.get(0),
             )
+            .optional()
             .map_err(|_| StoreError)?;
+        let user_id = match kept {
+            Some(kept) => {
+                let user_id = Uuid::parse_str(&kept).map_err(|_| StoreError)?;
+                transaction
+                    .execute(
+                        "UPDATE native_user_profile SET display_name = ?2, updated_at = ?3
+                         WHERE public_id = ?1",
+                        params![kept, display_name, timestamp],
+                    )
+                    .map_err(|_| StoreError)?;
+                user_id
+            }
+            None => {
+                let user_id = Uuid::new_v4();
+                transaction
+                    .execute(
+                        "INSERT INTO native_user_profile(public_id, display_name, display_currency, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?4)",
+                        params![user_id.to_string(), display_name, DEFAULT_CURRENCY, timestamp],
+                    )
+                    .map_err(|_| StoreError)?;
+                user_id
+            }
+        };
+        let account_id = Uuid::new_v4();
         transaction
             .execute(
                 "INSERT INTO native_local_account(public_id, user_id, name, secret_hash, created_at, updated_at)
@@ -484,7 +530,9 @@ impl NativeStore {
         body: Value,
         timestamp: &str,
     ) -> Result<Value, StoreError> {
-        self.write(user_id, timestamp, |writer| writer.insert(resource, body))
+        self.write(user_id, timestamp, |writer| {
+            writer.insert(Role::Id, resource, body)
+        })
     }
 
     /// Runs `work` in one IMMEDIATE transaction and commits it when `work` succeeds, so a
@@ -650,6 +698,8 @@ impl NativeStore {
         })
     }
 
+    /// Soft-deletes (`deleted`) or restores the owner's record `id` of `resource`, auditing it as
+    /// a `Delete` or a `Restore`.
     pub(crate) fn set_deleted(
         &self,
         user_id: Uuid,
@@ -658,62 +708,24 @@ impl NativeStore {
         deleted: bool,
         timestamp: &str,
     ) -> Result<DeletionOutcome, StoreError> {
-        let mut connection = self.open()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| StoreError)?;
-        let current: Option<(String, bool)> = transaction
-            .query_row(
-                "SELECT body_json, is_deleted FROM native_offline_record WHERE user_id = ?1 AND resource = ?2 AND public_id = ?3",
-                params![user_id.to_string(), resource, id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|_| StoreError)?;
-        let Some((json, soft_deleted)) = current else {
-            return Ok(DeletionOutcome::NotFound);
-        };
-        // As the HTTP host's lifecycle stores: a record is restored only once it is soft-deleted,
-        // and a refusal changes nothing. A hard delete is `hard_delete`'s.
-        if !deleted && !soft_deleted {
-            return Ok(DeletionOutcome::NotSoftDeleted);
-        }
-        let mut value: Value = serde_json::from_str(&json).map_err(|_| StoreError)?;
-        let object = value.as_object_mut().ok_or(StoreError)?;
-        object.insert("isDeleted".to_owned(), Value::Bool(deleted));
-        object.insert("updatedAt".to_owned(), Value::String(timestamp.to_owned()));
-        let changed = transaction
-            .execute(
-                "UPDATE native_offline_record SET body_json = ?1, is_deleted = ?2, updated_at = ?3
-                 WHERE user_id = ?4 AND resource = ?5 AND public_id = ?6",
-                params![
-                    serde_json::to_string(&value).map_err(|_| StoreError)?,
-                    deleted,
-                    timestamp,
-                    user_id.to_string(),
-                    resource,
-                    id.to_string()
-                ],
-            )
-            .map_err(|_| StoreError)?;
-        if changed > 0 {
-            let operation = if deleted { "Delete" } else { "Restore" };
-            append_audit(
-                &transaction,
-                user_id,
-                resource,
-                id,
-                operation,
-                "Succeeded",
-                timestamp,
-            )
-            .map_err(|_| StoreError)?;
-        }
-        transaction.commit().map_err(|_| StoreError)?;
-        Ok(if changed > 0 {
-            DeletionOutcome::Changed
-        } else {
-            DeletionOutcome::NotFound
+        self.write(user_id, timestamp, |records| {
+            let Some(mut value) = records.get(resource, id)? else {
+                return Ok(DeletionOutcome::NotFound);
+            };
+            // As the HTTP host's lifecycle stores: a record is restored only once it is
+            // soft-deleted, and a refusal changes nothing. A hard delete is `hard_delete`'s.
+            let soft_deleted = value["isDeleted"].as_bool().unwrap_or(false);
+            if !deleted && !soft_deleted {
+                return Ok(DeletionOutcome::NotSoftDeleted);
+            }
+            let object = value.as_object_mut().ok_or(StoreError)?;
+            object.insert("isDeleted".to_owned(), Value::Bool(deleted));
+            object.insert("updatedAt".to_owned(), Value::String(timestamp.to_owned()));
+            if !records.store_document(resource, &value)? {
+                return Ok(DeletionOutcome::NotFound);
+            }
+            records.audit(resource, id, if deleted { "Delete" } else { "Restore" })?;
+            Ok(DeletionOutcome::Changed)
         })
     }
 
@@ -721,6 +733,8 @@ impl NativeStore {
         audit_entries_on(&*self.open()?, user_id)
     }
 
+    /// Erases `user_id` and every record, credential and job it owns, in one transaction, as
+    /// `POST /api/me/erasure` does; `None` when there is no such user. See [`erase_owner_on`].
     pub(crate) fn erase_user(
         &self,
         user_id: Uuid,
@@ -730,99 +744,11 @@ impl NativeStore {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError)?;
-        let user = user_id.to_string();
-        let exists: bool = transaction
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM native_user_profile WHERE public_id = ?1)",
-                params![user],
-                |row| row.get(0),
-            )
-            .map_err(|_| StoreError)?;
-        if !exists {
-            return Ok(None);
+        let erased = erase_owner_on(&transaction, user_id, timestamp)?;
+        if erased.is_some() {
+            transaction.commit().map_err(|_| StoreError)?;
         }
-
-        let local_accounts = count(&transaction, "native_local_account", &user)?;
-        let recovery_codes: i64 = transaction
-            .query_row(
-                "SELECT count(*) FROM native_local_recovery_code
-                 WHERE local_account_id IN (
-                     SELECT public_id FROM native_local_account WHERE user_id = ?1)",
-                params![user],
-                |row| row.get(0),
-            )
-            .map_err(|_| StoreError)?;
-        let records = count(&transaction, "native_offline_record", &user)?;
-        let jobs = count(&transaction, "native_operation_job", &user)?;
-        let subject_reference = audit_subject(&transaction, user_id).map_err(|_| StoreError)?;
-
-        transaction
-            .execute(
-                "DELETE FROM native_local_recovery_code
-                 WHERE local_account_id IN (
-                     SELECT public_id FROM native_local_account WHERE user_id = ?1)",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        transaction
-            .execute(
-                "DELETE FROM native_local_account WHERE user_id = ?1",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        transaction
-            .execute(
-                "DELETE FROM native_offline_record WHERE user_id = ?1",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        // Schema-version-1 account rows were copied into native_offline_record by the version-2
-        // migration, but the legacy table keeps an ON DELETE RESTRICT reference to the profile.
-        transaction
-            .execute(
-                "DELETE FROM native_financial_account WHERE user_id = ?1",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        transaction
-            .execute(
-                "DELETE FROM native_operation_job WHERE user_id = ?1",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        transaction
-            .execute(
-                "INSERT INTO native_audit_entry(
-                    public_id, subject_reference, entity_type, entity_id, operation, outcome, occurred_at)
-                 VALUES (?1, ?2, NULL, NULL, 'EraseUserCommand', 'Succeeded', ?3)",
-                params![Uuid::new_v4().to_string(), subject_reference, timestamp],
-            )
-            .map_err(|_| StoreError)?;
-        transaction
-            .execute(
-                "DELETE FROM native_audit_subject WHERE user_id = ?1",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        transaction
-            .execute(
-                "DELETE FROM native_user_profile WHERE public_id = ?1",
-                params![user],
-            )
-            .map_err(|_| StoreError)?;
-        transaction.commit().map_err(|_| StoreError)?;
-
-        Ok(Some(serde_json::json!({
-            "erased": {
-                "profiles": 1,
-                "credentials": local_accounts,
-                "recoveryCodes": recovery_codes,
-                "financialRecords": records,
-                "jobs": jobs
-            },
-            "revokedConnections": 0,
-            "irreversible": true
-        })))
+        Ok(erased)
     }
 
     pub(crate) fn create_job(
@@ -1173,18 +1099,20 @@ impl NativeStore {
     }
 
     /// Restores the archive's `plan` into the owner's account as import `id` completes, in one
-    /// transaction: a refused or failed restore leaves the core unchanged (FR-EX-20). `replace`
+    /// transaction: a refused or failed restore leaves the core unchanged (FR-EX-20). `Replace`
     /// first removes the owner's records, jobs and archives, keeping the profile, the local
-    /// account, the archive imports and the manual exchange rates (no part holds them); `empty` refuses an account that holds records. Every
-    /// record is inserted with the archive's identity, times, deleted state and kept-aside
-    /// fields, bypassing [`RecordTransaction::insert`]'s stamping, and the import is audited as
-    /// one operation.
+    /// account, the archive imports and the manual exchange rates (no part holds them); `Empty`
+    /// and `Replica` refuse an account that holds records. Every record is inserted with the
+    /// archive's identity, times, deleted state and kept-aside fields, bypassing
+    /// [`RecordTransaction::insert`]'s stamping, and with the plan's sync sequence as its
+    /// version (none outside a local copy); the import is audited as one operation. `Replica`
+    /// writes no jobs and marks the copy ready at the manifest's cursor.
     pub(crate) fn restore_archive(
         &self,
         user_id: Uuid,
         id: Uuid,
         mut plan: RestorePlan,
-        replace: bool,
+        mode: RestoreMode,
         timestamp: &str,
         expires_at: &str,
     ) -> Result<RestoreOutcome, StoreError> {
@@ -1193,7 +1121,7 @@ impl NativeStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError)?;
         let user = user_id.to_string();
-        if replace {
+        if mode == RestoreMode::Replace {
             // Checked again in the write transaction: a job may have started since the request.
             if runs_jobs_on(&transaction, &user).map_err(|_| StoreError)? {
                 return Ok(RestoreOutcome::Refused(JOBS_RUNNING.to_owned()));
@@ -1231,8 +1159,8 @@ impl NativeStore {
             let inserted = transaction.execute(
                 "INSERT INTO native_offline_record(
                      public_id, user_id, resource, body_json, is_deleted, created_at, updated_at,
-                     archive_extra_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     archive_extra_json, sync_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     body["id"].as_str().unwrap_or_default(),
                     user,
@@ -1242,13 +1170,20 @@ impl NativeStore {
                     body["createdAt"].as_str().unwrap_or(timestamp),
                     body["updatedAt"].as_str().unwrap_or(timestamp),
                     record.extra.as_ref().map(Value::to_string),
+                    plan.sync_sequence,
                 ],
             );
             if inserted.is_err() {
                 return Ok(RestoreOutcome::Refused(records_refused(&record.resource)));
             }
         }
-        for job in &plan.jobs {
+        // A local copy leaves the imports to the server (its plan holds none either).
+        let jobs = if mode == RestoreMode::Replica {
+            &[][..]
+        } else {
+            &plan.jobs[..]
+        };
+        for job in jobs {
             let body = &job.body;
             let inserted = transaction.execute(
                 "INSERT INTO native_operation_job(
@@ -1326,6 +1261,19 @@ impl NativeStore {
         if completed != 1 {
             return Err(StoreError);
         }
+        if mode == RestoreMode::Replica {
+            let ready = transaction
+                .execute(
+                    "UPDATE native_replica SET cursor = ?1, ready = 1
+                     WHERE singleton = 1 AND user_id = ?2 AND import_job_id = ?3 AND ready = 0",
+                    params![plan.sync_cursor, user, id.to_string()],
+                )
+                .map_err(|_| StoreError)?;
+            // The start this import belongs to is gone: nothing is restored.
+            if ready != 1 {
+                return Err(StoreError);
+            }
+        }
         transaction.commit().map_err(|_| StoreError)?;
         Ok(RestoreOutcome::Restored)
     }
@@ -1357,13 +1305,41 @@ fn transact_on<T>(
     let transaction = connection
         .transaction_with_behavior(behavior)
         .map_err(|_| StoreError)?;
+    // A write while a local copy's call is captured: the call's target is read before the
+    // call's first write changes or removes it.
+    let captured = match behavior {
+        TransactionBehavior::Immediate => capture::with_call(|call| {
+            if let (Some(target), None) = (call.request.target, call.base) {
+                let version = replica_store::sync_version(&transaction, user_id, target)
+                    .map_err(|_| StoreError)?;
+                call.base = Some((target, version));
+            }
+            Ok::<_, StoreError>(())
+        })
+        .transpose()?
+        .is_some(),
+        _ => false,
+    };
     let records = RecordTransaction {
         transaction,
         user_id,
         timestamp,
+        notes: RefCell::default(),
     };
     let result = work(&records)?;
-    records.transaction.commit().map_err(|_| StoreError)?;
+    let RecordTransaction {
+        transaction, notes, ..
+    } = records;
+    let notes = notes.into_inner();
+    // The call's entry is written by the transaction that wrote: the two commit together or not
+    // at all.
+    if captured && !notes.touched.is_empty() {
+        capture::with_call(|call| {
+            replica_store::record_entry(&transaction, call, &notes, timestamp)
+        })
+        .transpose()?;
+    }
+    transaction.commit().map_err(|_| StoreError)?;
     Ok(result)
 }
 
@@ -1525,6 +1501,8 @@ pub(crate) struct RecordTransaction<'a> {
     transaction: rusqlite::Transaction<'a>,
     user_id: Uuid,
     timestamp: &'a str,
+    /// What this transaction wrote, for a local copy's outbox.
+    notes: RefCell<WriteNotes>,
 }
 
 impl RecordTransaction<'_> {
@@ -1608,6 +1586,7 @@ impl RecordTransaction<'_> {
             .map_err(|_| StoreError)?;
         if removed > 0 {
             self.audit(resource, id, "HardDelete")?;
+            self.notes.borrow_mut().touched.insert(id);
         }
         Ok(removed > 0)
     }
@@ -1729,9 +1708,20 @@ impl RecordTransaction<'_> {
             .map_err(|_| StoreError)
     }
 
-    /// Stores a new record; the identifier may be chosen by the caller, the lifecycle fields
-    /// never are.
-    pub(crate) fn insert(&self, resource: &str, mut body: Value) -> Result<Value, StoreError> {
+    /// Stores a new record, which plays `role` in the write; the identifier may be chosen by the
+    /// caller, the lifecycle fields never are. In a local copy's captured call a role names one
+    /// record: a second record under a role the write already assigned is a [`StoreError`], so
+    /// the write rolls back rather than send an entry that lost an assigned id.
+    pub(crate) fn insert(
+        &self,
+        role: Role<'_>,
+        resource: &str,
+        mut body: Value,
+    ) -> Result<Value, StoreError> {
+        let key = role.key();
+        if capture::with_call(|_| ()).is_some() && self.notes.borrow().assigned.contains_key(&key) {
+            return Err(StoreError);
+        }
         let object = body.as_object_mut().ok_or(StoreError)?;
         let id = object
             .get("id")
@@ -1763,6 +1753,9 @@ impl RecordTransaction<'_> {
             )
             .map_err(|_| StoreError)?;
         self.audit(resource, id, "Create")?;
+        let mut notes = self.notes.borrow_mut();
+        notes.assigned.insert(key, id);
+        notes.touched.insert(id);
         Ok(body)
     }
 
@@ -1857,6 +1850,9 @@ impl RecordTransaction<'_> {
                 ],
             )
             .map_err(|_| StoreError)?;
+        if changed == 1 {
+            self.notes.borrow_mut().touched.insert(id);
+        }
         Ok(changed == 1)
     }
 
@@ -2189,6 +2185,84 @@ fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
         )?;
         transaction.commit()?;
     }
+    // Version 11: a local copy, a replica of a server account (`docs/openapi` is untouched: the
+    // replica exports are core-only). `native_replica` is the marker (one row once a start
+    // began), the outbox holds the writes waiting for the server, a conflict is an outbox entry
+    // the server refused (it keeps its sequence), and `sync_version` is a record's version on
+    // the server.
+    let has_v11: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_schema_migration WHERE version = 11)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_v11 {
+        let transaction = connection.transaction()?;
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS native_replica (
+                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                 user_id TEXT NOT NULL
+                     REFERENCES native_user_profile(public_id) ON DELETE CASCADE,
+                 server_address TEXT NOT NULL,
+                 subject TEXT NOT NULL,
+                 cursor TEXT NULL,
+                 device_key_hash BLOB NOT NULL CHECK(length(device_key_hash) = 32),
+                 import_job_id TEXT NOT NULL,
+                 ready INTEGER NOT NULL DEFAULT 0 CHECK(ready IN (0, 1)),
+                 started_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS native_replica_outbox (
+                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                 replay_id TEXT NOT NULL UNIQUE,
+                 method TEXT NOT NULL,
+                 route TEXT NOT NULL,
+                 query_json TEXT NOT NULL,
+                 body_json TEXT NULL,
+                 upload_json TEXT NULL,
+                 assigned_ids_json TEXT NOT NULL,
+                 base_versions_json TEXT NOT NULL,
+                 target_id TEXT NULL,
+                 touched_json TEXT NOT NULL,
+                 made_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS native_replica_conflict (
+                 id TEXT PRIMARY KEY NOT NULL,
+                 sequence INTEGER NOT NULL UNIQUE,
+                 replay_id TEXT NOT NULL,
+                 method TEXT NOT NULL,
+                 route TEXT NOT NULL,
+                 query_json TEXT NOT NULL,
+                 body_json TEXT NULL,
+                 upload_json TEXT NULL,
+                 assigned_ids_json TEXT NOT NULL,
+                 base_versions_json TEXT NOT NULL,
+                 target_id TEXT NULL,
+                 touched_json TEXT NOT NULL,
+                 made_at TEXT NOT NULL,
+                 refused_at TEXT NOT NULL,
+                 status INTEGER NOT NULL,
+                 code TEXT NULL,
+                 message TEXT NOT NULL,
+                 depends_on INTEGER NULL
+             );
+             CREATE TABLE IF NOT EXISTS native_replica_dirty_statement (
+                 statement_id TEXT PRIMARY KEY NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS native_replica_refresh (
+                 record_id TEXT PRIMARY KEY NOT NULL
+             );",
+        )?;
+        if !table_has_column(&transaction, "native_offline_record", "sync_version")? {
+            transaction.execute(
+                "ALTER TABLE native_offline_record ADD COLUMN sync_version INTEGER NULL",
+                [],
+            )?;
+        }
+        transaction.execute(
+            "INSERT INTO native_schema_migration(version) VALUES (11)",
+            [],
+        )?;
+        transaction.commit()?;
+    }
     Ok(())
 }
 
@@ -2275,6 +2349,108 @@ fn audit_subject(
         params![user_id.to_string(), reference],
     )?;
     Ok(reference)
+}
+
+/// Erases `user_id` in `transaction`: its profile, local account and recovery codes, records and
+/// jobs, and its audit subject, which detaches the audit trail it leaves behind; the one row it
+/// adds is the trail's `EraseUserCommand`. Answers what was erased, as `POST /api/me/erasure`
+/// does, or `None` (and writes nothing) when there is no such user. The caller commits.
+fn erase_owner_on(
+    transaction: &Transaction<'_>,
+    user_id: Uuid,
+    timestamp: &str,
+) -> Result<Option<Value>, StoreError> {
+    let user = user_id.to_string();
+    let exists: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_user_profile WHERE public_id = ?1)",
+            params![user],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError)?;
+    if !exists {
+        return Ok(None);
+    }
+
+    let local_accounts = count(transaction, "native_local_account", &user)?;
+    let recovery_codes: i64 = transaction
+        .query_row(
+            "SELECT count(*) FROM native_local_recovery_code
+             WHERE local_account_id IN (
+                 SELECT public_id FROM native_local_account WHERE user_id = ?1)",
+            params![user],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError)?;
+    let records = count(transaction, "native_offline_record", &user)?;
+    let jobs = count(transaction, "native_operation_job", &user)?;
+    let subject_reference = audit_subject(transaction, user_id).map_err(|_| StoreError)?;
+
+    transaction
+        .execute(
+            "DELETE FROM native_local_recovery_code
+             WHERE local_account_id IN (
+                 SELECT public_id FROM native_local_account WHERE user_id = ?1)",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    transaction
+        .execute(
+            "DELETE FROM native_local_account WHERE user_id = ?1",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    transaction
+        .execute(
+            "DELETE FROM native_offline_record WHERE user_id = ?1",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    // Schema-version-1 account rows were copied into native_offline_record by the version-2
+    // migration, but the legacy table keeps an ON DELETE RESTRICT reference to the profile.
+    transaction
+        .execute(
+            "DELETE FROM native_financial_account WHERE user_id = ?1",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    transaction
+        .execute(
+            "DELETE FROM native_operation_job WHERE user_id = ?1",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    transaction
+        .execute(
+            "INSERT INTO native_audit_entry(
+                public_id, subject_reference, entity_type, entity_id, operation, outcome, occurred_at)
+             VALUES (?1, ?2, NULL, NULL, 'EraseUserCommand', 'Succeeded', ?3)",
+            params![Uuid::new_v4().to_string(), subject_reference, timestamp],
+        )
+        .map_err(|_| StoreError)?;
+    transaction
+        .execute(
+            "DELETE FROM native_audit_subject WHERE user_id = ?1",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    transaction
+        .execute(
+            "DELETE FROM native_user_profile WHERE public_id = ?1",
+            params![user],
+        )
+        .map_err(|_| StoreError)?;
+    Ok(Some(serde_json::json!({
+        "erased": {
+            "profiles": 1,
+            "credentials": local_accounts,
+            "recoveryCodes": recovery_codes,
+            "financialRecords": records,
+            "jobs": jobs
+        },
+        "revokedConnections": 0,
+        "irreversible": true
+    })))
 }
 
 fn count(
@@ -2389,7 +2565,7 @@ mod tests {
                 user,
                 Uuid::new_v4(),
                 RestorePlan::default(),
-                true,
+                RestoreMode::Replace,
                 "2026-12-19T10:05:00Z",
                 "2026-12-20T10:05:00Z",
             )
@@ -2575,6 +2751,270 @@ mod tests {
             .unwrap();
         assert!(applied);
         drop(connection);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_version_ten_database_when_initialized_then_replica_tables_and_sync_version_exist() {
+        let path = temp_database();
+        drop(NativeStore::initialize(path.clone()).unwrap());
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE native_replica_refresh;
+                 DROP TABLE native_replica_dirty_statement;
+                 DROP TABLE native_replica_conflict;
+                 DROP TABLE native_replica_outbox;
+                 DROP TABLE native_replica;
+                 ALTER TABLE native_offline_record DROP COLUMN sync_version;
+                 DELETE FROM native_schema_migration WHERE version = 11;",
+            )
+            .unwrap();
+        drop(connection);
+
+        drop(NativeStore::initialize(path.clone()).unwrap());
+        // Initializing again is harmless.
+        drop(NativeStore::initialize(path.clone()).unwrap());
+
+        let connection = Connection::open(&path).unwrap();
+        for table in [
+            "native_replica",
+            "native_replica_outbox",
+            "native_replica_conflict",
+            "native_replica_dirty_statement",
+            "native_replica_refresh",
+        ] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "{table}");
+        }
+        for column in ["target_id", "touched_json", "base_versions_json"] {
+            assert!(table_has_column(&connection, "native_replica_conflict", column).unwrap());
+            assert!(table_has_column(&connection, "native_replica_outbox", column).unwrap());
+        }
+        assert!(table_has_column(&connection, "native_offline_record", "sync_version").unwrap());
+        let applied: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM native_schema_migration WHERE version = 11",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(1, applied);
+        drop(connection);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_captured_call_when_written_failing_succeeding_and_again_then_one_record_and_one_entry()
+    {
+        let path = temp_database();
+        let store = NativeStore::initialize(path.clone()).unwrap();
+        let user = Uuid::new_v4();
+        store
+            .with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO native_user_profile(
+                         public_id, display_name, display_currency, created_at, updated_at)
+                     VALUES (?1, 'Owner', 'BRL', 't', 't')",
+                    [user.to_string()],
+                )?;
+                connection.execute(
+                    "INSERT INTO native_replica(singleton, user_id, server_address, subject,
+                         cursor, device_key_hash, import_job_id, ready, started_at)
+                     VALUES (1, ?1, 'https://fortuna.example', 'sub-1', 'c-1', zeroblob(32),
+                         ?2, 1, 't')",
+                    [user.to_string(), Uuid::new_v4().to_string()],
+                )
+            })
+            .unwrap();
+        let counts = || {
+            store
+                .with_connection(|connection| {
+                    let count = |table: &str| {
+                        connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                    };
+                    Ok((
+                        count("native_offline_record")?,
+                        count("native_replica_outbox")?,
+                    ))
+                })
+                .unwrap()
+        };
+        let call = capture::begin(capture::CapturedRequest {
+            method: "POST",
+            route: "/api/tags".to_owned(),
+            query: Value::Object(Map::new()),
+            body: Some(serde_json::json!({"name": "Groceries"})),
+            upload: None,
+            target: None,
+        });
+
+        let failed = store.write(user, "2026-12-20T10:00:00Z", |records| {
+            records.insert(Role::Id, "tags", serde_json::json!({"name": "Groceries"}))?;
+            Err::<(), _>(StoreError)
+        });
+
+        assert!(failed.is_err());
+        assert_eq!((0, 0), counts());
+        // The same work, succeeding, is recorded with its write.
+        store
+            .write(user, "2026-12-20T10:00:01Z", |records| {
+                records.insert(Role::Id, "tags", serde_json::json!({"name": "Groceries"}))
+            })
+            .unwrap();
+        assert_eq!((1, 1), counts());
+        // A call writes its entry once: a second write that touches records is refused whole.
+        let again = store.write(user, "2026-12-20T10:00:02Z", |records| {
+            records.insert(Role::Id, "tags", serde_json::json!({"name": "Dining"}))
+        });
+        assert!(again.is_err());
+        assert_eq!((1, 1), counts());
+        drop(call);
+        drop(store);
+        remove_database(&path);
+    }
+
+    /// A store at a new database holding `user`'s profile and a ready copy of it.
+    fn store_with_copy(path: &std::path::Path, user: Uuid) -> NativeStore {
+        let store = NativeStore::initialize(path.to_path_buf()).unwrap();
+        store
+            .with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO native_user_profile(
+                         public_id, display_name, display_currency, created_at, updated_at)
+                     VALUES (?1, 'Owner', 'BRL', 't', 't')",
+                    [user.to_string()],
+                )?;
+                connection.execute(
+                    "INSERT INTO native_replica(singleton, user_id, server_address, subject,
+                         cursor, device_key_hash, import_job_id, ready, started_at)
+                     VALUES (1, ?1, 'https://fortuna.example', 'sub-1', 'c-1', zeroblob(32),
+                         ?2, 1, 't')",
+                    [user.to_string(), Uuid::new_v4().to_string()],
+                )
+            })
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn given_captured_call_when_a_write_assigns_one_role_twice_then_it_fails_and_nothing_is_written()
+     {
+        let path = temp_database();
+        let user = Uuid::new_v4();
+        let store = store_with_copy(&path, user);
+        let call = capture::begin(capture::CapturedRequest {
+            method: "POST",
+            route: "/api/tags".to_owned(),
+            query: Value::Object(Map::new()),
+            body: Some(serde_json::json!({"name": "Groceries"})),
+            upload: None,
+            target: None,
+        });
+
+        let written = store.write(user, "2026-12-20T10:00:00Z", |records| {
+            records.insert(Role::Id, "tags", serde_json::json!({"name": "Groceries"}))?;
+            records.insert(Role::Id, "tags", serde_json::json!({"name": "Dining"}))
+        });
+
+        assert!(written.is_err());
+        let counts = store
+            .with_connection(|connection| {
+                connection.query_row(
+                    "SELECT (SELECT COUNT(*) FROM native_offline_record)
+                          + (SELECT COUNT(*) FROM native_replica_outbox)",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(0, counts);
+        drop(call);
+        // Outside a copy's call, one role for many records stays allowed (an import's rows).
+        let imported = store.write(user, "2026-12-20T10:00:01Z", |records| {
+            records.insert(Role::Id, "tags", serde_json::json!({"name": "Groceries"}))?;
+            records.insert(Role::Id, "tags", serde_json::json!({"name": "Dining"}))
+        });
+        assert!(imported.is_ok());
+        drop(store);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_ready_copy_when_another_user_ends_it_then_nothing_ends() {
+        let path = temp_database();
+        let user = Uuid::new_v4();
+        let store = store_with_copy(&path, user);
+
+        let ended = store
+            .end_replica(Uuid::new_v4(), true, "2026-12-20T10:00:00Z")
+            .unwrap();
+
+        assert_eq!(None, ended);
+        assert!(store.replica_marker().unwrap().is_some());
+        assert_eq!(
+            Some(user),
+            store
+                .end_replica(user, true, "2026-12-20T10:00:01Z")
+                .unwrap()
+        );
+        assert!(store.replica_marker().unwrap().is_none());
+        drop(store);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn given_captured_call_when_the_core_holds_no_copy_then_its_write_fails_and_nothing_is_written()
+    {
+        // The copy was ended between the call's capture and its write.
+        let path = temp_database();
+        let store = NativeStore::initialize(path.clone()).unwrap();
+        let user = Uuid::new_v4();
+        store
+            .with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO native_user_profile(
+                         public_id, display_name, display_currency, created_at, updated_at)
+                     VALUES (?1, 'Owner', 'BRL', 't', 't')",
+                    [user.to_string()],
+                )
+            })
+            .unwrap();
+        let call = capture::begin(capture::CapturedRequest {
+            method: "POST",
+            route: "/api/tags".to_owned(),
+            query: Value::Object(Map::new()),
+            body: Some(serde_json::json!({"name": "Groceries"})),
+            upload: None,
+            target: None,
+        });
+
+        let written = store.write(user, "2026-12-20T10:00:00Z", |records| {
+            records.insert(Role::Id, "tags", serde_json::json!({"name": "Groceries"}))
+        });
+
+        assert!(written.is_err());
+        let counts = store
+            .with_connection(|connection| {
+                connection.query_row(
+                    "SELECT (SELECT COUNT(*) FROM native_offline_record)
+                          + (SELECT COUNT(*) FROM native_replica_outbox)",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(0, counts);
+        drop(call);
+        drop(store);
         remove_database(&path);
     }
 

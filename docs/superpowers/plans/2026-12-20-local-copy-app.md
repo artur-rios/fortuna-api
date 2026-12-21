@@ -185,7 +185,7 @@
   - `ReplicaState {serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh}`, where `toRefresh` is `List<String>`: ids a `refuse` answered that no `records` call has applied yet;
   - `OutboxEntry {sequence, replayId, method, route, query, body, upload, assignedIds, baseVersions, ifMatch, madeAt}`, where `upload` is `OutboxUpload {fileName, contentType, content(base64)}?`, `assignedIds` is `Map<String, String>`, `baseVersions` is `Map<String, int>`, and `ifMatch` is `int?`;
   - `ReplicaConflict {entry, id, refusedAt, status, code, message, dependsOn}`;
-  - `SettleHeaders {versions, purged, superseded}`, with `factory SettleHeaders.fromResponseHeaders(Headers)` (`Fortuna-Versions`, and `Fortuna-Superseded`, `{}` when absent) and `Map<String, Object?> toJson()`. `Fortuna-Versions` has two forms (contract §2). The list form fills `versions` and `purged`, and its `observed` ids (versions reported without the request having written the records, R35) are read through `GET /api/sync/records?ids=` and applied with the settlement: a version is never taken without its body. The range form, `{"range":{"after":"<cursor>","through":B}}`, leaves them empty and sets `SettleRange? range` (`{String after, int through}`). Before `settle`, the sender pages `GET /api/sync/changes?after=<cursor>` and stops at the first change whose `sequence` is greater than `through`, ignoring `rates`: each `upsert` goes into `versions` (`id` → `version`), each `purge` into `purged`. It also reads `GET /api/sync/records?ids=` for the server ids in `superseded` and for every assigned id the range doesn't name (the range holds only what the request changed) and puts each `upsert`'s version into `versions`, applying its body as for `observed`. It then clears `range`, so `toJson()` and the core only ever see the list form.
+  - `SettleHeaders {versions, purged, superseded, records}`, with `factory SettleHeaders.fromResponseHeaders(Headers)` (`Fortuna-Versions`, and `Fortuna-Superseded`, `{}` when absent) and `Map<String, Object?> toJson()`. `Fortuna-Versions` has two forms (contract §2). The list form fills `versions` and `purged`. **Before** `settle`, the sender reads through `GET /api/sync/records?ids=` the bodies of every id in `versions` outside {the entry's target (the key of its `baseVersions`), its `assignedIds` values that `superseded` doesn't name}, in chunks of 200, and passes them to `settle` as `records` (`[Change]`, in the settle body). Those are the `observed` ids (versions reported without the request having written the records, R35), the server ids in `superseded`, and every other record the request wrote, such as a card charge's statement or the transactions a category reassignment or counterparty merge moved (R38). The core takes no version without its body except the target's and those of the records the write created: a version left without its body is not stored. `observed` is always present in the list form (`[]` when none). The range form, `{"range":{"after":"<cursor>","through":B}}`, leaves them empty and sets `SettleRange? range` (`{String after, int through}`). Before `settle`, the sender pages `GET /api/sync/changes?after=<cursor>` and stops at the first change whose `sequence` is greater than `through`, ignoring `rates`: each `upsert` goes into `versions` (`id` → `version`), each `purge` into `purged`, and each `upsert` of an id outside {target, unsuperseded assigned ids} also into `records` as it is (it carries the body at that version). It also reads `GET /api/sync/records?ids=` for the server ids in `superseded` and for every assigned id the range doesn't name (the range holds only what the request changed) and puts each `upsert`'s version into `versions`, applying its body as for `observed`. It then clears `range`, so `toJson()` and the core only ever see the list form.
 - Create: `lib/features/local_copy/data/replica_repository.dart`.
 - Test: `test/features/local_copy/data/replica_repository_test.dart`, with `test/support/api_stub.dart`.
 
@@ -206,8 +206,9 @@
 
 - [ ] **Step 1: Write the failing tests.**
   - `GivenOutboxPage_WhenRead_ThenEntriesInOrderWithUploadAssignedIdsBaseVersionsAndIfMatch` (versions as `int`; a null `ifMatch` stays null).
-  - `GivenServerHeaders_WhenSettled_ThenBodyIsVersionsPurgedSuperseded`: `POST /api/replica/outbox/7/settle`, with the exact body.
+  - `GivenServerHeaders_WhenSettled_ThenBodyIsVersionsPurgedSupersededRecords`: `POST /api/replica/outbox/7/settle`, with the exact body.
   - `GivenNoSupersededHeader_WhenParsed_ThenEmptyMap`.
+  - `GivenVersionsBesidesTargetAndCreated_WhenSettled_ThenTheirBodiesAreReadAndSentAsRecords`: a card charge's entry (target none, `id` assigned) answered with its statement's version: the statement's body is read and sent in `records`, the charge's is not (R38).
   - `GivenRefusal_WhenRefused_ThenStatusCodeMessageSentAndIdsReturned`: `{status: 412, code: 'changed-since', …}`.
   - `GivenPage_WhenChangesApplied_ThenBodyIsThePageVerbatim`. A rate `"5.1234"` stays a string.
   - `GivenPendingEntry_WhenChangesApplied_ThenFailureCodeOutboxNotEmpty`.
@@ -252,7 +253,7 @@
   - `GivenNullIfMatch_WhenSent_ThenNoIfMatchHeader`.
   - `GivenBodyWithDecimalAndNull_WhenSent_ThenBodySentVerbatim`.
   - `GivenUploadEntry_WhenSent_ThenMultipartWithCapitalFileFieldNameTypeAndBytes`: the part is named `File`, not `file`.
-  - `GivenOkWithHeaders_WhenSent_ThenSettledWithVersionsPurgedSuperseded`.
+  - `GivenOkWithHeaders_WhenSent_ThenSettledWithVersionsPurgedSupersededRecords`.
   - `GivenReplayedAnswer_WhenSent_ThenSettledReplayed`.
   - `GivenEachRefusedStatus_WhenSent_ThenRefusedWithCodeAndApiMessage`, one test per status in `refusedStatuses`.
   - `GivenNoResponseTimeout503Or429_WhenSent_ThenStoppedUnreachable`.
@@ -421,12 +422,12 @@
   - `class SyncCycle { SyncCycle({required ReplicaRepository replica, required SyncServerRepository server, required Future<bool> Function() storageLeft}); Future<CycleOutcome> run({bool sendOnly = false}); }`;
   - `syncCycleProvider`.
 - The cycle, in order:
-  0. **Finish interrupted refusals.** Read `state()`. When `toRefresh` isn't empty: `records(toRefresh)`, then `applyRecords` for each chunk. A failure stops the cycle as `send` maps it, and the ids stay in `toRefresh` for the next cycle.
+  0. **Finish interrupted refusals.** Read `state()`. When `toRefresh` isn't empty: `records(toRefresh)`, then `applyRecords` for each chunk. A 409 `outbox-not-empty` (a pending entry still names one of the ids) goes on to step 1: the ids stay in `toRefresh`, and the refresh is retried once the entries naming them have settled or become conflicts, at the end of step 1 or else at the next cycle (R39). Any other failure stops the cycle as `send` maps it, and the ids stay in `toRefresh` for the next cycle.
   1. **Send.** Read the outbox and send each entry:
-     - `SendSettled` → `settle`;
-     - `SendRefused` → `refuse`, then `records(ids)`, then `applyRecords` for each chunk, then read the outbox again (the dependants are gone);
+     - `SendSettled` → read the bodies the settlement needs (Task 3, R38), then `settle`;
+     - `SendRefused` → `refuse`, then `records(ids)`, then `applyRecords` for each chunk, then read the outbox again (the dependants are gone). A 409 `outbox-not-empty` from `applyRecords` carries on sending: the ids stay in `toRefresh` and are retried as step 0's are (R39);
      - `SendStopped` → return `CycleStopped`.
-     Repeat until the outbox is empty.
+     Repeat until the outbox is empty. Then, when `state().toRefresh` isn't empty, refresh it once more as step 0 does; a 409 there leaves the ids for the next cycle.
   2. **Stop here** when `sendOnly` is set.
   3. **Pull.** From the state's `cursor`, read `changes`, then `applyChanges`, then advance the cursor to the page's `cursor`, until `hasMore` is false.
      - 409 `outbox-not-empty` goes back to step 1, at most 3 rounds per cycle. After the third it returns `CycleDone`, with the pending count.
@@ -450,6 +451,7 @@
   - `GivenOutboxNeverEmpties_WhenThreeRounds_ThenDoneWithPending`.
   - `GivenCursorExpired_WhenPulled_ThenNeedsFreshCopyWithConflictCount` (AF-05).
   - `GivenCursorExpiredAndEntriesStayPending_WhenPulled_ThenDoneWithPendingNotNeedsFreshCopy`.
+  - `GivenRefreshAnswersOutboxNotEmpty_WhenRun_ThenSentThenRefreshedOnceTheOutboxIsEmpty` (R39): step 0's `applyRecords` answers 409 while an entry names an id; the cycle sends it, then applies the ids and `toRefresh` is empty.
   - `GivenRecordsFailedAfterRefuse_WhenNextCycleRuns_ThenToRefreshFetchedAndAppliedFirst`: the first cycle's `records` fails after `refuse`, and the second applies those ids before it sends anything.
   - `GivenMissingFiles_WhenCaughtUp_ThenDownloadedAndStored` (FR-SY-14).
   - `GivenFileGoneOnServer_WhenCaughtUp_ThenSkipped`.

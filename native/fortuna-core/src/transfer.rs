@@ -14,6 +14,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::capture::Role;
 use super::hard_delete;
 use super::operation::{
     OperationRequest, OperationSpec, currency_minor_units, decimal_number, failure,
@@ -209,6 +210,7 @@ fn record(
             })
         };
         records.insert(
+            Role::Outbound,
             TRANSACTIONS,
             leg(outbound_id, origin_id, &origin_currency, 1, amount),
         )?;
@@ -225,8 +227,9 @@ fn record(
             inbound["appliedRate"] = Value::Number(decimal_number(*rate));
             inbound["rateDate"] = Value::String(rate_date.clone());
         }
-        records.insert(TRANSACTIONS, inbound)?;
+        records.insert(Role::Inbound, TRANSACTIONS, inbound)?;
         let transfer = records.insert(
+            Role::Id,
             TRANSFERS,
             json!({
                 "id": transfer_id,
@@ -275,7 +278,14 @@ fn pay_statement(
         return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR);
     };
     let paid = core.store.write(user_id, timestamp, |records| {
-        let paid = statement::pay(records, statement_id, origin_id, amount, occurred_on)?;
+        let paid = statement::pay(
+            records,
+            statement_id,
+            origin_id,
+            amount,
+            occurred_on,
+            Role::Id,
+        )?;
         let settlement = match paid {
             Ok(settlement) => settlement,
             Err(refusal) => return Ok(Err(refusal)),
@@ -541,6 +551,7 @@ pub(crate) fn transfers_category(records: &RecordTransaction<'_>) -> Result<Uuid
     let category = match existing {
         Some(category) => category,
         None => records.insert(
+            Role::CategoryTransfers,
             CATEGORIES,
             json!({"name": TRANSFERS_CATEGORY, "parentId": null}),
         )?,
