@@ -1686,11 +1686,11 @@ fn settle_on(
             |row| row.get(0),
         )
         .map_err(|_| StoreError)?;
-    let Some(assigned) = connection
+    let Some((assigned, target)) = connection
         .query_row(
-            "SELECT assigned_ids_json FROM native_replica_outbox WHERE sequence = ?1",
+            "SELECT assigned_ids_json, target_id FROM native_replica_outbox WHERE sequence = ?1",
             [sequence],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )
         .optional()
         .map_err(|_| StoreError)?
@@ -1751,12 +1751,22 @@ fn settle_on(
     {
         return Ok(SettleOutcome::Refused(reason));
     }
-    // 3. Versions, but for the observed ids: a later edit made against an observed record's
-    // old body must still be refused by the server.
+    // 3. Versions, only of the records whose server body this device holds by construction:
+    // the target, which the request changed from the device's own base, and the records the
+    // write created under the device's ids. Any other record the request changed (a charge's
+    // statement, what a reassignment moved, a superseded server record) takes a version only
+    // with its body, in `records`, at that body's version. No id of `records` is substituted:
+    // a later edit made against the device's old body must still be refused by the server.
+    let created: BTreeSet<String> = assigned
+        .iter()
+        .filter(|id| !settlement.superseded.contains_key(id))
+        .map(Uuid::to_string)
+        .collect();
     let versions: BTreeMap<String, i64> = settlement
         .versions
         .iter()
         .map(|(id, version)| (id.to_string(), *version))
+        .filter(|(id, _)| target.as_deref() == Some(id.as_str()) || created.contains(id))
         .filter(|(id, _)| !observed.contains(id))
         .collect();
     for (id, version) in &versions {
@@ -1796,8 +1806,11 @@ impl NativeStore {
     /// (contract section 4), in one transaction, all or nothing: (1) each superseded device id
     /// is rewritten to the server's in every record and every other entry and conflict, and its
     /// record removed when the server's is stored or carried by `records`, else re-keyed;
-    /// (2) `records` are applied verbatim; (3) `versions` are stored and substituted into later
-    /// entries' base versions, but for the ids in `records`; (4) `purged` ids are removed;
+    /// (2) `records` are applied verbatim; (3) the `versions` of the entry's target and of the
+    /// records it created that were not superseded are stored and substituted into later
+    /// entries' base versions, but for the ids in `records`, and every other version is left
+    /// out (its record keeps the version it has: never a version without its body, R38);
+    /// (4) `purged` ids are removed;
     /// (5) the entry's assigned ids neither versioned nor superseded are dropped; (6) the entry
     /// is removed. What derives from the records it changed is derived again, and the statements
     /// they touched are recomputed. Nothing it writes is an outbox or audit entry.

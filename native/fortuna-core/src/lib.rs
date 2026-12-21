@@ -16665,7 +16665,8 @@ mod tests {
                     assert_eq!(expected, rekeyed.body);
                     assert_eq!("counterparties", rekeyed.resource);
                     assert_eq!(before.rowid, rekeyed.rowid);
-                    assert_eq!(Some(60), rekeyed.version);
+                    // Without the server's body, its version is not taken (R38).
+                    assert_eq!(None, rekeyed.version);
                     assert_eq!(
                         json!(server),
                         transaction_of(&copy.token, &transaction)["counterpartyId"]
@@ -16696,7 +16697,8 @@ mod tests {
                     assert_eq!(None, row(&path, &device));
                     let kept = row(&path, STORED_COUNTERPARTY).unwrap();
                     assert_eq!(server.body, kept.body);
-                    assert_eq!(Some(80), kept.version);
+                    // Without the server's body at 80, the stored one keeps its version (R38).
+                    assert_eq!(Some(START_SEQUENCE), kept.version);
                     assert_eq!(
                         json!(STORED_COUNTERPARTY),
                         transaction_of(&copy.token, &transaction)["counterpartyId"]
@@ -16716,6 +16718,7 @@ mod tests {
                     rename_counterparty(&copy.token, &device);
                     let server = Uuid::new_v4().to_string();
                     let entries = entries_of(&copy.token);
+                    let device_row = row(&path, &device).unwrap();
 
                     assert_applied(&settle_outbox(
                         &copy.token,
@@ -16735,12 +16738,15 @@ mod tests {
                     let observed = row(&path, &server).unwrap();
                     assert_eq!("Corner Shop", observed.body["name"]);
                     assert_eq!(Some(55), observed.version);
+                    // The body was carried: the device's row was removed and the server's
+                    // stored as a new row, not the device's re-keyed.
+                    assert_ne!(device_row.rowid, observed.rowid);
                     stop();
                     let _ = std::fs::remove_file(path);
                 }
 
                 #[test]
-                fn given_superseded_record_the_request_changed_when_a_later_entry_updates_it_then_its_base_version_and_if_match_are_that_version()
+                fn given_superseded_record_the_request_changed_without_its_body_when_a_later_entry_updates_it_then_its_version_is_neither_stored_nor_substituted()
                  {
                     let _guard = test_guard();
                     stop();
@@ -16751,6 +16757,7 @@ mod tests {
                     let server = Uuid::new_v4().to_string();
                     let entries = entries_of(&copy.token);
                     assert_eq!(json!({device.clone(): 0}), entries[1]["baseVersions"]);
+                    let device_row = row(&path, &device).unwrap();
 
                     assert_applied(&settle_outbox(
                         &copy.token,
@@ -16762,9 +16769,224 @@ mod tests {
                     let entries = entries_of(&copy.token);
                     assert_eq!(1, entries.len(), "{entries:?}");
                     assert_eq!(format!("/api/counterparties/{server}"), entries[0]["route"]);
-                    assert_eq!(json!({server.clone(): 55}), entries[0]["baseVersions"]);
-                    assert_eq!(55, entries[0]["ifMatch"]);
-                    assert_eq!(Some(55), version_of(&path, &server));
+                    // The device never held the server's body at 55: a version without its
+                    // body is never taken, so the rename is refused rather than applied over
+                    // a body this device has not seen.
+                    assert_eq!(json!({server.clone(): 0}), entries[0]["baseVersions"]);
+                    assert_eq!(0, entries[0]["ifMatch"]);
+                    let rekeyed = row(&path, &server).unwrap();
+                    assert_eq!(device_row.rowid, rekeyed.rowid);
+                    assert_eq!(None, rekeyed.version);
+                    // The write's own records still take theirs.
+                    assert_eq!(Some(101), version_of(&path, &transaction));
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                /// The fixture's open statement of its `Mastercard` (cycle 2026-08-06 to
+                /// 2026-09-05).
+                const OPEN_STATEMENT: &str = "00000007-0000-4000-8000-000000000002";
+                const MASTERCARD: &str = "00000006-0000-4000-8000-000000000002";
+                /// The fixture's category `Salary`.
+                const SALARY: &str = "00000002-0000-4000-8000-000000000003";
+                /// A fixture transaction in `Groceries` besides [`FIXTURE_TRANSACTION`].
+                const OTHER_GROCERIES: &str = "00000011-0000-4000-8000-000000000005";
+
+                /// Charges the fixture's `Mastercard` in its open statement's cycle, then
+                /// closes that statement: answers the charge's id. The charge's entry writes
+                /// the statement without targeting it; the close targets it.
+                fn charge_then_close_the_open_statement(token: &str) -> String {
+                    let purchase =
+                        charge(token, MASTERCARD, FIXTURE_CATEGORY, 1, "80", "2026-08-20");
+                    assert_eq!(
+                        json!(OPEN_STATEMENT),
+                        transaction_of(token, &purchase)["statementId"]
+                    );
+                    let closed = call(
+                        fortuna_api_statements_by_id_close_post,
+                        &routed(token, OPEN_STATEMENT),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, closed.status, "{}", closed.body);
+                    let entries = entries_of(token);
+                    assert_eq!(2, entries.len(), "{entries:?}");
+                    assert_eq!(START_SEQUENCE, entries[1]["ifMatch"]);
+                    purchase
+                }
+
+                /// The server's open statement after the charge: its totals moved.
+                fn server_open_statement() -> Value {
+                    let mut statement = record_of("credit-card-statements", OPEN_STATEMENT);
+                    statement["purchaseTotal"] = json!("80.0");
+                    statement["amountDue"] = json!("80.0");
+                    statement["updatedAt"] = json!("2026-12-20T10:00:00+00:00");
+                    statement
+                }
+
+                #[test]
+                fn given_card_charge_whose_statement_version_comes_without_its_body_when_settled_then_the_statement_keeps_its_version_and_a_queued_close_its_base()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let purchase = charge_then_close_the_open_statement(&copy.token);
+                    let entries = entries_of(&copy.token);
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {purchase.clone(): 101, OPEN_STATEMENT: 102}}),
+                    ));
+
+                    assert_eq!(Some(101), version_of(&path, &purchase));
+                    assert_eq!(Some(START_SEQUENCE), version_of(&path, OPEN_STATEMENT));
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(1, entries.len(), "{entries:?}");
+                    assert_eq!(
+                        json!({OPEN_STATEMENT: START_SEQUENCE}),
+                        entries[0]["baseVersions"]
+                    );
+                    assert_eq!(START_SEQUENCE, entries[0]["ifMatch"]);
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_card_charge_whose_statement_body_comes_in_records_when_settled_then_the_statement_takes_that_body_and_version_and_a_queued_close_keeps_its_base()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let purchase = charge_then_close_the_open_statement(&copy.token);
+                    let entries = entries_of(&copy.token);
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {purchase.clone(): 101, OPEN_STATEMENT: 102},
+                            "records": [upsert("credit-card-statements",
+                                server_open_statement(), 102)]}),
+                    ));
+
+                    assert_eq!(Some(101), version_of(&path, &purchase));
+                    let statement = row(&path, OPEN_STATEMENT).unwrap();
+                    assert_eq!(Some(102), statement.version);
+                    assert_eq!("2026-12-20T10:00:00+00:00", statement.updated_at);
+                    // The close was made against the device's statement, not the server's:
+                    // records are never substituted (R37), so the server judges it.
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(1, entries.len(), "{entries:?}");
+                    assert_eq!(
+                        json!({OPEN_STATEMENT: START_SEQUENCE}),
+                        entries[0]["baseVersions"]
+                    );
+                    assert_eq!(START_SEQUENCE, entries[0]["ifMatch"]);
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                /// Reassigns `Groceries` to `Salary`, then edits [`FIXTURE_TRANSACTION`], which
+                /// the reassignment moved. The reassignment targets the category.
+                fn reassign_then_edit_a_moved_transaction(token: &str) {
+                    let moved = call(
+                        fortuna_api_categories_by_id_reassign_post,
+                        &json!({"token": token, "route": {"id": FIXTURE_CATEGORY},
+                            "body": {"targetCategoryId": SALARY}})
+                        .to_string(),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, moved.status, "{}", moved.body);
+                    assert_eq!(
+                        json!(SALARY),
+                        transaction_of(token, FIXTURE_TRANSACTION)["categoryId"]
+                    );
+                    let edited = write_as(
+                        fortuna_api_transactions_by_id_put,
+                        token,
+                        json!({"id": FIXTURE_TRANSACTION}),
+                        json!({"direction": 1, "amount": "43", "occurredOn": "2026-07-28",
+                            "categoryId": SALARY, "description": "Weekly market, edited"}),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, edited.status, "{}", edited.body);
+                    let entries = entries_of(token);
+                    assert_eq!(2, entries.len(), "{entries:?}");
+                    assert_eq!(START_SEQUENCE, entries[1]["ifMatch"]);
+                }
+
+                /// The server's `id` after the reassignment: in `Salary`.
+                fn server_moved(id: &str) -> Value {
+                    let mut transaction = record_of("transactions", id);
+                    transaction["categoryId"] = json!(SALARY);
+                    transaction["updatedAt"] = json!("2026-12-20T10:00:00+00:00");
+                    transaction
+                }
+
+                #[test]
+                fn given_reassignment_reporting_moved_versions_without_bodies_when_settled_then_none_is_taken_and_a_queued_edit_keeps_its_if_match()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    reassign_then_edit_a_moved_transaction(&copy.token);
+                    let entries = entries_of(&copy.token);
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {FIXTURE_CATEGORY: 109, FIXTURE_TRANSACTION: 110,
+                            OTHER_GROCERIES: 111}}),
+                    ));
+
+                    // The target takes its version; the moved records keep theirs.
+                    assert_eq!(Some(109), version_of(&path, FIXTURE_CATEGORY));
+                    assert_eq!(Some(START_SEQUENCE), version_of(&path, FIXTURE_TRANSACTION));
+                    assert_eq!(Some(START_SEQUENCE), version_of(&path, OTHER_GROCERIES));
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(1, entries.len(), "{entries:?}");
+                    assert_eq!(
+                        json!({FIXTURE_TRANSACTION: START_SEQUENCE}),
+                        entries[0]["baseVersions"]
+                    );
+                    assert_eq!(START_SEQUENCE, entries[0]["ifMatch"]);
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+
+                #[test]
+                fn given_reassignment_with_the_moved_bodies_in_records_when_settled_then_they_take_those_bodies_and_versions_and_a_queued_edit_keeps_its_if_match()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    reassign_then_edit_a_moved_transaction(&copy.token);
+                    let entries = entries_of(&copy.token);
+
+                    assert_applied(&settle_outbox(
+                        &copy.token,
+                        sequence_of(&entries[0]),
+                        json!({"versions": {FIXTURE_CATEGORY: 109, FIXTURE_TRANSACTION: 110,
+                            OTHER_GROCERIES: 111},
+                            "records": [
+                                upsert("transactions", server_moved(FIXTURE_TRANSACTION), 110),
+                                upsert("transactions", server_moved(OTHER_GROCERIES), 111)]}),
+                    ));
+
+                    assert_eq!(Some(109), version_of(&path, FIXTURE_CATEGORY));
+                    for (id, version) in [(FIXTURE_TRANSACTION, 110), (OTHER_GROCERIES, 111)] {
+                        let moved = row(&path, id).unwrap();
+                        assert_eq!(Some(version), moved.version, "{id}");
+                        assert_eq!(json!(SALARY), moved.body["categoryId"], "{id}");
+                        assert_eq!("2026-12-20T10:00:00+00:00", moved.updated_at, "{id}");
+                    }
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(1, entries.len(), "{entries:?}");
+                    assert_eq!(
+                        json!({FIXTURE_TRANSACTION: START_SEQUENCE}),
+                        entries[0]["baseVersions"]
+                    );
+                    assert_eq!(START_SEQUENCE, entries[0]["ifMatch"]);
                     stop();
                     let _ = std::fs::remove_file(path);
                 }
