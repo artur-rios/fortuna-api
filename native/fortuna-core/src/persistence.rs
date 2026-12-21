@@ -17,7 +17,7 @@ use crate::personal_archive::{self, PersonalDataSnapshot, StoredRecord};
 mod replica_store;
 
 pub(crate) use replica_store::{
-    ApplyOutcome, ContentOutcome, ReplicaMarker, ReplicaStart, SettleOutcome,
+    ApplyOutcome, ContentOutcome, EndOutcome, ReplicaMarker, ReplicaStart, SettleOutcome,
 };
 
 /// How an archive is restored: into an account that holds no records (`empty`), over the
@@ -2955,15 +2955,15 @@ mod tests {
         let store = store_with_copy(&path, user);
 
         let ended = store
-            .end_replica(Uuid::new_v4(), true, "2026-12-20T10:00:00Z")
+            .end_replica(Uuid::new_v4(), true, false, "2026-12-20T10:00:00Z")
             .unwrap();
 
-        assert_eq!(None, ended);
+        assert_eq!(EndOutcome::NotReplica, ended);
         assert!(store.replica_marker().unwrap().is_some());
         assert_eq!(
-            Some(user),
+            EndOutcome::Ended(user),
             store
-                .end_replica(user, true, "2026-12-20T10:00:01Z")
+                .end_replica(user, true, false, "2026-12-20T10:00:01Z")
                 .unwrap()
         );
         assert!(store.replica_marker().unwrap().is_none());

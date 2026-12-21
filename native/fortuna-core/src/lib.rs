@@ -791,7 +791,8 @@ pub extern "C" fn fortuna_api_local_accounts_authenticate(
 }
 
 /// `GET /api/replica`, core-only (not in `fortuna_capabilities`): the local copy's summary,
-/// `{serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh}`.
+/// `{serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh,
+/// outboxTail}`.
 ///
 /// Request: `{"token":"..."}`. Answers 409 `not-a-replica` in a core without a copy and 401 for a
 /// token that is not the copy's owner's. The response is library-owned and must be released with
@@ -1039,23 +1040,66 @@ pub extern "C" fn fortuna_replica_attachment_content(
 /// `POST /api/replica/end`, core-only (not in `fortuna_capabilities`): ends the local copy,
 /// keeping or erasing its records.
 ///
-/// Request: `{"token":"...","body":{"keep":true}}`. In one transaction the outbox, the conflicts,
+/// Request: `{"token":"...","body":{"keep":true}}` (`keep: false` also takes
+/// `"discardPending": true`). In one transaction the outbox, the conflicts,
 /// the ids to refresh, the statements to recompute and the replica marker (with the device key's
 /// hash) are removed. `keep: false` then erases the copy's owner as `POST /api/me/erasure` does:
 /// every record, the profile and its jobs, leaving the audit trail and erasure's single
 /// `EraseUserCommand` row. `keep: true` leaves the records, now without a version, the profile
 /// and the audit trail as they are, for the local account `POST /api/local-accounts` creates next,
-/// which then owns them. Every session of the copy's owner ends with it. Answers 200 with
-/// `data: null`; 400 when `keep` is missing or not a boolean; 409 `core-not-empty` while the
-/// start's import is pending or running; 409 `not-a-replica` in a core without a copy and 401 for
-/// a token that is not the copy's owner's. The response is library-owned and must be released
-/// with `fortuna_string_free`.
+/// which then owns them. Every session of the copy's owner ends with it. `keep: false` with
+/// entries still in the outbox answers 409 `outbox-not-empty` and changes nothing unless
+/// `discardPending` is true (conflicts don't count). Answers 200 with
+/// `data: null`; 400 when `keep` is missing or not a boolean, or `discardPending` is present and
+/// not a boolean; 409 `core-not-empty` while the start's import is pending or running; 409
+/// `not-a-replica` in a core without a copy and 401 for a token that is not the copy's owner's.
+/// The response is library-owned and must be released with `fortuna_string_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn fortuna_replica_end(
     request_json: *const c_char,
     response_json: *mut *mut c_char,
 ) -> c_int {
     guarded_call(response_json, || replica::end(request_json))
+}
+
+/// `POST /api/replica/forget`, core-only (not in `fortuna_capabilities`): erases the local
+/// copy without its device key, for a copy whose key is lost.
+///
+/// Request: `{}` (no token; a body that is not JSON answers 400). Erases exactly as
+/// `fortuna_replica_end` with `{"keep":false,"discardPending":true}` does: the records, the
+/// outbox, the conflicts, the marker and the key's hash, leaving the audit trail and erasure's
+/// single `EraseUserCommand` row. The owner is the marker's, and every session of it ends.
+/// Answers 200 with `data: null`; 409 `not-a-replica` when the core holds no marker (a plain
+/// local account is untouched); 409 `core-not-empty` while the start's import is pending or
+/// running. The response is library-owned and must be released with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_forget(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::forget(request_json))
+}
+
+/// `POST /api/replica/conflicts/{id}/settle`, core-only (not in `fortuna_capabilities`): brings a
+/// conflict's Redo, accepted by the server, into the copy.
+///
+/// Request: `{"token":"...","route":{"id":"<conflict id>"},"body":{"superseded":{"<device id>":
+/// "<server id>"},"records":[Change]}}`, either key optional. In one transaction: each superseded
+/// device id is rewritten to the server's in every record, pending entry, other conflict and
+/// statement to recompute, as `fortuna_replica_settle` does; `records` are applied verbatim at
+/// their own versions, with no outbox guard, and leave the ids to refresh; the conflict is
+/// removed. No version is substituted into any entry's base versions, and nothing written is an
+/// outbox or audit entry. Answers 204 with `data: null`; 400 for any other key (`versions`,
+/// `purged`, `range`, …), an id that is not a GUID or a record the core refuses, changing
+/// nothing; 404 for an unknown id, as `fortuna_replica_discard` does; 409 `not-a-replica` in a
+/// core without a copy and 401 for a token that is not the copy's owner's. The response is
+/// library-owned and must be released with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_conflict_settle(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::conflict_settle(request_json))
 }
 
 /// Mirror `GET /api/accounts/{id}` for the authenticated native local account.
@@ -1702,7 +1746,7 @@ mod tests {
         use super::*;
 
         /// The C exports written by hand in this file; every other export is generated per route.
-        const HAND_WRITTEN_EXPORTS: [&str; 21] = [
+        const HAND_WRITTEN_EXPORTS: [&str; 23] = [
             "fortuna_capabilities",
             "fortuna_initialize",
             "fortuna_shutdown",
@@ -1724,6 +1768,8 @@ mod tests {
             "fortuna_replica_attachments_missing",
             "fortuna_replica_attachment_content",
             "fortuna_replica_end",
+            "fortuna_replica_forget",
+            "fortuna_replica_conflict_settle",
         ];
 
         /// Asserts that `symbol` reached an export: the answer is the core's own JSON envelope,
@@ -12921,7 +12967,7 @@ mod tests {
                 serde_json::json!({
                     "serverAddress": "https://fortuna.example", "subject": "sub-1",
                     "cursor": null, "pending": 0, "conflicts": 0,
-                    "missingAttachments": 0, "toRefresh": []
+                    "missingAttachments": 0, "toRefresh": [], "outboxTail": 0
                 }),
                 body_of(&summary)["data"]
             );
@@ -17596,6 +17642,76 @@ mod tests {
                         "message": "The record changed on the server."})
                 }
 
+                fn outbox_tail(token: &str) -> Value {
+                    let summary = state(token);
+                    assert_eq!(FORTUNA_STATUS_OK, summary.status, "{}", summary.body);
+                    body_of(&summary)["data"]["outboxTail"].clone()
+                }
+
+                #[test]
+                fn given_a_new_copy_when_state_is_read_then_outbox_tail_is_zero() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+
+                    assert_eq!(json!(0), outbox_tail(&copy.token));
+                    end(path);
+                }
+
+                #[test]
+                fn given_two_writes_one_settled_when_state_is_read_then_outbox_tail_is_the_second_sequence()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let account = created_id(&write_as(
+                        fortuna_api_accounts_post,
+                        &copy.token,
+                        json!({}),
+                        new_account(),
+                    ));
+                    edit(&copy.token, RENT_PAYMENT);
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(2, entries.len(), "{entries:?}");
+                    let settled = call(
+                        fortuna_replica_settle,
+                        &json!({"token": copy.token, "route": {"sequence": entries[0]["sequence"]},
+                            "body": {"versions": {account.clone(): 101}, "purged": [],
+                                "superseded": {}, "records": []}})
+                        .to_string(),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, settled.status, "{}", settled.body);
+
+                    assert_eq!(entries[1]["sequence"], outbox_tail(&copy.token));
+                    assert_eq!(1, entries_of(&copy.token).len());
+                    end(path);
+                }
+
+                #[test]
+                fn given_an_entry_refused_into_the_conflicts_when_state_is_read_then_outbox_tail_is_unchanged()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    edit(&copy.token, RENT_PAYMENT);
+                    let entries = entries_of(&copy.token);
+                    let before = outbox_tail(&copy.token);
+                    assert_eq!(entries[0]["sequence"], before);
+
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+
+                    assert!(entries_of(&copy.token).is_empty());
+                    assert_eq!(before, outbox_tail(&copy.token));
+                    end(path);
+                }
+
                 fn refuse(token: &str, sequence: &Value, refusal: Value) -> Response {
                     call(
                         fortuna_replica_refuse,
@@ -18494,6 +18610,369 @@ mod tests {
                     end(path);
                 }
 
+                fn conflict_settle(token: &str, id: &str, settlement: Value) -> Response {
+                    call(
+                        fortuna_replica_conflict_settle,
+                        &json!({"token": token, "route": {"id": id}, "body": settlement})
+                            .to_string(),
+                    )
+                }
+
+                /// Records a transaction in the fixture's account naming the new counterparty
+                /// `Corner Shop`: answers the transaction's id and the counterparty's, assigned
+                /// under `counterparty:CORNER SHOP`.
+                fn record_naming_corner_shop(token: &str) -> (String, String) {
+                    let transaction = created_id(&write_as(
+                        fortuna_api_transactions_post,
+                        token,
+                        json!({}),
+                        json!({"occurredOn": "2026-01-10", "amount": "50.00", "direction": 1,
+                            "financialAccountId": FIXTURE_ACCOUNT,
+                            "categoryId": FIXTURE_CATEGORY, "description": "Groceries",
+                            "counterparty": "Corner Shop"}),
+                    ));
+                    let entries = entries_of(token);
+                    let counterparty =
+                        entries.last().unwrap()["assignedIds"]["counterparty:CORNER SHOP"]
+                            .as_str()
+                            .unwrap_or_else(|| panic!("{entries:?}"))
+                            .to_owned();
+                    (transaction, counterparty)
+                }
+
+                fn rename_counterparty(token: &str, id: &str, name: &str) {
+                    let renamed = write_as(
+                        fortuna_api_counterparties_by_id_put,
+                        token,
+                        json!({"id": id}),
+                        json!({"name": name}),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, renamed.status, "{}", renamed.body);
+                }
+
+                /// The server's counterparty `id`, named `Corner Shop`, in the archive's format.
+                fn server_corner_shop(id: &str) -> Value {
+                    let mut record = record_of("counterparties", CORNER_MARKET);
+                    record["publicId"] = json!(id);
+                    record["name"] = json!("Corner Shop");
+                    record["normalizedName"] = json!("CORNER SHOP");
+                    record
+                }
+
+                /// The records, the entries, the conflicts and the statements to recompute,
+                /// every raw row, as text.
+                fn stored_text(path: &Path) -> String {
+                    format!(
+                        "{:?}",
+                        [
+                            "native_offline_record",
+                            "native_replica_outbox",
+                            "native_replica_conflict",
+                            "native_replica_dirty_statement",
+                        ]
+                        .iter()
+                        .map(|table| dump(path, table))
+                        .collect::<Vec<_>>()
+                    )
+                }
+
+                #[test]
+                fn given_a_redone_create_the_server_superseded_when_conflict_settled_then_its_dependants_name_the_server_id()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (transaction, device) = record_naming_corner_shop(&copy.token);
+                    rename_counterparty(&copy.token, &device, "Corner Shop Ltd");
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(2, entries.len(), "{entries:?}");
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    // A pending entry made after the refusal names it too, as does a statement
+                    // to recompute.
+                    rename_counterparty(&copy.token, &device, "Corner Shop Co");
+                    Connection::open(&path)
+                        .unwrap()
+                        .execute(
+                            "INSERT INTO native_replica_dirty_statement(statement_id)
+                             VALUES (?1)",
+                            [&device],
+                        )
+                        .unwrap();
+                    let conflicts = conflicts_of(&copy.token);
+                    assert_eq!(2, conflicts.len(), "{conflicts:?}");
+                    assert_eq!(entries[0]["sequence"], conflicts[1]["dependsOn"]);
+                    let pending = entries_of(&copy.token);
+                    assert_eq!(1, pending.len(), "{pending:?}");
+                    let audited = rows(&path, "SELECT COUNT(*) FROM native_audit_entry");
+                    let tail = summary_of(&copy.token)["outboxTail"].clone();
+                    let server = Uuid::new_v4().to_string();
+
+                    let settled = conflict_settle(
+                        &copy.token,
+                        conflicts[0]["id"].as_str().unwrap(),
+                        json!({"superseded": {device.clone(): server.clone()},
+                            "records": [upsert("counterparties", server_corner_shop(&server),
+                                60)]}),
+                    );
+
+                    assert_no_content(&settled);
+                    let stored = stored_text(&path);
+                    assert!(!stored.contains(&device), "{stored}");
+                    assert!(!stored.contains(&device.to_uppercase()), "{stored}");
+                    let route = json!(format!("/api/counterparties/{server}"));
+                    let after = conflicts_of(&copy.token);
+                    assert_eq!(1, after.len(), "{after:?}");
+                    assert_eq!(conflicts[1]["id"], after[0]["id"]);
+                    assert_eq!(route, after[0]["route"]);
+                    assert_eq!(json!({server.clone(): 0}), after[0]["baseVersions"]);
+                    let entries = entries_of(&copy.token);
+                    assert_eq!(1, entries.len(), "{entries:?}");
+                    assert_eq!(pending[0]["sequence"], entries[0]["sequence"]);
+                    assert_eq!(route, entries[0]["route"]);
+                    assert_eq!(json!({server.clone(): 0}), entries[0]["baseVersions"]);
+                    assert_eq!(None, row(&path, &device));
+                    let counterparty = row(&path, &server).unwrap();
+                    assert_eq!(Some(60), counterparty.version);
+                    assert_eq!(json!("Corner Shop"), counterparty.body["name"]);
+                    assert_eq!(
+                        json!(server),
+                        row(&path, &transaction).unwrap().body["counterpartyId"]
+                    );
+                    assert_eq!(
+                        audited,
+                        rows(&path, "SELECT COUNT(*) FROM native_audit_entry")
+                    );
+                    assert_eq!(tail, summary_of(&copy.token)["outboxTail"]);
+                    end(path);
+                }
+
+                #[test]
+                fn given_records_when_conflict_settled_then_they_are_stored_at_their_versions_and_no_base_version_moves()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    edit(&copy.token, RENT_PAYMENT);
+                    let entries = entries_of(&copy.token);
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    // An edit made after the refusal, against the copy's body: no outbox guard
+                    // keeps the records from applying, and its base version stays.
+                    edit(&copy.token, RENT_PAYMENT);
+                    let pending = entries_of(&copy.token);
+                    assert_eq!(
+                        json!({RENT_PAYMENT: START_SEQUENCE}),
+                        pending[0]["baseVersions"]
+                    );
+                    assert_eq!(json!(START_SEQUENCE), pending[0]["ifMatch"]);
+                    let conflict = conflicts_of(&copy.token).remove(0);
+                    let mut redone = record_of("transactions", RENT_PAYMENT);
+                    redone["description"] = json!("Rent, redone");
+                    let audited = rows(&path, "SELECT COUNT(*) FROM native_audit_entry");
+
+                    let settled = conflict_settle(
+                        &copy.token,
+                        conflict["id"].as_str().unwrap(),
+                        json!({"records": [upsert("transactions", redone, 150)]}),
+                    );
+
+                    assert_no_content(&settled);
+                    let stored = row(&path, RENT_PAYMENT).unwrap();
+                    assert_eq!(Some(150), stored.version);
+                    assert_eq!(json!("Rent, redone"), stored.body["description"]);
+                    assert_eq!(pending, entries_of(&copy.token));
+                    assert!(conflicts_of(&copy.token).is_empty());
+                    assert_eq!(
+                        audited,
+                        rows(&path, "SELECT COUNT(*) FROM native_audit_entry")
+                    );
+                    end(path);
+                }
+
+                #[test]
+                fn given_a_record_in_to_refresh_when_conflict_settled_with_it_then_it_leaves_to_refresh()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (_, device) = record_naming_corner_shop(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    let refused = refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    assert!(refused.contains(&device), "{refused:?}");
+                    let before = summary_of(&copy.token)["toRefresh"].clone();
+                    assert!(before.as_array().unwrap().len() > 1, "{before}");
+                    let conflict = conflicts_of(&copy.token).remove(0);
+                    let mut served = server_corner_shop(&device);
+                    served["name"] = json!("Corner Shop, served");
+
+                    let settled = conflict_settle(
+                        &copy.token,
+                        conflict["id"].as_str().unwrap(),
+                        json!({"superseded": {},
+                            "records": [upsert("counterparties", served, 61)]}),
+                    );
+
+                    assert_no_content(&settled);
+                    let expected: Vec<Value> = before
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|id| **id != json!(device))
+                        .cloned()
+                        .collect();
+                    assert_eq!(json!(expected), summary_of(&copy.token)["toRefresh"]);
+                    assert_eq!(Some(61), row(&path, &device).unwrap().version);
+                    end(path);
+                }
+
+                #[test]
+                fn given_an_unknown_key_when_conflict_settled_then_400_and_nothing_changes() {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (_, device) = record_naming_corner_shop(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    let conflict = conflicts_of(&copy.token).remove(0);
+                    let id = conflict["id"].as_str().unwrap();
+                    let server = Uuid::new_v4().to_string();
+                    let before = everything(&path);
+
+                    for settlement in [
+                        json!({"superseded": {}, "records": [], "versions": {}}),
+                        json!({"superseded": {}, "records": [], "purged": []}),
+                        json!({"superseded": {}, "records": [],
+                            "range": {"after": "c-1", "through": 90}}),
+                        json!({"superseded": {}, "records": [], "observed": []}),
+                        json!({"superseded": {device.clone(): "nope"}}),
+                        json!({"records": {}}),
+                        Value::Null,
+                        // A record the core refuses: the superseded rewrite before it is undone.
+                        json!({"superseded": {device.clone(): server.clone()},
+                            "records": [{"sequence": 1, "resource": "nope", "id": server,
+                                "kind": "upsert", "version": 5, "record": {}}]}),
+                    ] {
+                        let settled = conflict_settle(&copy.token, id, settlement.clone());
+
+                        assert_eq!(
+                            FORTUNA_STATUS_BAD_REQUEST, settled.status,
+                            "{settlement}: {}",
+                            settled.body
+                        );
+                        assert_eq!(false, body_of(&settled)["success"]);
+                        assert_eq!(before, everything(&path), "{settlement}");
+                    }
+                    assert_eq!(vec![conflict], conflicts_of(&copy.token)[..1].to_vec());
+                    end(path);
+                }
+
+                #[test]
+                fn given_an_unknown_conflict_when_conflict_settled_then_it_answers_as_discard_does()
+                {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    edit(&copy.token, RENT_PAYMENT);
+                    let entries = entries_of(&copy.token);
+                    refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    let before = everything(&path);
+
+                    for id in [Uuid::new_v4().to_string(), "nope".to_owned(), String::new()] {
+                        let settled = conflict_settle(
+                            &copy.token,
+                            &id,
+                            json!({"superseded": {}, "records": []}),
+                        );
+                        let discarded = discard(&copy.token, &id);
+
+                        assert_not_found(&settled, CONFLICT_NOT_FOUND);
+                        // The same envelope but for when it was answered.
+                        let untimed = |response: &Response| {
+                            let mut body = body_of(response);
+                            body.as_object_mut().unwrap().remove("timestamp");
+                            (response.status, body)
+                        };
+                        assert_eq!(untimed(&discarded), untimed(&settled));
+                        assert_eq!(before, everything(&path));
+                    }
+                    end(path);
+                }
+
+                #[test]
+                fn given_an_unknown_conflict_when_conflict_settled_with_an_invalid_body_then_404_as_discard_does()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let before = everything(&path);
+
+                    for body in [Value::Null, json!({"records": {}}), json!({"nope": 1})] {
+                        let settled =
+                            conflict_settle(&copy.token, &Uuid::new_v4().to_string(), body.clone());
+
+                        assert_not_found(&settled, CONFLICT_NOT_FOUND);
+                        assert_eq!(before, everything(&path), "{body}");
+                    }
+                    end(path);
+                }
+
+                #[test]
+                fn given_a_superseded_device_id_in_to_refresh_when_conflict_settled_then_to_refresh_names_the_server_id()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let (_, device) = record_naming_corner_shop(&copy.token);
+                    let entries = entries_of(&copy.token);
+                    let refused = refused_ids(&refuse(
+                        &copy.token,
+                        &entries[0]["sequence"],
+                        changed_since(),
+                    ));
+                    assert!(refused.contains(&device), "{refused:?}");
+                    let conflict = conflicts_of(&copy.token).remove(0);
+                    let server = Uuid::new_v4().to_string();
+
+                    let settled = conflict_settle(
+                        &copy.token,
+                        conflict["id"].as_str().unwrap(),
+                        json!({"superseded": {device.clone(): server.clone()}, "records": []}),
+                    );
+
+                    assert_no_content(&settled);
+                    let to_refresh = summary_of(&copy.token)["toRefresh"].clone();
+                    let to_refresh = to_refresh.as_array().unwrap();
+                    assert!(!to_refresh.contains(&json!(device)), "{to_refresh:?}");
+                    assert!(to_refresh.contains(&json!(server)), "{to_refresh:?}");
+                    end(path);
+                }
+
                 #[test]
                 fn given_core_without_copy_or_foreign_token_when_refusing_or_listing_then_409_or_401()
                  {
@@ -18508,6 +18987,7 @@ mod tests {
                             list_conflicts(token),
                             discard(token, &id),
                             refused_again(token, &id, changed_since()),
+                            conflict_settle(token, &id, json!({})),
                         ]
                     };
 
@@ -19113,7 +19593,10 @@ mod tests {
                 let copy = busy_copy(&path);
                 let audited = audit_ids(&path);
 
-                assert_ended(&end_copy(&copy.token, serde_json::json!({"keep": false})));
+                assert_ended(&end_copy(
+                    &copy.token,
+                    serde_json::json!({"keep": false, "discardPending": true}),
+                ));
 
                 assert_no_copy_left(&path);
                 for table in [
@@ -19158,6 +19641,294 @@ mod tests {
                 assert_eq!("c-2", body_of(&summary)["data"]["cursor"]);
                 assert_eq!(0, body_of(&summary)["data"]["pending"]);
                 assert_eq!(0, body_of(&summary)["data"]["conflicts"]);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            const OUTBOX_NOT_EMPTY_MESSAGE: &str =
+                "The changes waiting to be sent must reach the server first.";
+
+            fn pending_copy(path: &Path) -> LocalCopy {
+                let copy = start_copy(path);
+                created_id(&write_as(
+                    fortuna_api_accounts_post,
+                    &copy.token,
+                    serde_json::json!({}),
+                    new_account(),
+                ));
+                assert_eq!(1, rows(path, "SELECT COUNT(*) FROM native_replica_outbox"));
+                copy
+            }
+
+            #[test]
+            fn given_a_pending_entry_when_ended_without_keep_then_outbox_not_empty_and_nothing_changes()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = pending_copy(&path);
+                let records_before = records(&path);
+                let outbox_before = dump(&path, "SELECT * FROM native_replica_outbox ORDER BY 1");
+
+                for body in [
+                    serde_json::json!({"keep": false}),
+                    serde_json::json!({"keep": false, "discardPending": false}),
+                ] {
+                    assert_refused(
+                        &end_copy(&copy.token, body),
+                        FORTUNA_STATUS_CONFLICT,
+                        "outbox-not-empty",
+                        OUTBOX_NOT_EMPTY_MESSAGE,
+                    );
+                }
+
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_replica"));
+                assert_eq!(records_before, records(&path));
+                assert_eq!(
+                    outbox_before,
+                    dump(&path, "SELECT * FROM native_replica_outbox ORDER BY 1")
+                );
+                assert_eq!(FORTUNA_STATUS_OK, state(&copy.token).status);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_a_pending_entry_when_ended_without_keep_discarding_pending_then_the_copy_is_erased()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = pending_copy(&path);
+
+                assert_ended(&end_copy(
+                    &copy.token,
+                    serde_json::json!({"keep": false, "discardPending": true}),
+                ));
+
+                assert_no_copy_left(&path);
+                assert_eq!(0, rows(&path, "SELECT COUNT(*) FROM native_offline_record"));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_only_conflicts_when_ended_without_keep_then_the_copy_is_erased() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+                refused_account(&copy.token);
+                assert_eq!(0, rows(&path, "SELECT COUNT(*) FROM native_replica_outbox"));
+                assert_eq!(
+                    1,
+                    rows(&path, "SELECT COUNT(*) FROM native_replica_conflict")
+                );
+
+                assert_ended(&end_copy(&copy.token, serde_json::json!({"keep": false})));
+
+                assert_no_copy_left(&path);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            fn forget() -> Response {
+                call(fortuna_replica_forget, "{}")
+            }
+
+            #[test]
+            fn given_a_non_boolean_discard_pending_when_ended_then_400_and_nothing_changes() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = pending_copy(&path);
+                let records_before = records(&path);
+
+                for value in [
+                    serde_json::json!("true"),
+                    serde_json::json!(1),
+                    serde_json::json!(null),
+                    serde_json::json!([]),
+                ] {
+                    let ended = end_copy(
+                        &copy.token,
+                        serde_json::json!({"keep": false, "discardPending": value}),
+                    );
+
+                    assert_eq!(FORTUNA_STATUS_BAD_REQUEST, ended.status, "{}", ended.body);
+                    assert_eq!(
+                        serde_json::json!(["discardPending, when present, must be true or false."]),
+                        body_of(&ended)["errors"]
+                    );
+                }
+
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_replica"));
+                assert_eq!(records_before, records(&path));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_an_invalid_json_request_when_forgotten_then_400_and_nothing_changes() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let _copy = busy_copy(&path);
+                let records_before = records(&path);
+
+                let forgotten = call(fortuna_replica_forget, "not json");
+
+                assert_eq!(
+                    FORTUNA_STATUS_BAD_REQUEST, forgotten.status,
+                    "{}",
+                    forgotten.body
+                );
+                assert_eq!(
+                    serde_json::json!([INVALID_JSON]),
+                    body_of(&forgotten)["errors"]
+                );
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_replica"));
+                assert_eq!(records_before, records(&path));
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_a_ready_copy_when_forgotten_then_records_outbox_conflicts_marker_and_key_are_gone_and_start_is_accepted()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = busy_copy(&path);
+                let audited = audit_ids(&path);
+
+                assert_ended(&forget());
+
+                assert_no_copy_left(&path);
+                for table in [
+                    "native_user_profile",
+                    "native_operation_job",
+                    "native_offline_record",
+                    "native_audit_subject",
+                ] {
+                    assert_eq!(
+                        0,
+                        rows(&path, &format!("SELECT COUNT(*) FROM {table}")),
+                        "{table}"
+                    );
+                }
+                // The audit trail stays, with the erasure's single row added.
+                assert!(audit_ids(&path).is_superset(&audited));
+                assert_eq!(
+                    1,
+                    rows(
+                        &path,
+                        &format!(
+                            "SELECT COUNT(*) FROM native_audit_entry WHERE operation = '{ERASE_AUDIT}'"
+                        )
+                    )
+                );
+                assert_refused(
+                    &open(&copy.key),
+                    FORTUNA_STATUS_CONFLICT,
+                    "not-a-replica",
+                    NOT_A_REPLICA_MESSAGE,
+                );
+
+                let again = start_copy_of(&archive_with_cursor("c-2", 80));
+                assert_eq!(FORTUNA_STATUS_OK, state(&again.token).status);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_no_marker_and_a_local_account_when_forgotten_then_not_a_replica_and_the_account_stays()
+             {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let token = create_local_user(&path);
+
+                assert_refused(
+                    &forget(),
+                    FORTUNA_STATUS_CONFLICT,
+                    "not-a-replica",
+                    NOT_A_REPLICA_MESSAGE,
+                );
+
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_local_account"));
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_user_profile"));
+                assert_eq!(FORTUNA_STATUS_OK, list_accounts(&token).status);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_a_start_still_importing_when_forgotten_then_core_not_empty() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let token = create_local_user(&path);
+                let user = texts(&path, "SELECT public_id FROM native_user_profile").remove(0);
+                let job = Uuid::new_v4().to_string();
+                let connection = Connection::open(&path).unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO native_operation_job(public_id, user_id, kind, status,
+                             progress, request_json, created_at, updated_at)
+                         VALUES (?1, ?2, '/api/me/data-import', 1, 0, '{\"mode\":\"replica\"}',
+                             't', 't')",
+                        params![job, user],
+                    )
+                    .unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO native_replica(singleton, user_id, server_address, subject,
+                             cursor, device_key_hash, import_job_id, ready, started_at)
+                         VALUES (1, ?1, 'https://fortuna.example', 'sub-1', NULL,
+                             zeroblob(32), ?2, 0, 't')",
+                        params![user, job],
+                    )
+                    .unwrap();
+                drop(connection);
+
+                assert_refused(
+                    &forget(),
+                    FORTUNA_STATUS_CONFLICT,
+                    "core-not-empty",
+                    CORE_NOT_EMPTY_MESSAGE,
+                );
+
+                assert_eq!(
+                    1,
+                    rows(&path, "SELECT COUNT(*) FROM native_replica WHERE ready = 0")
+                );
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_operation_job"));
+                assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_user_profile"));
+                assert_eq!(FORTUNA_STATUS_OK, list_accounts(&token).status);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_a_forgotten_copy_when_its_old_token_is_used_then_not_a_replica() {
+                let _guard = test_guard();
+                stop();
+                let path = temp_database();
+                let copy = start_copy(&path);
+
+                assert_ended(&forget());
+
+                assert_refused(
+                    &state(&copy.token),
+                    FORTUNA_STATUS_CONFLICT,
+                    "not-a-replica",
+                    NOT_A_REPLICA_MESSAGE,
+                );
+                assert_eq!(
+                    FORTUNA_STATUS_UNAUTHORIZED,
+                    list_accounts(&copy.token).status
+                );
                 stop();
                 let _ = std::fs::remove_file(path);
             }

@@ -128,7 +128,8 @@ int fortuna_api_local_accounts_authenticate(const char *request_json, char **res
 
 /**
  * `GET /api/replica`, core-only (not in `fortuna_capabilities`): the local copy's summary,
- * `{serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh}`.
+ * `{serverAddress, subject, cursor, pending, conflicts, missingAttachments, toRefresh,
+ * outboxTail}`.
  *
  * Request: `{"token":"..."}`. Answers 409 `not-a-replica` in a core without a copy and 401 for a
  * token that is not the copy's owner's. The response is library-owned and must be released with
@@ -324,19 +325,54 @@ int fortuna_replica_attachment_content(const char *request_json, char **response
  * `POST /api/replica/end`, core-only (not in `fortuna_capabilities`): ends the local copy,
  * keeping or erasing its records.
  *
- * Request: `{"token":"...","body":{"keep":true}}`. In one transaction the outbox, the conflicts,
+ * Request: `{"token":"...","body":{"keep":true}}` (`keep: false` also takes
+ * `"discardPending": true`). In one transaction the outbox, the conflicts,
  * the ids to refresh, the statements to recompute and the replica marker (with the device key's
  * hash) are removed. `keep: false` then erases the copy's owner as `POST /api/me/erasure` does:
  * every record, the profile and its jobs, leaving the audit trail and erasure's single
  * `EraseUserCommand` row. `keep: true` leaves the records, now without a version, the profile
  * and the audit trail as they are, for the local account `POST /api/local-accounts` creates next,
- * which then owns them. Every session of the copy's owner ends with it. Answers 200 with
- * `data: null`; 400 when `keep` is missing or not a boolean; 409 `core-not-empty` while the
- * start's import is pending or running; 409 `not-a-replica` in a core without a copy and 401 for
- * a token that is not the copy's owner's. The response is library-owned and must be released
- * with `fortuna_string_free`.
+ * which then owns them. Every session of the copy's owner ends with it. `keep: false` with
+ * entries still in the outbox answers 409 `outbox-not-empty` and changes nothing unless
+ * `discardPending` is true (conflicts don't count). Answers 200 with
+ * `data: null`; 400 when `keep` is missing or not a boolean, or `discardPending` is present and
+ * not a boolean; 409 `core-not-empty` while the start's import is pending or running; 409
+ * `not-a-replica` in a core without a copy and 401 for a token that is not the copy's owner's.
+ * The response is library-owned and must be released with `fortuna_string_free`.
  */
 int fortuna_replica_end(const char *request_json, char **response_json);
+
+/**
+ * `POST /api/replica/forget`, core-only (not in `fortuna_capabilities`): erases the local
+ * copy without its device key, for a copy whose key is lost.
+ *
+ * Request: `{}` (no token; a body that is not JSON answers 400). Erases exactly as
+ * `fortuna_replica_end` with `{"keep":false,"discardPending":true}` does: the records, the
+ * outbox, the conflicts, the marker and the key's hash, leaving the audit trail and erasure's
+ * single `EraseUserCommand` row. The owner is the marker's, and every session of it ends.
+ * Answers 200 with `data: null`; 409 `not-a-replica` when the core holds no marker (a plain
+ * local account is untouched); 409 `core-not-empty` while the start's import is pending or
+ * running. The response is library-owned and must be released with `fortuna_string_free`.
+ */
+int fortuna_replica_forget(const char *request_json, char **response_json);
+
+/**
+ * `POST /api/replica/conflicts/{id}/settle`, core-only (not in `fortuna_capabilities`): brings a
+ * conflict's Redo, accepted by the server, into the copy.
+ *
+ * Request: `{"token":"...","route":{"id":"<conflict id>"},"body":{"superseded":{"<device id>":
+ * "<server id>"},"records":[Change]}}`, either key optional. In one transaction: each superseded
+ * device id is rewritten to the server's in every record, pending entry, other conflict and
+ * statement to recompute, as `fortuna_replica_settle` does; `records` are applied verbatim at
+ * their own versions, with no outbox guard, and leave the ids to refresh; the conflict is
+ * removed. No version is substituted into any entry's base versions, and nothing written is an
+ * outbox or audit entry. Answers 204 with `data: null`; 400 for any other key (`versions`,
+ * `purged`, `range`, …), an id that is not a GUID or a record the core refuses, changing
+ * nothing; 404 for an unknown id, as `fortuna_replica_discard` does; 409 `not-a-replica` in a
+ * core without a copy and 401 for a token that is not the copy's owner's. The response is
+ * library-owned and must be released with `fortuna_string_free`.
+ */
+int fortuna_replica_conflict_settle(const char *request_json, char **response_json);
 
 /**
  * Mirror `GET /api/accounts/{id}` for the authenticated native local account.

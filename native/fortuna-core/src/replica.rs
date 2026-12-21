@@ -19,8 +19,8 @@ use super::operation::{
     self, IMPORT_ARCHIVE_NOT_BASE64, IMPORT_ARCHIVE_REQUIRED, archive_too_large,
 };
 use super::persistence::{
-    ApplyOutcome, ContentOutcome, ReplicaMarker, ReplicaStart, RestoreMode, SettleOutcome,
-    StoreError,
+    ApplyOutcome, ContentOutcome, EndOutcome, ReplicaMarker, ReplicaStart, RestoreMode,
+    SettleOutcome, StoreError,
 };
 use super::{
     Core, DataOutput, FORTUNA_STATUS_ACCEPTED, FORTUNA_STATUS_BAD_REQUEST, FORTUNA_STATUS_CONFLICT,
@@ -748,6 +748,51 @@ pub(crate) fn discard(request_json: *const c_char) -> (c_int, String) {
     }
 }
 
+/// What the server answered for a conflict's Redo it accepted (contract section 4, conflict
+/// settle): the `Fortuna-Superseded` map, and as `records` the bodies the app read before
+/// settling. Either may be left out; any other key (`versions`, `purged` and `range` among
+/// them: no version is substituted here) is refused.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConflictSettlement {
+    #[serde(default)]
+    pub(crate) superseded: BTreeMap<Uuid, Uuid>,
+    #[serde(default)]
+    pub(crate) records: Vec<Change>,
+}
+
+const CONFLICT_SETTLEMENT_INVALID: &str =
+    "The body must be the server's answer to the Redo: {superseded, records}, with GUID ids.";
+
+/// `POST /api/replica/conflicts/{id}/settle`: a conflict's Redo, accepted by the server, brought
+/// into the copy (see [`ConflictSettlement`]) in one transaction, and the conflict removed.
+pub(crate) fn conflict_settle(request_json: *const c_char) -> (c_int, String) {
+    let (core, mut request) = match copy_request(request_json) {
+        Ok(session) => session,
+        Err(refused) => return refused,
+    };
+    let Some(id) = route_conflict(request.route.get("id")) else {
+        return failure(FORTUNA_STATUS_NOT_FOUND, CONFLICT_NOT_FOUND);
+    };
+    let Ok(settlement) =
+        serde_json::from_value::<ConflictSettlement>(request.body.take().unwrap_or(Value::Null))
+    else {
+        // The conflict is checked first, as discard does: an unknown one answers 404 whatever
+        // the body.
+        return match core.store.conflict_exists(&id) {
+            Ok(true) => failure(FORTUNA_STATUS_BAD_REQUEST, CONFLICT_SETTLEMENT_INVALID),
+            Ok(false) => failure(FORTUNA_STATUS_NOT_FOUND, CONFLICT_NOT_FOUND),
+            Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+        };
+    };
+    match core.store.settle_conflict(&id, &settlement) {
+        Ok(SettleOutcome::Settled) => no_content("The conflict was settled."),
+        Ok(SettleOutcome::NotFound) => failure(FORTUNA_STATUS_NOT_FOUND, CONFLICT_NOT_FOUND),
+        Ok(SettleOutcome::Refused(reason)) => failure(FORTUNA_STATUS_BAD_REQUEST, &reason),
+        Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+}
+
 /// `PUT /api/replica/conflicts/{id}`: a conflict's Redo, refused again by the server, keeps its
 /// place with the new reason.
 pub(crate) fn conflict_refused(request_json: *const c_char) -> (c_int, String) {
@@ -829,12 +874,15 @@ pub(crate) fn attachment_content(request_json: *const c_char) -> (c_int, String)
     }
 }
 
+const DISCARD_PENDING_INVALID: &str = "discardPending, when present, must be true or false.";
 const KEEP_REQUIRED: &str =
     "The body must say whether the copy's records are kept: {keep: true|false}.";
 
 /// `POST /api/replica/end`: the copy ends, its records kept for the local account created next
 /// or erased (`NativeStore::end_replica`), and every session of its owner with it. A start
-/// whose import is still pending or running is not ended: 409 `core-not-empty`.
+/// whose import is still pending or running is not ended: 409 `core-not-empty`. `keep: false`
+/// with entries in the outbox answers 409 `outbox-not-empty` unless `discardPending` is true; a
+/// `discardPending` that is present and not a boolean answers 400.
 pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
     let Some(core) = current_core() else {
         return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
@@ -858,8 +906,43 @@ pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
         return refusal(FORTUNA_STATUS_CONFLICT, CORE_NOT_EMPTY);
     }
     let timestamp = wire_timestamp(Utc::now());
-    match core.store.end_replica(user_id, keep, &timestamp) {
-        Ok(Some(user_id)) => {
+    let discard_pending = match request
+        .body
+        .as_ref()
+        .and_then(|body| body.get("discardPending"))
+    {
+        None => false,
+        Some(value) => match value.as_bool() {
+            Some(discard) => discard,
+            None => return failure(FORTUNA_STATUS_BAD_REQUEST, DISCARD_PENDING_INVALID),
+        },
+    };
+    ended(
+        core.store
+            .end_replica(user_id, keep, discard_pending, &timestamp),
+        &core,
+    )
+}
+
+/// `POST /api/replica/forget`: the copy erased without its device key, as `end` with
+/// `keep: false, discardPending: true` does, its owner taken from the marker. No token: the
+/// key is lost. No marker: 409 `not-a-replica` and nothing is touched; a start whose import is
+/// pending or running: 409 `core-not-empty`.
+pub(crate) fn forget(request_json: *const c_char) -> (c_int, String) {
+    let Some(core) = current_core() else {
+        return failure(FORTUNA_STATUS_NOT_INITIALIZED, NOT_INITIALIZED);
+    };
+    if read_json::<Value>(request_json).is_err() {
+        return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON);
+    }
+    let timestamp = wire_timestamp(Utc::now());
+    ended(core.store.forget_replica(&timestamp), &core)
+}
+
+/// The answer to an end or a forget, dropping the owner's sessions when the copy ended.
+fn ended(outcome: Result<EndOutcome, StoreError>, core: &Core) -> (c_int, String) {
+    match outcome {
+        Ok(EndOutcome::Ended(user_id)) => {
             core.drop_sessions_of(user_id);
             (
                 FORTUNA_STATUS_OK,
@@ -871,7 +954,9 @@ pub(crate) fn end(request_json: *const c_char) -> (c_int, String) {
         }
         // Another call ended the copy since its session was checked (and maybe started
         // another, another user's).
-        Ok(None) => refusal(FORTUNA_STATUS_CONFLICT, NOT_A_REPLICA),
+        Ok(EndOutcome::NotReplica) => refusal(FORTUNA_STATUS_CONFLICT, NOT_A_REPLICA),
+        Ok(EndOutcome::NotReady) => refusal(FORTUNA_STATUS_CONFLICT, CORE_NOT_EMPTY),
+        Ok(EndOutcome::OutboxNotEmpty) => refusal(FORTUNA_STATUS_CONFLICT, OUTBOX_NOT_EMPTY),
         Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     }
 }

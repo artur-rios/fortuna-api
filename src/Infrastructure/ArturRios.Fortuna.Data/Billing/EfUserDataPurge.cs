@@ -1,5 +1,6 @@
 using System.Data;
 using ArturRios.Fortuna.Data.Configuration;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Users;
 using ArturRios.Fortuna.Domain.Auditing;
 using ArturRios.Fortuna.Domain.Billing;
@@ -112,6 +113,9 @@ public sealed class EfUserDataPurge(
             // FR-SY-22: the account stays, so its local copies are told every record is gone.
             await UserRecordsDeletion.DeleteRecordsAsync(context, records, SyncJournalMode.Tombstones, cancellationToken);
             objectKeys = records.ObjectKeys;
+
+            // The receipts' response bodies hold personal data, so they go with it; the tombstones stay.
+            await SyncJournal.ForgetReplaysAsync(context, userId, cancellationToken);
 
             context.AuditEntries.Add(new AuditEntry(
                 subjectReference,

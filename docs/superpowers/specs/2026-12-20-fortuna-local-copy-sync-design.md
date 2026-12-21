@@ -150,7 +150,7 @@ The server copy stays the real one.
   and the server's reason. **Redo** sends it straight to the server, online only, against the server's current data:
   a new replay id, the same body and assigned-ids map, the current version as base. It doesn't go back through the
   core, whose data was already reverted. On success the conflict leaves the list, and the records it touched arrive
-  through the next feed pull, which waits for an empty outbox (§3.6); nothing is applied directly. A
+  through the next feed pull, which waits for an empty outbox (§3.6); nothing is applied directly. (Note, 2026-12-21, follow-up A53: a Redo the server accepts is now settled into the core by `conflict_settle`, which rewrites the superseded ids and applies the records the app read at their versions, superseding "nothing is applied directly".) A
   second refusal keeps it in the list with the new reason. **Discard** removes it. Nothing leaves the list any other
   way. Conflicts are listed oldest first, because a later one may depend on an earlier one (a transaction in an
   account whose creation was refused), so a dependent change is redone after the one it depends on.

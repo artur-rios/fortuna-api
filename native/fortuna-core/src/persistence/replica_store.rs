@@ -489,6 +489,15 @@ impl NativeStore {
             let to_refresh = statement
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            // AUTOINCREMENT keeps the highest sequence ever assigned, however many entries left.
+            let outbox_tail = connection
+                .query_row(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'native_replica_outbox'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(0);
             Ok(Some(json!({
                 "serverAddress": address,
                 "subject": subject,
@@ -497,6 +506,7 @@ impl NativeStore {
                 "conflicts": conflicts,
                 "missingAttachments": missing,
                 "toRefresh": to_refresh,
+                "outboxTail": outbox_tail,
             })))
         })
     }
@@ -1686,6 +1696,80 @@ fn remove_record(
     purge_row(connection, user, None, id, applied).map_err(|_| StoreError)
 }
 
+/// The owner of the copy, from its marker.
+fn replica_user(connection: &Connection) -> Result<String, StoreError> {
+    connection
+        .query_row(
+            "SELECT user_id FROM native_replica WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError)
+}
+
+/// What a write the server accepted brings into the copy of `user`, in `connection`'s
+/// transaction, before anything else of its settlement: (1) each of `superseded`'s device ids
+/// is rewritten to the server's in every record, every entry and conflict but `skipped` (the
+/// one being settled) and every statement to recompute, and its record removed when the
+/// server's is stored or carried by `records`, else re-keyed; (2) `records` are applied
+/// verbatim, each at its own version (see [`apply_records_on`]). What step 1 changed is noted
+/// in `applied`, for the caller to derive and recompute. Answers [`ApplyOutcome::Refused`] when
+/// a record is refused, after which the caller must not commit.
+fn bring_in(
+    connection: &Connection,
+    user: &str,
+    skipped: i64,
+    superseded: &BTreeMap<Uuid, Uuid>,
+    records: &[Change],
+    applied: &mut Applied,
+) -> Result<ApplyOutcome, StoreError> {
+    let carried: BTreeSet<String> = records
+        .iter()
+        .filter(|record| record.kind == UPSERT)
+        .filter_map(|record| canonical_uuid(&record.id))
+        .collect();
+    // 1. Superseded: the server's id replaces the device's everywhere.
+    for (device, server) in superseded {
+        if device == server {
+            continue;
+        }
+        let (from, to) = (device.to_string(), server.to_string());
+        rewrite_records(connection, user, &from, &to)?;
+        for table in ENTRY_TABLES {
+            rewrite_entries(connection, table, skipped, &from, &to)?;
+        }
+        connection
+            .execute(
+                "UPDATE OR IGNORE native_replica_dirty_statement SET statement_id = ?2
+                 WHERE statement_id = ?1",
+                params![from, to],
+            )
+            .and_then(|_| {
+                connection.execute(
+                    "DELETE FROM native_replica_dirty_statement WHERE statement_id = ?1",
+                    [&from],
+                )
+            })
+            .map_err(|_| StoreError)?;
+        // A superseded device id must not stay in the ids still to refresh.
+        connection
+            .execute(
+                "UPDATE OR IGNORE native_replica_refresh SET record_id = ?2 WHERE record_id = ?1",
+                params![from, to],
+            )
+            .and_then(|_| {
+                connection.execute(
+                    "DELETE FROM native_replica_refresh WHERE record_id = ?1",
+                    [&from],
+                )
+            })
+            .map_err(|_| StoreError)?;
+        supersede_record(connection, user, &from, &to, carried.contains(&to), applied)?;
+    }
+    // 2. Records: the bodies the app read from the server, verbatim, each at its own version.
+    apply_records_on(connection, user, records)
+}
+
 /// See [`NativeStore::settle_entry`]: the settlement of the entry `sequence`, in `connection`'s
 /// transaction, which the caller commits only when it answers [`SettleOutcome::Settled`].
 fn settle_on(
@@ -1693,13 +1777,7 @@ fn settle_on(
     sequence: i64,
     settlement: &Settlement,
 ) -> Result<SettleOutcome, StoreError> {
-    let user: String = connection
-        .query_row(
-            "SELECT user_id FROM native_replica WHERE singleton = 1",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|_| StoreError)?;
+    let user = replica_user(connection)?;
     let Some((assigned, target)) = connection
         .query_row(
             "SELECT assigned_ids_json, target_id FROM native_replica_outbox WHERE sequence = ?1",
@@ -1721,48 +1799,15 @@ fn settle_on(
         .iter()
         .filter_map(|record| canonical_uuid(&record.id))
         .collect();
-    let carried: BTreeSet<String> = settlement
-        .records
-        .iter()
-        .filter(|record| record.kind == UPSERT)
-        .filter_map(|record| canonical_uuid(&record.id))
-        .collect();
     let mut applied = Applied::default();
-    // 1. Superseded: the server's id replaces the device's everywhere.
-    for (device, server) in &settlement.superseded {
-        if device == server {
-            continue;
-        }
-        let (from, to) = (device.to_string(), server.to_string());
-        rewrite_records(connection, &user, &from, &to)?;
-        for table in ENTRY_TABLES {
-            rewrite_entries(connection, table, sequence, &from, &to)?;
-        }
-        connection
-            .execute(
-                "UPDATE OR IGNORE native_replica_dirty_statement SET statement_id = ?2
-                 WHERE statement_id = ?1",
-                params![from, to],
-            )
-            .and_then(|_| {
-                connection.execute(
-                    "DELETE FROM native_replica_dirty_statement WHERE statement_id = ?1",
-                    [&from],
-                )
-            })
-            .map_err(|_| StoreError)?;
-        supersede_record(
-            connection,
-            &user,
-            &from,
-            &to,
-            carried.contains(&to),
-            &mut applied,
-        )?;
-    }
-    // 2. Records: the observed ids' bodies, verbatim, each at its own version.
-    if let ApplyOutcome::Refused(reason) = apply_records_on(connection, &user, &settlement.records)?
-    {
+    if let ApplyOutcome::Refused(reason) = bring_in(
+        connection,
+        &user,
+        sequence,
+        &settlement.superseded,
+        &settlement.records,
+        &mut applied,
+    )? {
         return Ok(SettleOutcome::Refused(reason));
     }
     // 3. Versions, only of the records whose server body this device holds by construction:
@@ -1845,21 +1890,39 @@ impl NativeStore {
     }
 }
 
+/// What ending or forgetting a copy did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EndOutcome {
+    /// The copy ended; its owner.
+    Ended(Uuid),
+    /// The core holds no ready copy of the user: no marker, another user's, or (for
+    /// [`NativeStore::forget_replica`]) no marker at all.
+    NotReplica,
+    /// The marker is not ready: the start's import is pending or running.
+    NotReady,
+    /// The outbox holds entries and they were not to be discarded: nothing changed.
+    OutboxNotEmpty,
+}
+
 impl NativeStore {
-    /// Ends `user_id`'s ready copy, in one transaction, and answers its owner; `None` when the
-    /// core holds no ready copy of that user (no marker, another user's, or a start whose import
-    /// is still pending or running, which only its own job ends). The outbox, the conflicts, the statements to recompute, the ids to
-    /// refresh and the marker, with the device key's hash, are removed. `keep: false` then erases
-    /// the owner as `POST /api/me/erasure` does (see [`super::erase_owner_on`]): its records,
-    /// jobs and profile go, the audit trail stays with erasure's own row. `keep: true` only
+    /// Ends `user_id`'s ready copy, in one transaction, and answers its owner;
+    /// [`EndOutcome::NotReplica`] when the core holds no ready copy of that user (no marker,
+    /// another user's, or a start whose import is still pending or running, which only its own
+    /// job ends). The outbox, the conflicts, the statements to recompute, the ids to refresh
+    /// and the marker, with the device key's hash, are removed. `keep: false` then erases the
+    /// owner as `POST /api/me/erasure` does (see [`super::erase_owner_on`]): its records,
+    /// jobs and profile go, the audit trail stays with erasure's own row; with entries still in
+    /// the outbox and `discard_pending` false it changes nothing and answers
+    /// [`EndOutcome::OutboxNotEmpty`] (conflicts don't count). `keep: true` only
     /// forgets the records' versions, which were the server's: the records, the profile, its
     /// jobs and the audit trail stay as they are, for the local account created next.
     pub(crate) fn end_replica(
         &self,
         user_id: Uuid,
         keep: bool,
+        discard_pending: bool,
         timestamp: &str,
-    ) -> Result<Option<Uuid>, StoreError> {
+    ) -> Result<EndOutcome, StoreError> {
         let mut connection = self.open()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1873,27 +1936,81 @@ impl NativeStore {
             )
             .map_err(|_| StoreError)?;
         if !ready {
-            return Ok(None);
+            return Ok(EndOutcome::NotReplica);
         }
-        for sql in [
-            "DELETE FROM native_replica_outbox",
-            "DELETE FROM native_replica_conflict",
-            "DELETE FROM native_replica_dirty_statement",
-            "DELETE FROM native_replica_refresh",
-            "DELETE FROM native_replica",
-        ] {
-            transaction.execute(sql, []).map_err(|_| StoreError)?;
+        if !keep && !discard_pending && outbox_pending(&transaction)? {
+            return Ok(EndOutcome::OutboxNotEmpty);
         }
-        if keep {
-            transaction
-                .execute("UPDATE native_offline_record SET sync_version = NULL", [])
-                .map_err(|_| StoreError)?;
-        } else if super::erase_owner_on(&transaction, user_id, timestamp)?.is_none() {
-            return Err(StoreError);
-        }
+        end_on(&transaction, user_id, keep, timestamp)?;
         transaction.commit().map_err(|_| StoreError)?;
-        Ok(Some(user_id))
+        Ok(EndOutcome::Ended(user_id))
     }
+
+    /// Erases the copy this core holds, whatever its device key: the marker's owner, as
+    /// `end_replica(owner, false, true, ..)` does, with the audit row of the erasure. With no
+    /// marker: [`EndOutcome::NotReplica`], and nothing is touched (a plain local account
+    /// stays); with a marker that is not ready: [`EndOutcome::NotReady`].
+    pub(crate) fn forget_replica(&self, timestamp: &str) -> Result<EndOutcome, StoreError> {
+        let mut connection = self.open()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| StoreError)?;
+        let marker: Option<(String, bool)> = transaction
+            .query_row(
+                "SELECT user_id, ready FROM native_replica WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| StoreError)?;
+        let Some((user, ready)) = marker else {
+            return Ok(EndOutcome::NotReplica);
+        };
+        if !ready {
+            return Ok(EndOutcome::NotReady);
+        }
+        let user_id = Uuid::parse_str(&user).map_err(|_| StoreError)?;
+        end_on(&transaction, user_id, false, timestamp)?;
+        transaction.commit().map_err(|_| StoreError)?;
+        Ok(EndOutcome::Ended(user_id))
+    }
+}
+
+/// Whether the copy's outbox holds an entry.
+fn outbox_pending(connection: &Connection) -> Result<bool, StoreError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_replica_outbox)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError)
+}
+
+/// The erasure `end_replica` and `forget_replica` share, in their transaction.
+fn end_on(
+    transaction: &rusqlite::Transaction<'_>,
+    user_id: Uuid,
+    keep: bool,
+    timestamp: &str,
+) -> Result<(), StoreError> {
+    for sql in [
+        "DELETE FROM native_replica_outbox",
+        "DELETE FROM native_replica_conflict",
+        "DELETE FROM native_replica_dirty_statement",
+        "DELETE FROM native_replica_refresh",
+        "DELETE FROM native_replica",
+    ] {
+        transaction.execute(sql, []).map_err(|_| StoreError)?;
+    }
+    if keep {
+        transaction
+            .execute("UPDATE native_offline_record SET sync_version = NULL", [])
+            .map_err(|_| StoreError)?;
+    } else if super::erase_owner_on(transaction, user_id, timestamp)?.is_none() {
+        return Err(StoreError);
+    }
+    Ok(())
 }
 
 /// See [`NativeStore::discard_replica_start`]: the rows a start, and a restore that did not

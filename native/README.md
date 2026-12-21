@@ -156,9 +156,11 @@ are synchronized.
 | `fortuna_replica_conflicts` | `{"token":"..."}` | `200` `{conflicts}` |
 | `fortuna_replica_discard` | `{"token":"...","route":{"id":"uuid"}}` | `204` |
 | `fortuna_replica_conflict_refused` | `{"token":"...","route":{"id":"uuid"},"body":{"status":409,"code":"...","message":"..."}}` | `204` |
+| `fortuna_replica_conflict_settle` | `{"token":"...","route":{"id":"uuid"},"body":{"superseded":{},"records":[]}}` | `204` |
 | `fortuna_replica_attachments_missing` | `{"token":"...","query":{"limit":100}}` | `200` `{ids}` |
 | `fortuna_replica_attachment_content` | `{"token":"...","route":{"id":"uuid"},"body":{"content":"<base64>"}}` | `204` |
-| `fortuna_replica_end` | `{"token":"...","body":{"keep":true}}` | `200` |
+| `fortuna_replica_end` | `{"token":"...","body":{"keep":true}}` (`keep:false` also takes `"discardPending":true`) | `200` |
+| `fortuna_replica_forget` | `{}` (no token) | `200` |
 
 The `fortuna_replica_*` exports are core-only (see Local copies): they are not in `fortuna_capabilities`.
 
@@ -542,7 +544,12 @@ not generated, and described in full in the header's doc comments. Core schema v
 - **Conflicts.** `fortuna_replica_refuse` moves the refused entry and every later entry that names or touched its
   records to the conflicts (a dependant: code `depends-on-refused-change`) and answers the ids to read again, kept in
   the state's `toRefresh`. `fortuna_replica_conflicts` lists them, `fortuna_replica_discard` removes one and
-  `fortuna_replica_conflict_refused` records a Redo the server refused again.
+  `fortuna_replica_conflict_refused` records a Redo the server refused again. `fortuna_replica_conflict_settle`
+  brings a Redo the server accepted into the copy, in one transaction: the superseded device ids are rewritten as
+  settle's step 1 does, `records` are applied verbatim at their own versions (no outbox guard; they leave
+  `toRefresh`) and the conflict is removed. It substitutes no base version, so an edit queued against the old body
+  is still refused (`412`). Any key but `superseded` and `records` answers `400`, an unknown conflict `404`, as
+  `fortuna_replica_discard` does.
 - **Attachments.** `GET /api/attachments/{id}` answers `404 attachment-not-downloaded` while the file isn't on the
   device; `fortuna_replica_attachments_missing` lists those and `fortuna_replica_attachment_content` stores one.
 - **Server-only routes.** In a copy these answer `409 replica-server-only` without work: `/api/imports/*`,
@@ -552,7 +559,12 @@ not generated, and described in full in the header's doc comments. Core schema v
 - **Ending.** `fortuna_replica_end` removes the outbox, the conflicts and the marker. `keep: false` then erases the
   owner as `POST /api/me/erasure` does (the audit trail and erasure's `EraseUserCommand` row stay); `keep: true`
   leaves the records, now unversioned, and a local account created afterwards owns them. `409 core-not-empty`
-  while the start's import still runs.
+  while the start's import still runs. `keep: false` with entries in the outbox answers `409 outbox-not-empty` and
+  changes nothing unless `discardPending` is true (conflicts don't count); a `discardPending` that is present and
+  not a boolean answers `400`. `fortuna_replica_forget` erases the copy
+  as `keep: false, discardPending: true` does, without a token (for a lost device key): it takes the owner from the
+  marker; `400` when the request is not JSON, `409 not-a-replica` with no marker (a local account stays),
+  `409 core-not-empty` while the start's import still runs.
 
 ## Persistence boundary
 
