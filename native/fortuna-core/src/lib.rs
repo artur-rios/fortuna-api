@@ -18443,6 +18443,403 @@ mod tests {
                     end(path);
                 }
             }
+
+            // A copy's whole life: offline writes, settled, refused, refreshed, caught up and
+            // ended (final review M-5).
+
+            mod lifecycle {
+                use std::collections::BTreeMap;
+
+                use super::*;
+
+                /// The fixture's counterparty `Corner Market`.
+                const STORED_COUNTERPARTY: &str = "00000004-0000-4000-8000-000000000001";
+                const MASTERCARD: &str = "00000006-0000-4000-8000-000000000002";
+                /// The fixture's open statement of its `Mastercard` (cycle 2026-08-06 to
+                /// 2026-09-05).
+                const OPEN_STATEMENT: &str = "00000007-0000-4000-8000-000000000002";
+                const HOUSING: &str = "00000002-0000-4000-8000-000000000001";
+                const GROCERIES: &str = "00000002-0000-4000-8000-000000000002";
+                const SALARY: &str = "00000002-0000-4000-8000-000000000003";
+                /// The fixture's live transactions in `Groceries`, which a reassignment moves.
+                const MOVED: [&str; 8] = [
+                    "00000011-0000-4000-8000-000000000001",
+                    "00000011-0000-4000-8000-000000000005",
+                    "00000011-0000-4000-8000-000000000010",
+                    "00000011-0000-4000-8000-000000000011",
+                    "00000011-0000-4000-8000-000000000012",
+                    "00000011-0000-4000-8000-000000000013",
+                    "00000011-0000-4000-8000-000000000014",
+                    "00000011-0000-4000-8000-000000000015",
+                ];
+                const SERVER_TIME: &str = "2026-12-20T10:00:00+00:00";
+                /// The closing date of the `Mastercard` cycle after the open statement's next.
+                const NEXT_CLOSING: &str = "2026-11-05";
+
+                fn settle_entry(token: &str, entry: &Value, settlement: Value) {
+                    assert_applied(&call(
+                        fortuna_replica_settle,
+                        &json!({"token": token, "route": {"sequence": entry["sequence"]},
+                            "body": settlement})
+                        .to_string(),
+                    ));
+                }
+
+                /// The server's state, as the copy should end: each record changed since the
+                /// copy started, in the archive's format, by id, with its part and version.
+                struct Server {
+                    records: BTreeMap<String, (&'static str, Value, i64)>,
+                }
+
+                impl Server {
+                    fn put(&mut self, part: &'static str, record: Value, version: i64) {
+                        let id = record["publicId"].as_str().unwrap().to_owned();
+                        self.records.insert(id, (part, record, version));
+                    }
+
+                    fn change(&self, id: &str) -> Value {
+                        let (part, record, version) = &self.records[id];
+                        upsert(part, record.clone(), *version)
+                    }
+
+                    /// The feed since the copy's cursor, in sequence order.
+                    fn feed(&self) -> Vec<Value> {
+                        let mut changes: Vec<Value> =
+                            self.records.keys().map(|id| self.change(id)).collect();
+                        changes.sort_by_key(|change| change["sequence"].as_i64().unwrap());
+                        changes
+                    }
+
+                    /// The account's personal-data archive: the fixture with these records.
+                    fn archive(&self) -> Vec<u8> {
+                        let mut files = entries(&archive_with_cursor("c-1", 77));
+                        let mut manifest = json_of(&files, "manifest.json");
+                        for (part, record, _) in self.records.values() {
+                            let name = format!("data/{part}.json");
+                            let mut document = json_of(&files, &name);
+                            let list = document["records"].as_array_mut().unwrap();
+                            match list
+                                .iter_mut()
+                                .find(|stored| stored["publicId"] == record["publicId"])
+                            {
+                                Some(stored) => *stored = record.clone(),
+                                None => {
+                                    list.push(record.clone());
+                                    let counted = manifest["parts"]
+                                        .as_array_mut()
+                                        .unwrap()
+                                        .iter_mut()
+                                        .find(|counted| counted["name"] == *part)
+                                        .unwrap();
+                                    counted["count"] =
+                                        json!(counted["count"].as_i64().unwrap() + 1);
+                                }
+                            }
+                            files.insert(name, serde_json::to_vec_pretty(&document).unwrap());
+                        }
+                        files.insert(
+                            "manifest.json".to_owned(),
+                            serde_json::to_vec_pretty(&manifest).unwrap(),
+                        );
+                        zip_of(&files)
+                    }
+                }
+
+                /// Every stored record's body, kept-aside fields, deleted state and times, by
+                /// id: the copy's, or what restoring `archive` writes.
+                type Records = BTreeMap<String, (Value, Option<Value>, bool, String, String)>;
+
+                fn stored_records(path: &Path) -> Records {
+                    rows_where(path, "1 = 1", None)
+                        .into_iter()
+                        .map(|row| {
+                            (
+                                row.body["id"].as_str().unwrap().to_owned(),
+                                (
+                                    row.body,
+                                    row.extra,
+                                    row.deleted,
+                                    row.created_at,
+                                    row.updated_at,
+                                ),
+                            )
+                        })
+                        .collect()
+                }
+
+                fn restored_records(archive: &[u8]) -> Records {
+                    let plan =
+                        archive_import::read(archive, &ReadLimits::DEFAULT, ReadMode::Replica)
+                            .unwrap();
+                    plan.records
+                        .iter()
+                        .filter(|record| !NOT_RECORDS.contains(&record.resource.as_str()))
+                        .map(|record| {
+                            let body = &record.body;
+                            (
+                                body["id"].as_str().unwrap().to_owned(),
+                                (
+                                    serde_json::from_str(&record.stored_body().unwrap()).unwrap(),
+                                    record.extra.clone(),
+                                    body["isDeleted"].as_bool().unwrap(),
+                                    body["createdAt"].as_str().unwrap().to_owned(),
+                                    body["updatedAt"].as_str().unwrap().to_owned(),
+                                ),
+                            )
+                        })
+                        .collect()
+                }
+
+                #[test]
+                fn given_offline_writes_when_settled_refused_refreshed_and_caught_up_then_the_copy_is_the_servers_and_ends_kept()
+                 {
+                    let _guard = test_guard();
+                    stop();
+                    let path = temp_database();
+                    let copy = start_copy(&path);
+                    let token = copy.token.clone();
+
+                    // 1. Offline: a counterparty, a card charge into a statement the copy
+                    // holds, one that opens the next cycle's statement, a reassignment, then an
+                    // edit of a transaction the reassignment moved.
+                    let device_counterparty = created_id(&write_as(
+                        fortuna_api_counterparties_post,
+                        &token,
+                        json!({}),
+                        json!({"name": "Corner Shop"}),
+                    ));
+                    let purchase = charge(&token, MASTERCARD, HOUSING, 1, "80", "2026-08-20");
+                    assert_eq!(
+                        json!(OPEN_STATEMENT),
+                        transaction_of(&token, &purchase)["statementId"]
+                    );
+                    let later = charge(&token, MASTERCARD, HOUSING, 1, "30", "2026-10-20");
+                    let entry = entries_of(&token).pop().unwrap();
+                    let opened = entry["assignedIds"]
+                        [format!("statement:{MASTERCARD}:{NEXT_CLOSING}")]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{entry}"))
+                    .to_owned();
+                    assert_eq!(json!(opened), transaction_of(&token, &later)["statementId"]);
+                    let moved = call(
+                        fortuna_api_categories_by_id_reassign_post,
+                        &json!({"token": token, "route": {"id": GROCERIES},
+                            "body": {"targetCategoryId": SALARY}})
+                        .to_string(),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, moved.status, "{}", moved.body);
+                    assert_eq!(
+                        MOVED.len() as i64,
+                        body_of(&moved)["data"]["reassignedCount"]
+                    );
+                    let edited = write_as(
+                        fortuna_api_transactions_by_id_put,
+                        &token,
+                        json!({"id": MOVED[0]}),
+                        json!({"direction": 1, "amount": "43", "occurredOn": "2026-07-28",
+                            "categoryId": SALARY, "description": "Weekly market, edited"}),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, edited.status, "{}", edited.body);
+                    let entries = entries_of(&token);
+                    assert_eq!(5, entries.len(), "{entries:?}");
+                    assert_eq!(START_SEQUENCE, entries[4]["ifMatch"]);
+
+                    // What the server holds after the first four writes: another device
+                    // made `Corner Shop` first, and charged the card in the next cycle first,
+                    // so the device's counterparty and statement are superseded by the
+                    // server's.
+                    let server_counterparty = Uuid::new_v4().to_string();
+                    let mut server = Server {
+                        records: BTreeMap::new(),
+                    };
+                    let mut counterparty = record_of("counterparties", STORED_COUNTERPARTY);
+                    counterparty["publicId"] = json!(server_counterparty);
+                    counterparty["name"] = json!("Corner Shop");
+                    counterparty["normalizedName"] = json!("CORNER SHOP");
+                    counterparty["createdAt"] = json!(SERVER_TIME);
+                    counterparty["updatedAt"] = json!(SERVER_TIME);
+                    server.put("counterparties", counterparty, 201);
+                    let mut charged = record_of("transactions", MOVED[5]);
+                    for (field, value) in [
+                        ("publicId", json!(purchase)),
+                        ("amount", json!("80.0")),
+                        ("occurredOn", json!("2026-08-20")),
+                        ("categoryId", json!(HOUSING)),
+                        ("statementId", json!(OPEN_STATEMENT)),
+                        ("description", Value::Null),
+                        ("installmentNumber", Value::Null),
+                        ("installmentPlanId", Value::Null),
+                        ("createdAt", json!(SERVER_TIME)),
+                        ("updatedAt", json!(SERVER_TIME)),
+                    ] {
+                        charged[field] = value;
+                    }
+                    server.put("transactions", charged, 202);
+                    let mut statement = record_of("credit-card-statements", OPEN_STATEMENT);
+                    statement["purchaseTotal"] = json!("80.0");
+                    statement["amountDue"] = json!("80.0");
+                    statement["updatedAt"] = json!(SERVER_TIME);
+                    server.put("credit-card-statements", statement, 203);
+                    let server_statement = Uuid::new_v4().to_string();
+                    let mut statement = record_of("credit-card-statements", OPEN_STATEMENT);
+                    for (field, value) in [
+                        ("publicId", json!(server_statement)),
+                        ("periodStart", json!("2026-10-06")),
+                        ("periodEnd", json!(NEXT_CLOSING)),
+                        ("closingDate", json!(NEXT_CLOSING)),
+                        ("dueDate", json!("2026-11-15")),
+                        ("purchaseTotal", json!("45.0")),
+                        ("amountDue", json!("45.0")),
+                        ("createdAt", json!(SERVER_TIME)),
+                        ("updatedAt", json!(SERVER_TIME)),
+                    ] {
+                        statement[field] = value;
+                    }
+                    server.put("credit-card-statements", statement, 205);
+                    let mut charged = server.records[&purchase].1.clone();
+                    for (field, value) in [
+                        ("publicId", json!(later)),
+                        ("amount", json!("30.0")),
+                        ("occurredOn", json!("2026-10-20")),
+                        ("statementId", json!(server_statement)),
+                    ] {
+                        charged[field] = value;
+                    }
+                    server.put("transactions", charged, 206);
+                    for (index, id) in MOVED.iter().enumerate() {
+                        let mut transaction = record_of("transactions", id);
+                        transaction["categoryId"] = json!(SALARY);
+                        transaction["updatedAt"] = json!(SERVER_TIME);
+                        server.put("transactions", transaction, 210 + index as i64);
+                    }
+                    let moved_versions: serde_json::Map<String, Value> = MOVED
+                        .iter()
+                        .map(|id| ((*id).to_owned(), json!(server.records[*id].2)))
+                        .collect();
+
+                    // 2. The first four settle, with the bodies of every versioned record
+                    // but the target's and the ones each write created (R38).
+                    settle_entry(
+                        &token,
+                        &entries[0],
+                        json!({"versions": {server_counterparty.clone(): 201},
+                            "superseded": {device_counterparty.clone(): server_counterparty},
+                            "records": [server.change(&server_counterparty)]}),
+                    );
+                    settle_entry(
+                        &token,
+                        &entries[1],
+                        json!({"versions": {purchase.clone(): 202, OPEN_STATEMENT: 203},
+                            "records": [server.change(OPEN_STATEMENT)]}),
+                    );
+                    settle_entry(
+                        &token,
+                        &entries[2],
+                        json!({"versions": {later.clone(): 206, server_statement.clone(): 205},
+                            "superseded": {opened.clone(): server_statement.clone()},
+                            "records": [server.change(&server_statement)]}),
+                    );
+                    assert_eq!(None, row(&path, &opened));
+                    assert_eq!(
+                        json!(server_statement),
+                        transaction_of(&token, &later)["statementId"]
+                    );
+                    settle_entry(
+                        &token,
+                        &entries[3],
+                        json!({"versions": moved_versions,
+                            "records": MOVED.iter().map(|id| server.change(id))
+                                .collect::<Vec<_>>()}),
+                    );
+                    assert_eq!(None, row(&path, &device_counterparty));
+                    assert_eq!(Some(202), row(&path, &purchase).unwrap().version);
+                    let pending = entries_of(&token);
+                    assert_eq!(1, pending.len(), "{pending:?}");
+                    // The edit was made against the device's body: its base stays.
+                    assert_eq!(START_SEQUENCE, pending[0]["ifMatch"]);
+
+                    // 3. The server refuses the edit: its record moved since.
+                    let refused = call(
+                        fortuna_replica_refuse,
+                        &json!({"token": token, "route": {"sequence": pending[0]["sequence"]},
+                            "body": {"status": 412, "code": "changed-since",
+                                "message": "The record changed since."}})
+                        .to_string(),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, refused.status, "{}", refused.body);
+                    let summary = body_of(&state(&token))["data"].clone();
+                    let to_refresh: Vec<String> = summary["toRefresh"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|id| id.as_str().unwrap().to_owned())
+                        .collect();
+                    assert_eq!(vec![MOVED[0].to_owned()], to_refresh);
+
+                    // 4. The refused entry's records, read by id and applied.
+                    assert_applied(&apply_records(
+                        &token,
+                        to_refresh.iter().map(|id| server.change(id)).collect(),
+                    ));
+
+                    // 5. The catch-up: one page, the last.
+                    assert_applied(&apply(&token, page(server.feed(), "c-2", false)));
+
+                    let summary = body_of(&state(&token))["data"].clone();
+                    assert_eq!(0, summary["pending"], "{summary}");
+                    assert_eq!(json!([]), summary["toRefresh"], "{summary}");
+                    assert_eq!("c-2", summary["cursor"], "{summary}");
+                    assert_eq!(
+                        0,
+                        rows(&path, "SELECT COUNT(*) FROM native_replica_dirty_statement")
+                    );
+                    let conflicts = call(
+                        fortuna_replica_conflicts,
+                        &json!({"token": token}).to_string(),
+                    );
+                    let conflicts = body_of(&conflicts)["data"]["conflicts"].clone();
+                    assert_eq!(1, conflicts.as_array().unwrap().len(), "{conflicts}");
+                    assert_eq!(
+                        format!("/api/transactions/{}", MOVED[0]),
+                        conflicts[0]["route"]
+                    );
+                    assert_eq!(412, conflicts[0]["status"]);
+                    assert_eq!("changed-since", conflicts[0]["code"]);
+                    // The copy is the server's account, record for record, each at its
+                    // version.
+                    assert_eq!(restored_records(&server.archive()), stored_records(&path));
+                    for (id, (_, _, version)) in &server.records {
+                        assert_eq!(Some(*version), row(&path, id).unwrap().version, "{id}");
+                    }
+
+                    // 6. Ended, keeping the records for a local account.
+                    let ended = call(
+                        fortuna_replica_end,
+                        &json!({"token": token, "body": {"keep": true}}).to_string(),
+                    );
+                    assert_eq!(FORTUNA_STATUS_OK, ended.status, "{}", ended.body);
+                    for table in [
+                        "native_replica",
+                        "native_replica_outbox",
+                        "native_replica_conflict",
+                        "native_replica_refresh",
+                        "native_replica_dirty_statement",
+                    ] {
+                        assert_eq!(0, rows(&path, &format!("SELECT COUNT(*) FROM {table}")));
+                    }
+                    assert_eq!(restored_records(&server.archive()), stored_records(&path));
+                    assert_eq!(
+                        0,
+                        rows(
+                            &path,
+                            "SELECT COUNT(*) FROM native_offline_record
+                             WHERE sync_version IS NOT NULL"
+                        )
+                    );
+                    stop();
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
 
         // Ending a copy, keeping or erasing its data (Task 10).
