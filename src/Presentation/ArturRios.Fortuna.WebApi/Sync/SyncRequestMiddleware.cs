@@ -87,6 +87,7 @@ public sealed class SyncRequestMiddleware(RequestDelegate next)
                 return;
             }
 
+            // Provisioning runs first, so a missing profile here only follows an erasure: the copy's account is gone.
             if (cursor.AccountId != account)
             {
                 await RefuseAsync(

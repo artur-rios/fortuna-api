@@ -48,12 +48,23 @@ public static class SyncTestHost
     /// </summary>
     public static async Task<string> CopyCursorAsync(HttpClient client)
     {
+        if (Cursors.TryGetValue(client, out var known))
+        {
+            return known;
+        }
+
         using var response = await client.GetAsync("/api/me");
         response.EnsureSuccessStatusCode();
         var root = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
 
-        return SyncCursor.Start(root.GetProperty("data").GetProperty("id").GetGuid()).Encode();
+        var cursor = SyncCursor.Start(root.GetProperty("data").GetProperty("id").GetGuid()).Encode();
+        Cursors.AddOrUpdate(client, cursor);
+
+        return cursor;
     }
+
+    // One read per client: a test's client keeps its account unless the test erases it.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<HttpClient, string> Cursors = new();
 
     public static void Authorize(HttpClient client, Guid subject, HeimdallRoles role) =>
         BillingTestHost.Authorize(client, subject, role);

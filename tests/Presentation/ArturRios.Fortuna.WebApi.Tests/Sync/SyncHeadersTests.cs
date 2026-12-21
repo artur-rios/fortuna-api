@@ -285,6 +285,27 @@ public sealed class SyncHeadersTests : IAsyncLifetime
         Assert.False(response.Headers.Contains(SyncHeaders.Replayed));
     }
 
+    [FunctionalFact]
+    public async Task GivenKeptReceipt_WhenRepeatedWithAnotherAccountsCursor_Then409NotTheReceipt()
+    {
+        await using var factory = Start(syncOn: true);
+        var (client, cursor) = await SignedWithCursorAsync(factory);
+        using var _ = client;
+        var replay = Guid.NewGuid();
+        using var first = Counterparty("Acme");
+        first.Headers.Add(SyncHeaders.ReplayId, replay.ToString("D"));
+        first.Headers.Add(SyncHeaders.CopyCursor, cursor);
+        (await client.SendAsync(first)).EnsureSuccessStatusCode();
+
+        using var again = Counterparty("Acme");
+        again.Headers.Add(SyncHeaders.ReplayId, replay.ToString("D"));
+        again.Headers.Add(SyncHeaders.CopyCursor, SyncCursor.Start(Guid.NewGuid()).Encode());
+        using var response = await client.SendAsync(again);
+
+        await GateSupport.AssertRefusalAsync(response, HttpStatusCode.Conflict, SyncRefusal.CopyAccountErased);
+        Assert.False(response.Headers.Contains(SyncHeaders.Replayed));
+    }
+
     [FunctionalTheory]
     [InlineData(null)]
     [InlineData("nope")]
