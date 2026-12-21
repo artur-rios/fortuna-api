@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Base images are pinned by digest for reproducible builds; Renovate bumps them.
-FROM mcr.microsoft.com/dotnet/sdk:10.0.405@sha256:90e7fd8e883c907d946b623372587fbca8c4f89e10823881f38409610c907fde AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0.405@sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e AS build
 WORKDIR /source
 
 # Every step that restores or builds mounts the same NuGet cache, so locally packages survive layer
@@ -40,7 +40,7 @@ RUN --mount=type=cache,id=nuget,target=/root/.nuget/packages \
     --output /app/fortuna-migrate \
     --force
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.16@sha256:db6fcdd710c211641d62440426fc18c60a374901a3d50a9861efb033d09dfd5c AS final
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16@sha256:48d998547a4ababd526e52f9d11420393ca8671648025978813ec7f46feae8b4 AS final
 WORKDIR /app
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends curl \
