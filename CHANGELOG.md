@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- The Docker image's compose file now hands the container the local copy and billing settings
+  (`FORTUNA_SYNC_ENABLED`, `FORTUNA_SYNC_TOMBSTONE_DAYS`, `FORTUNA_SYNC_RECEIPT_DAYS`, `FORTUNA_PAYMENTS_ENABLED`,
+  `FORTUNA_SUBSCRIPTION_*`, `FORTUNA_HERMES_*` and `FORTUNA_MONETA_*`). In 4.6.0 it left them out, so a deployed
+  instance ran with local copies and payments off whatever its env file said.
+
 ## [4.6.0] - 2026-12-22
 
 ### Added
