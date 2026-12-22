@@ -586,14 +586,20 @@ sets up, in each environment, homologation first:
    production) and copy its `whsec_` secret.
 4. **Make Fortuna a Hermes client** in that environment's Hermes: `HERMES_CLIENTS__<n>__ID=fortuna`, the
    SHA-256 hash of a new key as `HERMES_CLIENTS__<n>__KEYHASHES__0`, `HERMES_CLIENTS__<n>__SENDER=Fortuna
-   <fortuna@mail.techcraftsmen.dev>` in production (homologation's sandbox domain there), and
-   `HERMES_CLIENTS__<n>__RECIPIENTPOLICY=any`; then redeploy hermes-api.
+   <fortuna@mail.techcraftsmen.dev>` in production (homologation's sandbox domain there),
+   `HERMES_CLIENTS__<n>__RECIPIENTPOLICY=any`, and both limits, which Hermes requires of every client:
+   `HERMES_CLIENTS__<n>__LIMITPERMINUTE=30` and `HERMES_CLIENTS__<n>__LIMITPERDAY=1000`. Take the first free
+   `<n>`. Then redeploy hermes-api. Hermes refuses to start when a client's setting is missing, and rolling the
+   deploy back does not help, since it keeps the same settings: fix or remove the client's settings and redeploy.
 5. **Set Fortuna's variables** with `ygg vars set fortuna-api@<env> KEY=value` (`KEY=-` asks for a secret,
    typed hidden): `FORTUNA_PAYMENTS_ENABLED=true`, `FORTUNA_MONETA_BASE_URL`, `FORTUNA_MONETA_API_KEY`,
    `FORTUNA_MONETA_WEBHOOK_SECRET`, `FORTUNA_MONETA_PRICE_IDS=sync:<monthly id>:<yearly id>,sync-open-finance:<monthly id>:<yearly id>`,
    `FORTUNA_MONETA_SUCCESS_URL`, `FORTUNA_MONETA_CANCEL_URL` and `FORTUNA_MONETA_RETURN_URL` (fortuna-ui's
    pages, listed under *Billing return pages* in its Operations & Infrastructure Document),
    `FORTUNA_HERMES_BASE_URL` and `FORTUNA_HERMES_API_KEY` (the key of step 4). Then redeploy fortuna-api.
+   `FORTUNA_MONETA_BASE_URL` is moneta-api's public address (`https://moneta-api.techcraftsmen.net`, with
+   `-hml` in homologation): the billing library accepts only `https`, or `http` on localhost. Hermes has no
+   public address, so `FORTUNA_HERMES_BASE_URL` is its internal one, `http://hermes-api.<environment>:8080`.
 6. **Grant the users already on the instance** Sync + Open Finance with no end (UC-90, BR-54), from the
    administration screen of fortuna-ui, before anyone is told that billing has arrived.
 
