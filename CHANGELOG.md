@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.6.0] - 2026-12-22
+
 ### Added
 
 - Plans and billing through Moneta on a hosted instance, behind `FORTUNA_PAYMENTS_ENABLED` (off by default: nothing
@@ -827,7 +829,8 @@ holders sign in again.
 - A public liveness check that reports the API contract version, an administrator-only detailed health check, and
   Prometheus metrics on a private port.
 
-[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.5.1...HEAD
+[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.6.0...HEAD
+[4.6.0]: https://github.com/artur-rios/fortuna-api/compare/v4.5.1...v4.6.0
 [4.5.1]: https://github.com/artur-rios/fortuna-api/compare/v4.5.0...v4.5.1
 [4.5.0]: https://github.com/artur-rios/fortuna-api/compare/v4.4.1...v4.5.0
 [4.4.1]: https://github.com/artur-rios/fortuna-api/compare/v4.4.0...v4.4.1
