@@ -3206,8 +3206,8 @@ account's changes commit in sequence order (FR-SY-02).
 **Main Flow**
 
 1. The client sends the outbox entry's request — its method, route, query and body — with
-   `Fortuna-Replay-Id`, `Fortuna-Copy-Cursor`, `Fortuna-Assigned-Ids` and, for an update, delete, restore or purge, `If-Match`
-   with the version the device based it on.
+   `Fortuna-Replay-Id`, `Fortuna-Copy-Cursor`, `Fortuna-Assigned-Ids` and, for an update, delete,
+   restore or purge, `If-Match` with the version the device based it on.
 2. Fortuna finds no receipt for the replay identifier in the account.
 3. Fortuna finds the target's current version not greater than `If-Match`.
 4. Fortuna applies the write by its own rules, creating each record under the identifier its role names,

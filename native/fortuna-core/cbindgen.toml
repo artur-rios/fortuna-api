@@ -47,5 +47,6 @@ include = [
   "fortuna_replica_end",
   "fortuna_replica_forget",
   "fortuna_replica_conflict_settle",
+  "fortuna_replica_vacancy",
   "fortuna_string_free",
 ]

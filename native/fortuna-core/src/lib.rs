@@ -813,9 +813,10 @@ pub extern "C" fn fortuna_replica_state(
 /// `{jobId, token}`: the token is the copy's session, which polls the import through
 /// `fortuna_api_me_data_import_by_job_id_get`. Answers 400 listing every invalid field, 400 with
 /// the reason for an archive whose ZIP directory or manifest is refused (one without the
-/// manifest's `syncCursor` and `syncSequence` included), and 409 `core-not-empty` in a core with a
-/// local account, records, a copy, or a row a copy's outbox, conflicts, statements to recompute
-/// or ids to refresh left behind. An archive over the size limit gets 413 and is not decoded.
+/// manifest's `syncCursor` and `syncSequence` included), and 409 `core-not-empty` exactly when
+/// `fortuna_replica_vacancy` would not answer `null`: in a core with a copy, a local account, a
+/// profile, records, or a row a copy's outbox, conflicts, statements to recompute or ids to
+/// refresh left behind. An archive over the size limit gets 413 and is not decoded.
 /// A start whose import fails later is undone, leaving the core as it was (the job is gone: its
 /// poll answers 404). Only the device key's SHA-256 is kept; the request is copied only into
 /// zeroizing memory and is never logged. The response is library-owned and must be released with
@@ -1069,15 +1070,42 @@ pub extern "C" fn fortuna_replica_end(
 /// `fortuna_replica_end` with `{"keep":false,"discardPending":true}` does: the records, the
 /// outbox, the conflicts, the marker and the key's hash, leaving the audit trail and erasure's
 /// single `EraseUserCommand` row. The owner is the marker's, and every session of it ends.
-/// Answers 200 with `data: null`; 409 `not-a-replica` when the core holds no marker (a plain
-/// local account is untouched); 409 `core-not-empty` while the start's import is pending or
-/// running. The response is library-owned and must be released with `fortuna_string_free`.
+/// Answers 200 with `data: null`; 409 `core-not-empty` while the start's import is pending or
+/// running. With no marker and no local account but leftovers (what `fortuna_replica_vacancy`
+/// answers as `leftovers`: data no account here can open), it clears them instead and answers
+/// 200 with `data: null`: every profile is erased as `POST /api/me/erasure` does (the audit
+/// trail and erasure's row stay) and every other row a start counts goes. Answers 409
+/// `not-a-replica`, touching nothing, for kept data (`keptData`, which the local account
+/// created next adopts), a local account, or an empty core. The response is library-owned and
+/// must be released with `fortuna_string_free`.
 #[unsafe(no_mangle)]
 pub extern "C" fn fortuna_replica_forget(
     request_json: *const c_char,
     response_json: *mut *mut c_char,
 ) -> c_int {
     guarded_call(response_json, || replica::forget(request_json))
+}
+
+/// `GET /api/replica/vacancy`, core-only (not in `fortuna_capabilities`): what this core holds
+/// before a start, by the very rule `fortuna_replica_start` refuses a core with.
+///
+/// Request: `{}` (no token; a body that is not JSON answers 400). Answers 200 with
+/// `data: {"holds": null | "replica" | "localAccount" | "keptData" | "leftovers"}`, the first
+/// that applies: `replica` when the core holds a copy (its marker); `localAccount` when it holds
+/// a local account; `keptData` when it holds neither but exactly one profile, with or without
+/// records, and no row of a copy's outbox, conflicts, statements to recompute or ids to refresh
+/// (what `fortuna_replica_end` with `keep: true` leaves, and the local account created next
+/// adopts); `leftovers` when it holds neither but such a row, more than one profile, or records
+/// with no single profile to adopt them, which `fortuna_replica_forget` clears; `null` when it
+/// holds no profile, record or such row, the only answer for which a start is not refused as
+/// `core-not-empty`. Answers 409 `core-not-empty` while a start's import is pending or running.
+/// The response is library-owned and must be released with `fortuna_string_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fortuna_replica_vacancy(
+    request_json: *const c_char,
+    response_json: *mut *mut c_char,
+) -> c_int {
+    guarded_call(response_json, || replica::vacancy(request_json))
 }
 
 /// `POST /api/replica/conflicts/{id}/settle`, core-only (not in `fortuna_capabilities`): brings a
@@ -1746,7 +1774,7 @@ mod tests {
         use super::*;
 
         /// The C exports written by hand in this file; every other export is generated per route.
-        const HAND_WRITTEN_EXPORTS: [&str; 23] = [
+        const HAND_WRITTEN_EXPORTS: [&str; 24] = [
             "fortuna_capabilities",
             "fortuna_initialize",
             "fortuna_shutdown",
@@ -1770,6 +1798,7 @@ mod tests {
             "fortuna_replica_end",
             "fortuna_replica_forget",
             "fortuna_replica_conflict_settle",
+            "fortuna_replica_vacancy",
         ];
 
         /// Asserts that `symbol` reached an export: the answer is the core's own JSON envelope,
@@ -13150,8 +13179,7 @@ mod tests {
             assert_eq!(serde_json::json!([message]), body["errors"]);
         }
 
-        const CORE_NOT_EMPTY_MESSAGE: &str =
-            "A local copy starts only in a core with no local account and no records.";
+        const CORE_NOT_EMPTY_MESSAGE: &str = "A local copy starts only in an empty core.";
 
         #[test]
         fn given_empty_core_when_started_and_polled_then_copy_is_ready_with_the_manifest_cursor() {
@@ -20203,6 +20231,571 @@ mod tests {
                 assert_eq!(1, rows(&path, "SELECT COUNT(*) FROM native_local_account"));
                 stop();
                 let _ = std::fs::remove_file(path);
+            }
+        }
+
+        // What a core holds before a start (`fortuna_replica_vacancy`), by the start's own rule,
+        // and forgetting the rows no account here can open.
+        mod vacancy {
+            use super::*;
+
+            const NOT_A_REPLICA_MESSAGE: &str = "This core does not hold a local copy.";
+
+            /// The tables whose rows a forget of leftovers clears, beside the profiles. Written
+            /// out here on purpose, apart from the store's own list: an independent oracle, so a
+            /// table dropped from the store's rule fails these tests.
+            const LEFTOVER_TABLES: [&str; 5] = [
+                "native_offline_record",
+                "native_replica_outbox",
+                "native_replica_conflict",
+                "native_replica_dirty_statement",
+                "native_replica_refresh",
+            ];
+
+            fn vacancy() -> Response {
+                call(fortuna_replica_vacancy, "{}")
+            }
+
+            fn forget() -> Response {
+                call(fortuna_replica_forget, "{}")
+            }
+
+            fn assert_holds(expected: Value) {
+                let answered = vacancy();
+                assert_eq!(FORTUNA_STATUS_OK, answered.status, "{}", answered.body);
+                let body = body_of(&answered);
+                assert_eq!(true, body["success"], "{}", answered.body);
+                assert_eq!(
+                    serde_json::json!({"holds": expected}),
+                    body["data"],
+                    "{}",
+                    answered.body
+                );
+            }
+
+            fn empty(path: &Path) {
+                assert_eq!(FORTUNA_STATUS_OK, initialize(path, true).status);
+            }
+
+            fn replica(path: &Path) {
+                start_copy(path);
+            }
+
+            fn local_account(path: &Path) {
+                create_local_user(path);
+            }
+
+            /// A profile with no local account and no copy; answers its id.
+            fn insert_profile(path: &Path) -> String {
+                let user = Uuid::new_v4().to_string();
+                Connection::open(path)
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO native_user_profile(public_id, display_name, created_at,
+                             updated_at)
+                         VALUES (?1, 'Owner', 't', 't')",
+                        [&user],
+                    )
+                    .unwrap();
+                user
+            }
+
+            /// A record of `user`, who may have no profile (as a hand-edited database may hold):
+            /// this connection does not enforce foreign keys.
+            fn insert_record(path: &Path, user: &str) {
+                let connection = Connection::open(path).unwrap();
+                connection
+                    .execute_batch("PRAGMA foreign_keys = OFF")
+                    .unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO native_offline_record(public_id, user_id, resource,
+                             body_json, is_deleted, created_at, updated_at)
+                         VALUES (?1, ?2, 'categories', '{}', 0, 't', 't')",
+                        params![Uuid::new_v4().to_string(), user],
+                    )
+                    .unwrap();
+            }
+
+            /// One profile, no records.
+            fn profile_only(path: &Path) {
+                empty(path);
+                insert_profile(path);
+            }
+
+            /// One profile and its record, with no local account and no copy.
+            fn profile_with_records(path: &Path) {
+                empty(path);
+                let user = insert_profile(path);
+                insert_record(path, &user);
+            }
+
+            /// A copy ended keeping its records, and no local account created for them.
+            fn kept_copy(path: &Path) {
+                let copy = start_copy(path);
+                let ended = call(
+                    fortuna_replica_end,
+                    &serde_json::json!({"token": copy.token, "body": {"keep": true}}).to_string(),
+                );
+                assert_eq!(FORTUNA_STATUS_OK, ended.status, "{}", ended.body);
+            }
+
+            /// One of a copy's work rows (`REPLICA_WORK_ROWS[index]`), left with no copy.
+            fn work_row(path: &Path, index: usize) {
+                Connection::open(path)
+                    .unwrap()
+                    .execute(REPLICA_WORK_ROWS[index], [])
+                    .unwrap();
+            }
+
+            fn outbox_row(path: &Path) {
+                empty(path);
+                work_row(path, 0);
+            }
+
+            fn conflict_row(path: &Path) {
+                empty(path);
+                work_row(path, 1);
+            }
+
+            fn statement_to_recompute(path: &Path) {
+                empty(path);
+                work_row(path, 2);
+            }
+
+            fn id_to_refresh(path: &Path) {
+                empty(path);
+                work_row(path, 3);
+            }
+
+            /// Two profiles, each with a record: a local account created next adopts neither.
+            fn two_profiles(path: &Path) {
+                empty(path);
+                for _ in 0..2 {
+                    let user = insert_profile(path);
+                    insert_record(path, &user);
+                }
+            }
+
+            /// A kept copy's data with a row of its outbox left beside it.
+            fn kept_copy_and_work_row(path: &Path) {
+                kept_copy(path);
+                work_row(path, 0);
+            }
+
+            /// A record whose owner has no profile.
+            fn record_without_profile(path: &Path) {
+                empty(path);
+                insert_record(path, &Uuid::new_v4().to_string());
+            }
+
+            /// A start whose import is pending: its marker not ready, its job queued, written
+            /// by hand as the inline import of a single-connection build is done before the
+            /// start answers.
+            fn importing(path: &Path) {
+                empty(path);
+                let user = insert_profile(path);
+                let job = Uuid::new_v4().to_string();
+                let connection = Connection::open(path).unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO native_operation_job(public_id, user_id, kind, status,
+                             progress, request_json, created_at, updated_at)
+                         VALUES (?1, ?2, '/api/me/data-import', 1, 0, '{\"mode\":\"replica\"}',
+                             't', 't')",
+                        params![job, user],
+                    )
+                    .unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO native_replica(singleton, user_id, server_address, subject,
+                             cursor, device_key_hash, import_job_id, ready, started_at)
+                         VALUES (1, ?1, 'https://fortuna.example', 'sub-1', NULL,
+                             zeroblob(32), ?2, 0, 't')",
+                        params![user, job],
+                    )
+                    .unwrap();
+            }
+
+            type Fixture = fn(&Path);
+
+            /// The data a local account created next adopts: kept, never "nothing owns".
+            const KEPT_DATA: [(&str, Fixture); 3] = [
+                ("kept copy", kept_copy),
+                ("profile with records", profile_with_records),
+                ("profile only", profile_only),
+            ];
+
+            /// Every kind of row a start counts that no account here can open.
+            const LEFTOVERS: [(&str, Fixture); 7] = [
+                ("outbox row", outbox_row),
+                ("conflict row", conflict_row),
+                ("statement to recompute", statement_to_recompute),
+                ("id to refresh", id_to_refresh),
+                ("two profiles", two_profiles),
+                ("kept copy and a work row", kept_copy_and_work_row),
+                ("record without profile", record_without_profile),
+            ];
+
+            /// Every state a core can be in before a start.
+            fn states() -> Vec<(&'static str, Fixture)> {
+                let mut states: Vec<(&str, Fixture)> = vec![
+                    ("empty", empty),
+                    ("replica", replica),
+                    ("local account", local_account),
+                    ("importing", importing),
+                ];
+                states.extend(KEPT_DATA);
+                states.extend(LEFTOVERS);
+                states
+            }
+
+            /// Runs `test` in a fresh core set up by `fixture`, and removes it after.
+            fn in_core(fixture: Fixture, test: impl FnOnce(&Path)) {
+                stop();
+                let path = temp_database();
+                fixture(&path);
+                test(&path);
+                stop();
+                let _ = std::fs::remove_file(path);
+            }
+
+            #[test]
+            fn given_empty_core_when_vacancy_then_holds_null() {
+                let _guard = test_guard();
+                in_core(empty, |_| assert_holds(Value::Null));
+            }
+
+            #[test]
+            fn given_replica_when_vacancy_then_holds_replica() {
+                let _guard = test_guard();
+                in_core(replica, |_| assert_holds(Value::from("replica")));
+            }
+
+            #[test]
+            fn given_local_account_when_vacancy_then_holds_local_account() {
+                let _guard = test_guard();
+                in_core(local_account, |_| assert_holds(Value::from("localAccount")));
+            }
+
+            #[test]
+            fn given_kept_copy_without_account_when_vacancy_then_holds_kept_data() {
+                let _guard = test_guard();
+                in_core(kept_copy, |_| assert_holds(Value::from("keptData")));
+            }
+
+            #[test]
+            fn given_profile_with_records_when_vacancy_then_holds_kept_data() {
+                let _guard = test_guard();
+                in_core(profile_with_records, |_| {
+                    assert_holds(Value::from("keptData"));
+                });
+            }
+
+            #[test]
+            fn given_profile_only_when_vacancy_then_holds_kept_data() {
+                let _guard = test_guard();
+                in_core(profile_only, |_| assert_holds(Value::from("keptData")));
+            }
+
+            #[test]
+            fn given_leftover_outbox_row_when_vacancy_then_holds_leftovers() {
+                let _guard = test_guard();
+                in_core(outbox_row, |_| assert_holds(Value::from("leftovers")));
+            }
+
+            #[test]
+            fn given_leftover_conflict_row_when_vacancy_then_holds_leftovers() {
+                let _guard = test_guard();
+                in_core(conflict_row, |_| assert_holds(Value::from("leftovers")));
+            }
+
+            #[test]
+            fn given_leftover_statement_to_recompute_when_vacancy_then_holds_leftovers() {
+                let _guard = test_guard();
+                in_core(statement_to_recompute, |_| {
+                    assert_holds(Value::from("leftovers"));
+                });
+            }
+
+            #[test]
+            fn given_leftover_id_to_refresh_when_vacancy_then_holds_leftovers() {
+                let _guard = test_guard();
+                in_core(id_to_refresh, |_| assert_holds(Value::from("leftovers")));
+            }
+
+            #[test]
+            fn given_more_than_one_profile_when_vacancy_then_holds_leftovers() {
+                let _guard = test_guard();
+                in_core(two_profiles, |_| assert_holds(Value::from("leftovers")));
+            }
+
+            #[test]
+            fn given_profile_and_a_work_row_when_vacancy_then_holds_leftovers() {
+                let _guard = test_guard();
+                in_core(kept_copy_and_work_row, |_| {
+                    assert_holds(Value::from("leftovers"));
+                });
+            }
+
+            #[test]
+            fn given_record_without_profile_when_vacancy_then_holds_leftovers() {
+                let _guard = test_guard();
+                in_core(record_without_profile, |_| {
+                    assert_holds(Value::from("leftovers"));
+                });
+            }
+
+            #[test]
+            fn given_import_running_when_vacancy_then_409_core_not_empty() {
+                let _guard = test_guard();
+                in_core(importing, |_| {
+                    assert_refused(
+                        &vacancy(),
+                        FORTUNA_STATUS_CONFLICT,
+                        "core-not-empty",
+                        CORE_NOT_EMPTY_MESSAGE,
+                    );
+                });
+            }
+
+            #[test]
+            fn given_non_json_when_vacancy_then_400() {
+                let _guard = test_guard();
+                in_core(empty, |_| {
+                    let refused = call(fortuna_replica_vacancy, "not json");
+
+                    assert_eq!(
+                        FORTUNA_STATUS_BAD_REQUEST, refused.status,
+                        "{}",
+                        refused.body
+                    );
+                    assert_eq!(
+                        serde_json::json!([INVALID_JSON]),
+                        body_of(&refused)["errors"]
+                    );
+                });
+            }
+
+            #[test]
+            fn given_uninitialized_core_when_vacancy_then_503() {
+                let _guard = test_guard();
+                stop();
+
+                let refused = vacancy();
+
+                assert_eq!(
+                    FORTUNA_STATUS_NOT_INITIALIZED, refused.status,
+                    "{}",
+                    refused.body
+                );
+            }
+
+            /// Every row the core holds, table by table, as written.
+            fn snapshot(path: &Path) -> Vec<(String, Vec<String>)> {
+                let connection = Connection::open(path).unwrap();
+                let tables: Vec<String> = {
+                    let mut statement = connection
+                        .prepare(
+                            "SELECT name FROM sqlite_master
+                             WHERE type = 'table' AND name LIKE 'native_%' ORDER BY name",
+                        )
+                        .unwrap();
+                    statement
+                        .query_map([], |row| row.get(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap()
+                };
+                tables
+                    .into_iter()
+                    .map(|table| {
+                        let mut statement = connection
+                            .prepare(&format!("SELECT * FROM {table} ORDER BY 1"))
+                            .unwrap();
+                        let columns = statement.column_count();
+                        let rows = statement
+                            .query_map([], |row| {
+                                Ok((0..columns)
+                                    .map(|index| format!("{:?}", row.get_ref(index).unwrap()))
+                                    .collect::<Vec<_>>()
+                                    .join("|"))
+                            })
+                            .unwrap()
+                            .collect::<rusqlite::Result<_>>()
+                            .unwrap();
+                        (table, rows)
+                    })
+                    .collect()
+            }
+
+            #[test]
+            fn given_leftovers_when_forget_then_cleared_and_vacancy_null() {
+                let _guard = test_guard();
+                for (name, fixture) in LEFTOVERS {
+                    in_core(fixture, |path| {
+                        assert_holds(Value::from("leftovers"));
+
+                        let forgotten = forget();
+
+                        assert_eq!(
+                            FORTUNA_STATUS_OK, forgotten.status,
+                            "{name}: {}",
+                            forgotten.body
+                        );
+                        assert_eq!(Value::Null, body_of(&forgotten)["data"], "{name}");
+                        assert_eq!(
+                            serde_json::json!(["The data no account here can open was cleared."]),
+                            body_of(&forgotten)["messages"],
+                            "{name}"
+                        );
+                        assert_holds(Value::Null);
+                        for table in LEFTOVER_TABLES
+                            .into_iter()
+                            .chain(["native_user_profile", "native_operation_job"])
+                        {
+                            assert_eq!(
+                                0,
+                                rows(path, &format!("SELECT COUNT(*) FROM {table}")),
+                                "{name}: {table}"
+                            );
+                        }
+                        let again = start_copy_of(&archive_with_cursor("c-2", 80));
+                        assert_eq!(FORTUNA_STATUS_OK, state(&again.token).status, "{name}");
+                    });
+                }
+            }
+
+            #[test]
+            fn given_kept_copy_and_a_work_row_when_forget_then_the_audit_trail_stays_with_the_erasure_row()
+             {
+                let _guard = test_guard();
+                in_core(kept_copy_and_work_row, |path| {
+                    let audited = rows(path, "SELECT COUNT(*) FROM native_audit_entry");
+                    assert!(audited > 0);
+
+                    assert_eq!(FORTUNA_STATUS_OK, forget().status);
+
+                    assert_eq!(
+                        audited + 1,
+                        rows(path, "SELECT COUNT(*) FROM native_audit_entry")
+                    );
+                    assert_eq!(
+                        1,
+                        rows(
+                            path,
+                            "SELECT COUNT(*) FROM native_audit_entry
+                             WHERE operation = 'EraseUserCommand'"
+                        )
+                    );
+                });
+            }
+
+            #[test]
+            fn given_kept_data_when_forget_then_409_not_a_replica_and_untouched() {
+                let _guard = test_guard();
+                for (name, fixture) in KEPT_DATA {
+                    in_core(fixture, |path| {
+                        let before = snapshot(path);
+
+                        assert_refused(
+                            &forget(),
+                            FORTUNA_STATUS_CONFLICT,
+                            "not-a-replica",
+                            NOT_A_REPLICA_MESSAGE,
+                        );
+
+                        assert_eq!(before, snapshot(path), "{name}");
+                        assert_holds(Value::from("keptData"));
+                    });
+                }
+            }
+
+            #[test]
+            fn given_local_account_when_forget_then_409_not_a_replica_and_untouched() {
+                let _guard = test_guard();
+                in_core(local_account, |path| {
+                    // Rows a start counts beside the account do not make it leftovers.
+                    let connection = Connection::open(path).unwrap();
+                    for sql in REPLICA_WORK_ROWS {
+                        connection.execute(sql, []).unwrap();
+                    }
+                    drop(connection);
+                    let before = snapshot(path);
+
+                    assert_refused(
+                        &forget(),
+                        FORTUNA_STATUS_CONFLICT,
+                        "not-a-replica",
+                        NOT_A_REPLICA_MESSAGE,
+                    );
+
+                    assert_eq!(before, snapshot(path));
+                    assert_holds(Value::from("localAccount"));
+                });
+            }
+
+            #[test]
+            fn given_empty_core_when_forget_then_409_not_a_replica() {
+                let _guard = test_guard();
+                in_core(empty, |path| {
+                    let before = snapshot(path);
+
+                    assert_refused(
+                        &forget(),
+                        FORTUNA_STATUS_CONFLICT,
+                        "not-a-replica",
+                        NOT_A_REPLICA_MESSAGE,
+                    );
+
+                    assert_eq!(before, snapshot(path));
+                    assert_holds(Value::Null);
+                });
+            }
+
+            #[test]
+            fn given_every_state_when_vacancy_and_start_then_holds_null_exactly_when_start_is_not_refused_core_not_empty()
+             {
+                let _guard = test_guard();
+                for (name, fixture) in states() {
+                    in_core(fixture, |_| {
+                        let answered = vacancy();
+                        let vacant = match answered.status {
+                            FORTUNA_STATUS_OK => body_of(&answered)["data"]["holds"].is_null(),
+                            FORTUNA_STATUS_CONFLICT => {
+                                assert_eq!(
+                                    "core-not-empty",
+                                    body_of(&answered)["data"]["code"],
+                                    "{name}"
+                                );
+                                false
+                            }
+                            status => panic!("{name}: {status} {}", answered.body),
+                        };
+
+                        let started = start(&key(), &archive_with_cursor("c-2", 80));
+
+                        let refused_not_empty = started.status == FORTUNA_STATUS_CONFLICT
+                            && body_of(&started)["data"]["code"] == "core-not-empty";
+                        assert_eq!(vacant, !refused_not_empty, "{name}: {}", started.body);
+                        if started.status == FORTUNA_STATUS_ACCEPTED {
+                            let data = body_of(&started)["data"].clone();
+                            poll_until(
+                                data["token"].as_str().unwrap(),
+                                data["jobId"].as_str().unwrap(),
+                                |response| {
+                                    response.status == FORTUNA_STATUS_OK
+                                        && matches!(
+                                            body_of(response)["data"]["status"].as_i64(),
+                                            Some(3 | 4)
+                                        )
+                                },
+                            );
+                        } else {
+                            assert_eq!(FORTUNA_STATUS_CONFLICT, started.status, "{name}");
+                        }
+                    });
+                }
             }
         }
     }

@@ -17,7 +17,7 @@ use crate::personal_archive::{self, PersonalDataSnapshot, StoredRecord};
 mod replica_store;
 
 pub(crate) use replica_store::{
-    ApplyOutcome, ContentOutcome, EndOutcome, ReplicaMarker, ReplicaStart, SettleOutcome,
+    ApplyOutcome, ContentOutcome, EndOutcome, Occupant, ReplicaMarker, ReplicaStart, SettleOutcome,
 };
 
 /// How an archive is restored: into an account that holds no records (`empty`), over the

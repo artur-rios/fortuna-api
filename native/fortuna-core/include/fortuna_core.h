@@ -146,9 +146,10 @@ int fortuna_replica_state(const char *request_json, char **response_json);
  * `{jobId, token}`: the token is the copy's session, which polls the import through
  * `fortuna_api_me_data_import_by_job_id_get`. Answers 400 listing every invalid field, 400 with
  * the reason for an archive whose ZIP directory or manifest is refused (one without the
- * manifest's `syncCursor` and `syncSequence` included), and 409 `core-not-empty` in a core with a
- * local account, records, a copy, or a row a copy's outbox, conflicts, statements to recompute
- * or ids to refresh left behind. An archive over the size limit gets 413 and is not decoded.
+ * manifest's `syncCursor` and `syncSequence` included), and 409 `core-not-empty` exactly when
+ * `fortuna_replica_vacancy` would not answer `null`: in a core with a copy, a local account, a
+ * profile, records, or a row a copy's outbox, conflicts, statements to recompute or ids to
+ * refresh left behind. An archive over the size limit gets 413 and is not decoded.
  * A start whose import fails later is undone, leaving the core as it was (the job is gone: its
  * poll answers 404). Only the device key's SHA-256 is kept; the request is copied only into
  * zeroizing memory and is never logged. The response is library-owned and must be released with
@@ -350,11 +351,34 @@ int fortuna_replica_end(const char *request_json, char **response_json);
  * `fortuna_replica_end` with `{"keep":false,"discardPending":true}` does: the records, the
  * outbox, the conflicts, the marker and the key's hash, leaving the audit trail and erasure's
  * single `EraseUserCommand` row. The owner is the marker's, and every session of it ends.
- * Answers 200 with `data: null`; 409 `not-a-replica` when the core holds no marker (a plain
- * local account is untouched); 409 `core-not-empty` while the start's import is pending or
- * running. The response is library-owned and must be released with `fortuna_string_free`.
+ * Answers 200 with `data: null`; 409 `core-not-empty` while the start's import is pending or
+ * running. With no marker and no local account but leftovers (what `fortuna_replica_vacancy`
+ * answers as `leftovers`: data no account here can open), it clears them instead and answers
+ * 200 with `data: null`: every profile is erased as `POST /api/me/erasure` does (the audit
+ * trail and erasure's row stay) and every other row a start counts goes. Answers 409
+ * `not-a-replica`, touching nothing, for kept data (`keptData`, which the local account
+ * created next adopts), a local account, or an empty core. The response is library-owned and
+ * must be released with `fortuna_string_free`.
  */
 int fortuna_replica_forget(const char *request_json, char **response_json);
+
+/**
+ * `GET /api/replica/vacancy`, core-only (not in `fortuna_capabilities`): what this core holds
+ * before a start, by the very rule `fortuna_replica_start` refuses a core with.
+ *
+ * Request: `{}` (no token; a body that is not JSON answers 400). Answers 200 with
+ * `data: {"holds": null | "replica" | "localAccount" | "keptData" | "leftovers"}`, the first
+ * that applies: `replica` when the core holds a copy (its marker); `localAccount` when it holds
+ * a local account; `keptData` when it holds neither but exactly one profile, with or without
+ * records, and no row of a copy's outbox, conflicts, statements to recompute or ids to refresh
+ * (what `fortuna_replica_end` with `keep: true` leaves, and the local account created next
+ * adopts); `leftovers` when it holds neither but such a row, more than one profile, or records
+ * with no single profile to adopt them, which `fortuna_replica_forget` clears; `null` when it
+ * holds no profile, record or such row, the only answer for which a start is not refused as
+ * `core-not-empty`. Answers 409 `core-not-empty` while a start's import is pending or running.
+ * The response is library-owned and must be released with `fortuna_string_free`.
+ */
+int fortuna_replica_vacancy(const char *request_json, char **response_json);
 
 /**
  * `POST /api/replica/conflicts/{id}/settle`, core-only (not in `fortuna_capabilities`): brings a
