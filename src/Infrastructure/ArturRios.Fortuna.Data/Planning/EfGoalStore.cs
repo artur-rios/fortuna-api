@@ -2,6 +2,7 @@ using ArturRios.Fortuna.Data.Accounts;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Currencies;
 using ArturRios.Fortuna.Data.Investments;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Accounts;
 using ArturRios.Fortuna.Domain.Currencies;
 using ArturRios.Fortuna.Domain.Investments;
@@ -10,25 +11,41 @@ using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Pagination;
 using ArturRios.Fortuna.Shared.Planning;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Planning;
 
-public sealed class EfGoalStore(AppDbContext context)
+public sealed class EfGoalStore(AppDbContext context, ISyncRequestAccessor? syncRequests = null)
     : IGoalStore, IGoalReader, IGoalUpdater, IGoalLifecycleStore, IGoalProgressReader
 {
     public async Task<GoalMutationResult> CreateAsync(
         GoalCreation creation,
         CancellationToken cancellationToken)
     {
+        var user = await context.UserProfiles.SingleAsync(
+            item => item.PublicId == creation.UserId,
+            cancellationToken);
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<Goal>(context, ids, user.Id, cancellationToken) is
+            { } existing)
+        {
+            // A repeat of the create (FR-SY-12): the record as it is, read with what its answer shows.
+            var repeated = await GoalQuery().SingleAsync(item => item.Id == existing.Id, cancellationToken);
+
+            return new GoalMutationResult(
+                await SnapshotAsync(
+                    repeated,
+                    DateOnly.FromDateTime(creation.CreatedAt.UtcDateTime),
+                    cancellationToken),
+                GoalMutationOutcome.Succeeded);
+        }
+
         if (!Goal.IsFutureTargetDate(creation.TargetDate, creation.CreatedAt))
         {
             return Result(GoalMutationOutcome.TargetDateNotFuture);
         }
 
-        var user = await context.UserProfiles.SingleAsync(
-            item => item.PublicId == creation.UserId,
-            cancellationToken);
         var currency = await context.Currencies.SingleOrDefaultAsync(
             item => item.Code == creation.CurrencyCode,
             cancellationToken);
@@ -56,6 +73,7 @@ public sealed class EfGoalStore(AppDbContext context)
             resources.Value.Accounts,
             resources.Value.Investments,
             creation.CreatedAt);
+        AssignedIdentifiers.Apply(goal, ids, SyncRoles.Id);
         context.Goals.Add(goal);
         await context.SaveChangesAsync(cancellationToken);
 

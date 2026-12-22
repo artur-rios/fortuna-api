@@ -1,7 +1,9 @@
+using System.Text.Json.Nodes;
 using System.Threading.RateLimiting;
 using ArturRios.Fortuna.Data.Classification;
 using ArturRios.Fortuna.Shared.Reporting;
 using ArturRios.Fortuna.Shared.Security;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Fortuna.WebApi.Configuration;
 using ArturRios.Fortuna.WebApi.Controllers;
@@ -12,6 +14,7 @@ using ArturRios.Fortuna.WebApi.Requests;
 using ArturRios.Fortuna.WebApi.Security;
 using ArturRios.Fortuna.WebApi.Serialization;
 using ArturRios.Fortuna.WebApi.Services;
+using ArturRios.Fortuna.WebApi.Sync;
 using ArturRios.Jwt;
 using ArturRios.Util.WebApi.Middleware;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
@@ -38,6 +41,7 @@ public static class FortunaWebApiServiceCollectionExtensions
             DataProtectionTransactionDrillDownKeyCodec>();
         services.AddSingleton<UploadLimits>();
         services.AddHttpContextAccessor();
+        services.AddSingleton<ISyncRequestAccessor, HttpContextSyncRequestAccessor>();
         services.AddScoped<IRequestActorAccessor, HttpContextRequestActorAccessor>();
         services.AddScoped<ICurrentProfileResolver, CurrentProfileResolver>();
         services.AddMemoryCache();
@@ -47,6 +51,7 @@ public static class FortunaWebApiServiceCollectionExtensions
             .AddJsonOptions(json => json.JsonSerializerOptions.Converters.Add(new ExactDecimalJsonConverter()))
             .ConfigureApiBehaviorOptions(api =>
                 api.InvalidModelStateResponseFactory = ApiErrorResponses.InvalidModelState);
+        services.AddSyncProtocol();
         services.Configure<ForwardedHeadersOptions>(forwarded =>
             ForwardedHeadersSetup.Configure(forwarded, options));
         // Both are the library's defaults, set explicitly because writing the client IP address to
@@ -74,6 +79,15 @@ public static class FortunaWebApiServiceCollectionExtensions
                         Window = TimeSpan.FromMinutes(1),
                         QueueLimit = 0
                     }));
+            rateLimiting.AddPolicy(BillingWebhookController.RateLimitPolicy, context =>
+                RateLimitPartition.GetFixedWindowLimiter(
+                    RateLimitPartitionKey.For(context.Connection.RemoteIpAddress),
+                    _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = BillingWebhookController.RateLimitPermits,
+                        Window = TimeSpan.FromMinutes(1),
+                        QueueLimit = 0
+                    }));
         });
         services.AddSingleton<JwtHandler>();
         services.AddSingleton(LocalIdentityRule.From(options));
@@ -88,11 +102,20 @@ public static class FortunaWebApiServiceCollectionExtensions
             document.OperationFilter<ResponseMediaTypeFilter>();
             document.OperationFilter<FileResponseOperationFilter>();
             document.OperationFilter<ErrorResponseOperationFilter>();
+            document.OperationFilter<SyncHeadersOperationFilter>();
             document.MapType<decimal>(() => new OpenApiSchema
             {
                 Type = JsonSchemaType.String,
                 Format = "decimal",
                 Pattern = @"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$"
+            });
+            // A synced record (SyncChangeOutput.Record): an object in the personal-data archive's record format for
+            // its resource, whose fields the archive's part schemas describe.
+            document.MapType<JsonObject>(() => new OpenApiSchema
+            {
+                Type = JsonSchemaType.Object,
+                AdditionalProperties = new OpenApiSchema(),
+                Description = "The record in the personal-data archive's record format for its resource."
             });
             document.SwaggerDoc("v1", new()
             {

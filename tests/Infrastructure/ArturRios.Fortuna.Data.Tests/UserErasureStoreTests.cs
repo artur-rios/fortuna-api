@@ -87,6 +87,33 @@ public sealed class UserErasureStoreTests
     }
 
     [FunctionalFact]
+    public async Task GivenPostgreSql_WhenErased_ThenOwnedRecordsAndRecurringJobsAreGone()
+    {
+        // The background-job payload is jsonb there: the erasure once matched it with LIKE, which PostgreSQL refuses.
+        await using var database = await Billing.BillingTestDatabase.CreateAsync(Billing.BillingTestDatabase.PostgreSql);
+        var objects = new RecordingObjectStore();
+        SeedResult seeded;
+        await using (var context = database.CreateContext())
+        {
+            seeded = await SeedAsync(context, objects, attachmentCount: 1);
+
+            var result = await Store(context, objects).EraseAsync(
+                seeded.UserId,
+                DateTimeOffset.Parse("2026-09-09T22:00:00Z"),
+                CancellationToken.None);
+
+            Assert.NotNull(result);
+            Assert.Equal(3, result.Erased["jobs"]);
+        }
+
+        await using var assertion = database.CreateContext();
+        Assert.False(await assertion.UserProfiles.AnyAsync(item => item.PublicId == seeded.UserId));
+        Assert.False(await HasAnyOwnedRowAsync(assertion, seeded.InternalUserId));
+        Assert.Empty(await assertion.BackgroundJobs.ToListAsync());
+        Assert.Empty(objects.Keys);
+    }
+
+    [FunctionalFact]
     public async Task GivenObjectDeletionFailure_WhenErased_ThenErasureCommitsAndUndeletedObjectIsReported()
     {
         var path = TemporaryDatabasePath();
@@ -151,6 +178,78 @@ public sealed class UserErasureStoreTests
             Assert.True(await assertion.UserProfiles.AnyAsync(item => item.PublicId == userId));
             Assert.Equal(rowCountBefore, await OwnedRowCountAsync(assertion, userId));
             Assert.Equal(3, objects.Keys.Count);
+        }
+        finally
+        {
+            SqliteTestDatabase.Delete(path);
+        }
+    }
+
+    [FunctionalFact]
+    public async Task GivenQueueingRequested_WhenErased_ThenPluggyDeletionsAreQueuedWithTheErasure()
+    {
+        var path = TemporaryDatabasePath();
+        try
+        {
+            var objects = new RecordingObjectStore();
+            await using (var context = CreateContext(path))
+            {
+                await context.Database.MigrateAsync();
+                var seeded = await SeedAsync(context, objects, attachmentCount: 0);
+
+                var result = await Store(context, objects).EraseAsync(
+                    seeded.UserId,
+                    DateTimeOffset.Parse("2026-09-09T22:00:00Z"),
+                    CancellationToken.None,
+                    queuePluggyDeletions: true);
+
+                Assert.Single(result!.QueuedItems!);
+            }
+
+            await using var assertion = CreateContext(path);
+            Assert.Single(await assertion.PluggyItemDeletions.ToListAsync());
+        }
+        finally
+        {
+            SqliteTestDatabase.Delete(path);
+        }
+    }
+
+    [FunctionalFact]
+    public async Task GivenErasureFailsAfterQueueing_WhenErased_ThenNoPluggyDeletionIsLeft()
+    {
+        var path = TemporaryDatabasePath();
+        try
+        {
+            var objects = new RecordingObjectStore();
+            Guid userId;
+            await using (var context = CreateContext(path))
+            {
+                await context.Database.MigrateAsync();
+                var seeded = await SeedAsync(context, objects, attachmentCount: 0);
+                userId = seeded.UserId;
+                using var cancellation = new CancellationTokenSource();
+                var saves = 0;
+                // The first save in the erasure's transaction holds the queued deletions; it then fails and rolls back.
+                context.SavingChanges += (_, _) =>
+                {
+                    if (++saves == 1)
+                    {
+                        cancellation.Cancel();
+                    }
+                };
+
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                    Store(context, objects).EraseAsync(
+                        userId,
+                        DateTimeOffset.Parse("2026-09-09T22:00:00Z"),
+                        cancellation.Token,
+                        queuePluggyDeletions: true));
+            }
+
+            await using var assertion = CreateContext(path);
+            Assert.True(await assertion.UserProfiles.AnyAsync(item => item.PublicId == userId));
+            Assert.Empty(await assertion.PluggyItemDeletions.ToListAsync());
         }
         finally
         {
@@ -317,6 +416,16 @@ public sealed class UserErasureStoreTests
             }
 
             objects.Remove(key);
+
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken)
+        {
+            foreach (var key in objects.Keys.Where(key => key.StartsWith(prefix, StringComparison.Ordinal)).ToArray())
+            {
+                objects.Remove(key);
+            }
 
             return Task.CompletedTask;
         }

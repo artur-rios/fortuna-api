@@ -1,9 +1,11 @@
 using System.Text.Json;
 using ArturRios.Fortuna.Command.Handlers;
+using ArturRios.Fortuna.Command.Tests.Billing;
 using ArturRios.Fortuna.Shared.Ingestion;
 using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Util.Test.Attributes;
+using Microsoft.Extensions.Logging;
 
 namespace ArturRios.Fortuna.Command.Tests;
 
@@ -114,6 +116,21 @@ public sealed class PdfInvoiceImportJobHandlerTests
         Assert.Null(store.CompletedJobId);
     }
 
+    [UnitFact]
+    public async Task GivenCompletionDeadlocksOnce_WhenExecuted_ThenItRunsOnceMoreAndAWarningIsLogged()
+    {
+        var store = new StubStore { DeadlocksFirst = 1 };
+        var logger = new RecordingLogger<PdfInvoiceImportJobHandler>();
+
+        var result = await new PdfInvoiceImportJobHandler(store, new StubParser(), new FixedTimeProvider(Now), logger)
+            .ExecuteAsync(JsonSerializer.Serialize(Payload()), CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Equal(2, store.CompleteCalls);
+        Assert.Null(store.FailedReason);
+        Assert.Single(logger.Lines, line => line.Level == LogLevel.Warning);
+    }
+
     private static PdfInvoiceImportJobPayload Payload() => new(
         Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), [1, 2, 3]);
 
@@ -138,6 +155,8 @@ public sealed class PdfInvoiceImportJobHandlerTests
     {
         public ImportCompletionResult CompletionResult { get; init; } =
             ImportCompletionResult.Completed;
+        public int DeadlocksFirst { get; init; }
+        public int CompleteCalls { get; private set; }
         public Guid? BegunJobId { get; private set; }
         public Guid? CompletedJobId { get; private set; }
         public ParsedPdfInvoice? Invoice { get; private set; }
@@ -159,6 +178,11 @@ public sealed class PdfInvoiceImportJobHandlerTests
             Guid importJobId, Guid userId, Guid creditCardId, ParsedPdfInvoice invoice,
             DateTimeOffset completedAt, CancellationToken cancellationToken)
         {
+            if (++CompleteCalls <= DeadlocksFirst)
+            {
+                return Task.FromException<ImportCompletionResult>(new TestDeadlockException());
+            }
+
             CompletedJobId = importJobId;
             Invoice = invoice;
 

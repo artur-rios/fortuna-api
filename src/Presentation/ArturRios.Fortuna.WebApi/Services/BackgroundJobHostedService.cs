@@ -152,9 +152,13 @@ public sealed class BackgroundJobHostedService(
     private async Task RecoverAsync(CancellationToken cancellationToken)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
-        var store = scope.ServiceProvider.GetRequiredService<IBackgroundJobStore>();
-        var jobs = await store.RecoverAsync(cancellationToken);
-        EnqueueInBackground(jobs.Select(job => job.Id).ToArray(), cancellationToken);
+        // Recovery requeues the jobs left pending or running; reconciliation reopens finished jobs whose work is not
+        // (an archive import whose run found it held by another run that then stopped).
+        var jobs = await new BackgroundJobRecovery(
+                scope.ServiceProvider.GetRequiredService<IBackgroundJobStore>(),
+                scope.ServiceProvider.GetServices<IBackgroundJobReconciliation>())
+            .RecoverAsync(cancellationToken);
+        EnqueueInBackground(jobs, cancellationToken);
         logger.LogInformation("Recovered {JobCount} durable background jobs", jobs.Count);
     }
 

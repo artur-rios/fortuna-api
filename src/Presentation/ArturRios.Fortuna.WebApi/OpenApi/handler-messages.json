@@ -598,6 +598,23 @@
       "HeimdallAuthOutcome.RateLimited"
     ]
   },
+  "BillingWebhook.Receive": {
+    "handlers": [
+      "ReceiveBillingEventCommandHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.EventReceived",
+      "BillingMessages.EventUnreadable",
+      "BillingMessages.InvalidSignature",
+      "BillingMessages.PaymentsDisabled",
+      "BillingMessages.UnknownProvider",
+      "ConnectionMessages.SynchronizationStoppedByRevocation"
+    ],
+    "relayed": []
+  },
   "Budgets.Create": {
     "handlers": [
       "CreateBudgetCommandHandler",
@@ -1607,6 +1624,9 @@
       "Statuses"
     ],
     "messages": [
+      "BillingMessages.OpenFinanceRequired",
+      "BillingMessages.PaymentOverdue",
+      "BillingMessages.SubscriptionRequired",
       "ConnectionMessages.RequiresReauthentication",
       "ConnectionMessages.Revoked",
       "ImportJobMessages.NotFound",
@@ -1992,6 +2012,7 @@
       "ConfigurationMessages.HeimdallBaseUri",
       "ConfigurationMessages.HeimdallBaseUriUserInfo",
       "ConfigurationMessages.MetricsPortCollides",
+      "ConfigurationMessages.MustBeBelow",
       "ConfigurationMessages.MustDiffer",
       "ConfigurationMessages.NetworksInvalid",
       "ConfigurationMessages.NonEmptyGuid",
@@ -2002,10 +2023,13 @@
       "ConfigurationMessages.PositiveNumber",
       "ConfigurationMessages.RatesCurrenciesTooFew",
       "ConfigurationMessages.Required",
+      "ConfigurationMessages.RetentionDaysRange",
       "ConfigurationMessages.SecretTooShort",
       "ConfigurationMessages.SecretTooShortCharacters",
       "ConfigurationMessages.SpecificLocale",
       "ConfigurationMessages.StorageProviderUnsupported",
+      "ConfigurationMessages.SyncRequiresHeimdallSignIn",
+      "ConfigurationMessages.SyncRequiresPostgreSql",
       "ConfigurationMessages.UploadContentTypesInvalid",
       "LocalAccountMessages.Disabled",
       "LocalAuthenticationMessages.AuthenticatedSuccessfully",
@@ -2072,6 +2096,7 @@
       "ConfigurationMessages.HeimdallBaseUri",
       "ConfigurationMessages.HeimdallBaseUriUserInfo",
       "ConfigurationMessages.MetricsPortCollides",
+      "ConfigurationMessages.MustBeBelow",
       "ConfigurationMessages.MustDiffer",
       "ConfigurationMessages.NetworksInvalid",
       "ConfigurationMessages.NonEmptyGuid",
@@ -2082,10 +2107,13 @@
       "ConfigurationMessages.PositiveNumber",
       "ConfigurationMessages.RatesCurrenciesTooFew",
       "ConfigurationMessages.Required",
+      "ConfigurationMessages.RetentionDaysRange",
       "ConfigurationMessages.SecretTooShort",
       "ConfigurationMessages.SecretTooShortCharacters",
       "ConfigurationMessages.SpecificLocale",
       "ConfigurationMessages.StorageProviderUnsupported",
+      "ConfigurationMessages.SyncRequiresHeimdallSignIn",
+      "ConfigurationMessages.SyncRequiresPostgreSql",
       "ConfigurationMessages.UploadContentTypesInvalid",
       "LocalAccountMessages.Disabled",
       "LocalAccountRecoveryMessages.InvalidRecoveryCode",
@@ -2139,6 +2167,8 @@
       "Statuses"
     ],
     "messages": [
+      "BillingMessages.BillingUnavailable",
+      "ConnectionMessages.SynchronizationStoppedByRevocation",
       "UserErasureMessages.ConfirmationInvalid",
       "UserErasureMessages.ErasedSuccessfully",
       "UserErasureMessages.UserNotFound"
@@ -2192,6 +2222,59 @@
     ],
     "relayed": []
   },
+  "Me.GetDataImport": {
+    "handlers": [
+      "GetPersonalDataImportQueryHandler",
+      "GetPersonalDataImportQueryValidator"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "ArchiveImportMessages.AccountNotCleared",
+      "ArchiveImportMessages.AccountNotEmpty",
+      "ArchiveImportMessages.ArchiveCollides",
+      "ArchiveImportMessages.ArchiveSizeExceeded",
+      "ArchiveImportMessages.ArchiveTypeUnsupported",
+      "ArchiveImportMessages.AttachmentFileMissing",
+      "ArchiveImportMessages.AttachmentFileUnlisted",
+      "ArchiveImportMessages.AttachmentNotStored",
+      "ArchiveImportMessages.AttachmentPathInvalid",
+      "ArchiveImportMessages.AttachmentSizeMismatch",
+      "ArchiveImportMessages.CurrencyUnknown",
+      "ArchiveImportMessages.DataSizeExceeded",
+      "ArchiveImportMessages.DocumentFieldUnknown",
+      "ArchiveImportMessages.EntriesExceeded",
+      "ArchiveImportMessages.EntryCorrupt",
+      "ArchiveImportMessages.EntryDuplicated",
+      "ArchiveImportMessages.Expired",
+      "ArchiveImportMessages.FieldInvalid",
+      "ArchiveImportMessages.FieldMissing",
+      "ArchiveImportMessages.FieldUnknown",
+      "ArchiveImportMessages.ImportAlreadyRestored",
+      "ArchiveImportMessages.ManifestMissing",
+      "ArchiveImportMessages.ManifestSizeExceeded",
+      "ArchiveImportMessages.ManifestUnreadable",
+      "ArchiveImportMessages.MissingAttachmentUnknown",
+      "ArchiveImportMessages.NotAZip",
+      "ArchiveImportMessages.NotFound",
+      "ArchiveImportMessages.PartCountExceeded",
+      "ArchiveImportMessages.PartCountMismatch",
+      "ArchiveImportMessages.PartMissing",
+      "ArchiveImportMessages.PartUnlisted",
+      "ArchiveImportMessages.PartUnreadable",
+      "ArchiveImportMessages.RecordDuplicated",
+      "ArchiveImportMessages.RecordSizeExceeded",
+      "ArchiveImportMessages.RecordsExceeded",
+      "ArchiveImportMessages.RecordsRefused",
+      "ArchiveImportMessages.ReferenceUnknown",
+      "ArchiveImportMessages.RetrievedSuccessfully",
+      "ArchiveImportMessages.SchemaVersionUnsupported",
+      "ArchiveImportMessages.UserNotFound",
+      "ConnectionMessages.SynchronizationStoppedByRevocation"
+    ],
+    "relayed": []
+  },
   "Me.GrantConsent": {
     "handlers": [
       "GrantProcessingConsentCommandHandler",
@@ -2221,6 +2304,70 @@
       "DataExportMessages.RequestInvalid",
       "PersonalDataExportMessages.Accepted",
       "PersonalDataExportMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Me.RequestDataImport": {
+    "handlers": [
+      "RequestPersonalDataImportCommandHandler",
+      "RequestPersonalDataImportCommandValidator"
+    ],
+    "maps": [
+      "DataImportRequestStatuses"
+    ],
+    "messages": [
+      "ArchiveImportMessages.Accepted",
+      "ArchiveImportMessages.AccountNotCleared",
+      "ArchiveImportMessages.AccountNotEmpty",
+      "ArchiveImportMessages.ArchiveCollides",
+      "ArchiveImportMessages.ArchiveRequired",
+      "ArchiveImportMessages.ArchiveSizeExceeded",
+      "ArchiveImportMessages.ArchiveTypeUnsupported",
+      "ArchiveImportMessages.AttachmentFileMissing",
+      "ArchiveImportMessages.AttachmentFileUnlisted",
+      "ArchiveImportMessages.AttachmentNotStored",
+      "ArchiveImportMessages.AttachmentPathInvalid",
+      "ArchiveImportMessages.AttachmentQuotaExceeded",
+      "ArchiveImportMessages.AttachmentSizeMismatch",
+      "ArchiveImportMessages.CurrencyUnknown",
+      "ArchiveImportMessages.DataSizeExceeded",
+      "ArchiveImportMessages.DocumentFieldUnknown",
+      "ArchiveImportMessages.EntriesExceeded",
+      "ArchiveImportMessages.EntryCorrupt",
+      "ArchiveImportMessages.EntryDuplicated",
+      "ArchiveImportMessages.FieldInvalid",
+      "ArchiveImportMessages.FieldMissing",
+      "ArchiveImportMessages.FieldUnknown",
+      "ArchiveImportMessages.FileTooLarge",
+      "ArchiveImportMessages.ImportAlreadyRestored",
+      "ArchiveImportMessages.ManifestMissing",
+      "ArchiveImportMessages.ManifestSizeExceeded",
+      "ArchiveImportMessages.ManifestUnreadable",
+      "ArchiveImportMessages.MissingAttachmentUnknown",
+      "ArchiveImportMessages.ModeInvalid",
+      "ArchiveImportMessages.NotAZip",
+      "ArchiveImportMessages.PartCountExceeded",
+      "ArchiveImportMessages.PartCountMismatch",
+      "ArchiveImportMessages.PartMissing",
+      "ArchiveImportMessages.PartUnlisted",
+      "ArchiveImportMessages.PartUnreadable",
+      "ArchiveImportMessages.RecordDuplicated",
+      "ArchiveImportMessages.RecordSizeExceeded",
+      "ArchiveImportMessages.RecordsExceeded",
+      "ArchiveImportMessages.RecordsRefused",
+      "ArchiveImportMessages.ReferenceUnknown",
+      "ArchiveImportMessages.SchemaVersionUnsupported",
+      "ArchiveImportMessages.StorageUnavailable",
+      "ArchiveImportMessages.UserNotFound",
+      "BillingMessages.BillingUnavailable",
+      "BillingMessages.NoPaidSubscription",
+      "BillingMessages.OpenFinanceRequired",
+      "BillingMessages.PaidSubscriptionLive",
+      "BillingMessages.PaymentOverdue",
+      "BillingMessages.SubscriptionExists",
+      "BillingMessages.SubscriptionRequired",
+      "ConnectionMessages.SynchronizationStoppedByRevocation",
+      "UserErasureMessages.UserNotFound"
     ],
     "relayed": []
   },
@@ -2530,6 +2677,16 @@
     ],
     "relayed": []
   },
+  "Server.Get": {
+    "handlers": [
+      "GetServerQueryHandler"
+    ],
+    "maps": [
+      "Shared"
+    ],
+    "messages": [],
+    "relayed": []
+  },
   "Statements.Close": {
     "handlers": [
       "CloseCreditCardStatementCommandHandler"
@@ -2584,6 +2741,126 @@
       "CreditCardStatementMessages.StatementAlreadySettled",
       "CreditCardStatementMessages.StatementIdRequired",
       "CreditCardStatementMessages.StatementOpen"
+    ],
+    "relayed": []
+  },
+  "Subscription.Cancel": {
+    "handlers": [
+      "CancelSubscriptionCommandHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.BillingUnavailable",
+      "BillingMessages.CancellationAccepted",
+      "BillingMessages.HeimdallUserRequired",
+      "BillingMessages.NoPaidSubscription",
+      "BillingMessages.PaymentOverdue",
+      "BillingMessages.PaymentsDisabled",
+      "ConnectionMessages.SynchronizationStoppedByRevocation",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Subscription.Change": {
+    "handlers": [
+      "ChangePlanCommandHandler",
+      "ChangePlanCommandValidator"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.BillingUnavailable",
+      "BillingMessages.ChangeAccepted",
+      "BillingMessages.HeimdallUserRequired",
+      "BillingMessages.NoPaidSubscription",
+      "BillingMessages.PaymentOverdue",
+      "BillingMessages.PaymentsDisabled",
+      "BillingMessages.PeriodUnknown",
+      "BillingMessages.PlanUnchanged",
+      "BillingMessages.PlanUnknown",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Subscription.Checkout": {
+    "handlers": [
+      "StartCheckoutCommandHandler",
+      "StartCheckoutCommandValidator"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.BillingUnavailable",
+      "BillingMessages.CheckoutStarted",
+      "BillingMessages.HeimdallUserRequired",
+      "BillingMessages.PaymentsDisabled",
+      "BillingMessages.PeriodUnknown",
+      "BillingMessages.PlanUnknown",
+      "BillingMessages.SubscriptionExists",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Subscription.Get": {
+    "handlers": [
+      "GetSubscriptionQueryHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.HeimdallUserRequired",
+      "BillingMessages.PaymentsDisabled",
+      "BillingMessages.SubscriptionRetrieved",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Subscription.Portal": {
+    "handlers": [
+      "OpenCustomerAreaCommandHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.BillingUnavailable",
+      "BillingMessages.HeimdallUserRequired",
+      "BillingMessages.NoPaidSubscription",
+      "BillingMessages.PaymentsDisabled",
+      "BillingMessages.PortalOpened",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Sync.Changes": {
+    "handlers": [
+      "GetSyncChangesQueryHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "SyncMessages.CursorExpired",
+      "SyncMessages.InvalidCursor",
+      "UserProfileMessages.ProfileNotFound"
+    ],
+    "relayed": []
+  },
+  "Sync.Records": {
+    "handlers": [
+      "GetSyncRecordsQueryHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "SyncMessages.InvalidCursor",
+      "UserProfileMessages.ProfileNotFound"
     ],
     "relayed": []
   },
@@ -3027,9 +3304,61 @@
       "Statuses"
     ],
     "messages": [
+      "BillingMessages.BillingUnavailable",
+      "ConnectionMessages.SynchronizationStoppedByRevocation",
       "UserErasureMessages.ConfirmationInvalid",
       "UserErasureMessages.ErasedSuccessfully",
       "UserErasureMessages.UserNotFound"
+    ],
+    "relayed": []
+  },
+  "Users.Grant": {
+    "handlers": [
+      "GrantPlanCommandHandler",
+      "GrantPlanCommandValidator"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.GrantMade",
+      "BillingMessages.GrantUntilNotInFuture",
+      "BillingMessages.GrantUserNotFound",
+      "BillingMessages.PaidSubscriptionLive",
+      "BillingMessages.PaymentsDisabled",
+      "BillingMessages.PlanUnknown",
+      "ConnectionMessages.SynchronizationStoppedByRevocation"
+    ],
+    "relayed": []
+  },
+  "Users.List": {
+    "handlers": [
+      "ListUsersQueryHandler",
+      "ListUsersQueryValidator"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.PaymentsDisabled",
+      "BillingMessages.UsersInvalidPageNumber",
+      "BillingMessages.UsersInvalidPageSize",
+      "BillingMessages.UsersListed"
+    ],
+    "relayed": []
+  },
+  "Users.RemoveGrant": {
+    "handlers": [
+      "RemoveGrantCommandHandler"
+    ],
+    "maps": [
+      "Statuses"
+    ],
+    "messages": [
+      "BillingMessages.GrantRemoved",
+      "BillingMessages.NoGrant",
+      "BillingMessages.PaymentsDisabled",
+      "ConnectionMessages.SynchronizationStoppedByRevocation"
     ],
     "relayed": []
   }

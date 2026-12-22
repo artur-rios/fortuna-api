@@ -3,8 +3,10 @@ using ArturRios.Fortuna.Command.Output;
 using ArturRios.Fortuna.Domain.Security;
 using ArturRios.Fortuna.Query.Input;
 using ArturRios.Fortuna.Query.Output;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.WebApi.Filters;
+using ArturRios.Fortuna.WebApi.Sync;
 using ArturRios.Output;
 using ArturRios.Util.WebApi.Security.Attributes;
 using Microsoft.AspNetCore.Mvc;
@@ -13,6 +15,7 @@ namespace ArturRios.Fortuna.WebApi.Controllers;
 
 [ApiController]
 [Route("api/import-jobs")]
+[RetriedOnDeadlock]
 public sealed class ImportJobsController : FortunaController
 {
     private static readonly IReadOnlyDictionary<string, int> Statuses =
@@ -25,6 +28,9 @@ public sealed class ImportJobsController : FortunaController
             [ConnectionMessages.Revoked] = StatusCodes.Status409Conflict,
             [ConnectionMessages.RequiresReauthentication] = StatusCodes.Status409Conflict,
             [PluggySynchronizationMessages.AlreadyRunning] = StatusCodes.Status409Conflict,
+            [BillingMessages.SubscriptionRequired] = StatusCodes.Status402PaymentRequired,
+            [BillingMessages.OpenFinanceRequired] = StatusCodes.Status402PaymentRequired,
+            [BillingMessages.PaymentOverdue] = StatusCodes.Status402PaymentRequired,
             [ImportJobMessages.InvalidPageNumber] = StatusCodes.Status400BadRequest,
             [ImportJobMessages.InvalidPageSize] = StatusCodes.Status400BadRequest,
             [ImportJobMessages.SourceTypeInvalid] = StatusCodes.Status400BadRequest,
@@ -34,10 +40,15 @@ public sealed class ImportJobsController : FortunaController
 
     protected override IReadOnlyDictionary<string, int> StatusMap => Statuses;
 
+    /// <summary>
+    ///     Retries a failed import job. With payments on, a Pluggy synchronization is refused as <c>/sync</c> is: 402
+    ///     <c>open-finance-required</c> without Open Finance, 402 <c>payment-overdue</c> while suspended.
+    /// </summary>
     [HttpPost("{id:guid}/retry")]
     [RoleRequirement((int)HeimdallRoles.User)]
     [ProducesResponseType(typeof(DataOutput<RetryImportJobCommandOutput?>),
         StatusCodes.Status202Accepted)]
+    [ProducesResponseType<DataOutput<BillingRefusal>>(StatusCodes.Status402PaymentRequired)]
     public async Task<ActionResult<DataOutput<RetryImportJobCommandOutput?>>> Retry(Guid id)
     {
         return await SendAsync<

@@ -1,7 +1,11 @@
 using System.Globalization;
 using System.Net;
+using ArturRios.Fortuna.Data.Exports;
 using ArturRios.Fortuna.Integration.Security;
+using ArturRios.Fortuna.Shared.Billing;
+using ArturRios.Fortuna.Shared.Exports;
 using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Users;
 
 namespace ArturRios.Fortuna.WebApi.Configuration;
@@ -39,6 +43,18 @@ public sealed record FortunaOptions
     public int TransactionMaximumTags { get; init; }
     public int ExcelImportMaximumFileBytes { get; init; }
     public int PdfInvoiceImportMaximumFileBytes { get; init; }
+
+    /// <summary>The largest personal-data archive an import accepts (<c>FORTUNA_ARCHIVE_IMPORT_MAX_BYTES</c>).</summary>
+    public long ArchiveImportMaximumBytes { get; init; }
+
+    /// <summary>
+    ///     The most bytes an archive's data parts may inflate to (<c>FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES</c>).
+    /// </summary>
+    public long ArchiveImportMaximumDataBytes { get; init; }
+
+    /// <summary>The most records an archive's restored parts may count (<c>FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS</c>).</summary>
+    public int ArchiveImportMaximumRecords { get; init; }
+
     public int UploadMaximumBytes { get; init; }
     public IReadOnlyCollection<string> UploadAllowedContentTypes { get; init; } = [];
     public bool RunMigrations { get; init; }
@@ -93,6 +109,12 @@ public sealed record FortunaOptions
     public int ReconciliationDateToleranceDays { get; init; }
     public int MetricsPort { get; init; } = DefaultMetricsPort;
 
+    /// <summary>The payment settings; payments are off unless <c>FORTUNA_PAYMENTS_ENABLED</c> is true.</summary>
+    public BillingOptions Billing { get; init; } = BillingOptions.Disabled;
+
+    /// <summary>The local copy settings; sync is off unless <c>FORTUNA_SYNC_ENABLED</c> is true.</summary>
+    public SyncOptions Sync { get; init; } = SyncOptions.Disabled;
+
     /// <summary>
     /// Reverse-proxy networks whose <c>X-Forwarded-For</c>/<c>X-Forwarded-Proto</c> headers are
     /// trusted, so rate limiting and logs see the real client instead of the proxy.
@@ -115,6 +137,8 @@ public sealed record FortunaOptions
     public static FortunaOptionsParseResult Parse(Func<string, string?> read)
     {
         var settings = new SettingsReader(read);
+        var paymentsEnabled = settings.Boolean("FORTUNA_PAYMENTS_ENABLED", false);
+        var syncEnabled = settings.Boolean("FORTUNA_SYNC_ENABLED", false);
         var options = new FortunaOptions
         {
             DataConnectionString = settings.Text("FORTUNA_DATA_CONNECTIONSTRING"),
@@ -141,6 +165,15 @@ public sealed record FortunaOptions
             PdfInvoiceImportMaximumFileBytes = settings.PositiveInteger(
                 "FORTUNA_PDF_IMPORT_MAX_BYTES",
                 20 * 1024 * 1024),
+            ArchiveImportMaximumBytes = settings.PositiveLong(
+                "FORTUNA_ARCHIVE_IMPORT_MAX_BYTES",
+                ArchiveImportOptions.DefaultMaximumBytes),
+            ArchiveImportMaximumDataBytes = settings.PositiveLong(
+                "FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES",
+                ArchiveReadLimits.DefaultMaximumDataBytes),
+            ArchiveImportMaximumRecords = settings.PositiveInteger(
+                "FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS",
+                ArchiveReadLimits.DefaultMaximumRecords),
             UploadMaximumBytes = settings.PositiveInteger("FORTUNA_UPLOAD_MAX_BYTES", 10 * 1024 * 1024),
             UploadAllowedContentTypes = settings.ContentTypes("FORTUNA_UPLOAD_ALLOWED_CONTENT_TYPES"),
             RunMigrations = settings.Boolean("FORTUNA_RUN_MIGRATIONS", false),
@@ -175,6 +208,26 @@ public sealed record FortunaOptions
             MetricsPort = settings.Port("FORTUNA_METRICS_PORT", DefaultMetricsPort),
             ForwardedKnownNetworks = settings.Networks("FORTUNA_FORWARDED_KNOWN_NETWORKS"),
             ForwardedKnownProxies = settings.Addresses("FORTUNA_FORWARDED_KNOWN_PROXIES"),
+            Billing = new BillingOptions(
+                paymentsEnabled,
+                // Like Hermes', the retention settings are read only with payments on: off, nothing ends.
+                paymentsEnabled
+                    ? settings.PositiveInteger("FORTUNA_SUBSCRIPTION_RETENTION_DAYS", BillingOptions.DefaultRetentionDays)
+                    : BillingOptions.DefaultRetentionDays,
+                paymentsEnabled
+                    ? settings.PositiveInteger("FORTUNA_SUBSCRIPTION_WARNING_DAYS", BillingOptions.DefaultWarningDays)
+                    : BillingOptions.DefaultWarningDays,
+                paymentsEnabled ? settings.OptionalAbsoluteUri("FORTUNA_HERMES_BASE_URL") : null,
+                paymentsEnabled ? settings.OptionalText("FORTUNA_HERMES_API_KEY") : null),
+            Sync = new SyncOptions(
+                syncEnabled,
+                // The day counts are read only with sync on: off, no journal is kept.
+                syncEnabled
+                    ? settings.PositiveInteger("FORTUNA_SYNC_TOMBSTONE_DAYS", SyncOptions.DefaultTombstoneDays)
+                    : SyncOptions.DefaultTombstoneDays,
+                syncEnabled
+                    ? settings.PositiveInteger("FORTUNA_SYNC_RECEIPT_DAYS", SyncOptions.DefaultReceiptDays)
+                    : SyncOptions.DefaultReceiptDays),
             ApiPorts = settings.PortList("ASPNETCORE_HTTP_PORTS", "ASPNETCORE_HTTPS_PORTS")
         };
 
@@ -228,6 +281,13 @@ public sealed record FortunaOptions
                 int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0
                     ? parsed
                     : null,
+                ConfigurationMessages.PositiveInteger(key));
+
+        public long PositiveLong(string key, long fallback) =>
+            Convert(key, fallback, value =>
+                long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0
+                    ? parsed
+                    : (long?)null,
                 ConfigurationMessages.PositiveInteger(key));
 
         public int NonNegativeInteger(string key, int fallback) =>

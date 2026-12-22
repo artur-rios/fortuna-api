@@ -25,8 +25,11 @@ credit card and investment tracking; transaction recording including transfers, 
 recurring commitments; classification by category, tag and counterparty; budgets and goals;
 data ingestion from Pluggy, Excel and supported PDF statement layouts behind one pluggable source
 contract; attachments over a pluggable storage abstraction; tabular and aggregated read models with
-drill-down; forward projections; export to CSV, Excel and PDF; and a two-stage deletion lifecycle
-with an append-only audit trail.
+drill-down; forward projections; export to CSV, Excel and PDF, and the personal-data archive with its import; a
+two-stage deletion lifecycle with an append-only audit trail; on a hosted instance that takes
+payments, the plans that keep a user's data on the server and add Open Finance, sold through Moneta; and,
+on an instance that offers them, local copies of a user's data kept by the native core on a device and
+synced with the server.
 
 Platform concerns — solution layout, configuration, health checks, logging, deployment — are
 specified as `IR-xx` and `FR-HC-xx` in the
@@ -46,7 +49,17 @@ specific to this document.
 | **Display currency** | The currency a caller asks a multi-currency aggregate to be expressed in. |
 | **Ingestion source** | An implementation of the source contract: manual, Pluggy, Excel, or a PDF layout. |
 | **Job** | A unit of work accepted by the API and executed off the request thread. |
+| **Subscription** | A profile's paid plan, bought through Moneta, or its granted plan (§4.13). |
+| **Admits the server** | Said of a subscription whose state lets its user read and write their data on a hosted instance that takes payments (§4.13.2). |
 | **Drill-down key** | The value an aggregated bucket carries so a caller can request the finer breakdown behind it. |
+| **Local copy** | A copy of a user's data kept by the native core on a device and synced with the server, whose copy stays the real one (§3.16). |
+| **Synced record** | A record a local copy holds and the change journal tracks: the financial, classification, planning and attachment records the personal-data archive restores (FR-EX-19), the user's profile (display name and display currency), and the instance's exchange rates. |
+| **Change journal** | The server's one row per synced record, with the sequence of its last change (§4.14). |
+| **Version** | A synced record's current sequence in the change journal. |
+| **Cursor** | An opaque position in an account's change journal and the exchange rates', after which the change feed answers. |
+| **Tombstone** | The journal row a purged record leaves, kept so a device learns of the purge. |
+| **Outbox** | The native core's ordered list of the writes made in a local copy and not yet accepted by the server. |
+| **Replay** | Sending an outbox entry's request to the server, identified by its replay identifier. |
 
 ---
 
@@ -416,6 +429,13 @@ imported; the payment-option and regulatory pages are ignored by design.
 | FR-EX-13 | A personal-data archive shall include each owned attachment as a file under the path named by its portable metadata |
 | FR-EX-14 | A personal-data archive shall encode every monetary value as an invariant exact decimal string without floating-point conversion |
 | FR-EX-15 | A personal-data archive shall be available only to its owner until its stated expiry; foreign, absent and expired handles shall return not-found |
+| FR-EX-16 | The system shall restore a personal-data archive of schema version 1 into the acting user's account as a durable asynchronous job, and report its status and outcome through its handle |
+| FR-EX-17 | An archive import shall run in one of two modes: *empty*, refused with `409 Conflict` while the account holds any record but its profile, and *replace*, which removes every record the account holds, as FR-BL-16's deletion does, before restoring |
+| FR-EX-18 | An archive import shall keep every restored record's public identifier, creation and last-update timestamps and soft-deleted state, rebuild its references from the public identifiers the archive carries, restore each attachment's file, and set the profile's display name and display currency from the archive |
+| FR-EX-19 | An archive import shall restore the financial, classification, planning, attachment and import-evidence records (import jobs and imported records); it shall not restore the local account, connections, connection resources, processing consents, audit entries or export history, which belong to the side that wrote the archive. The import is audited as one operation |
+| FR-EX-20 | An archive import shall apply in one transaction: a refused or failed import leaves the account as it was, and importing the same archive again in replace mode produces the same account |
+| FR-EX-21 | An archive import shall refuse, naming the reason and restoring nothing, an archive that is not a ZIP, has no readable manifest, declares another archive type or schema version, misses a part or file its manifest lists, holds a record its entity's rules refuse or a reference to a record it does not contain, or exceeds the configured maximum size |
+| FR-EX-22 | The hosted API and the native core shall write archives with the same parts, record fields and attachment paths, so that each restores the other's |
 
 ### 3.14 Record Lifecycle and Audit — `RL`
 
@@ -435,6 +455,90 @@ imported; the payment-option and regulatory pages are ignored by design.
 | FR-RL-12 | The system shall list only the soft-deleted transactions, or only the soft-deleted financial accounts, of the acting user on request, so a client can show what is restorable without reading every live record |
 | FR-RL-12 | Account erasure shall remove every owned financial, classification, planning, ingestion, connection, attachment, export and background-job record in one explicit dependency-ordered transaction; any failure shall leave the account entirely intact |
 | FR-RL-13 | Audit entries shall identify an actor only by a random opaque subject reference held in a separate revocable mapping, and account erasure shall append its final non-identifying entry before destroying that mapping |
+
+### 3.15 Plans and Billing — `BL`
+
+Fortuna is free on the device. On a hosted instance whose configuration enables payments, keeping the data
+on the server and Open Finance are sold as two plans through Moneta, the owner's billing system, which
+Fortuna reaches only through `ArturRios.Billing.Moneta` (IR-29). A self-hosted instance runs without
+payments. The plans are defined in §4.13.1 and the subscription states in §4.13.2.
+
+| ID | Requirement |
+| --- | --- |
+| FR-BL-01 | The system shall run without payments unless its configuration enables them; without payments it shall read no Moneta setting, give every signed-in user every feature with no plan limit, and answer every subscription, billing and grant route `404 Not Found` |
+| FR-BL-02 | The system shall tell any caller, without a session, whether payments are enabled and, when they are, the plans with their attachment allowance, connection allowance and prices, monthly and yearly, in every currency Moneta's catalogue holds for them, in minor units; prices are read from Moneta's catalogue, never from Fortuna's code or configuration, and no Moneta price identifier is returned |
+| FR-BL-03 | The system shall read Moneta's catalogue at most once an hour, again one minute after a failed read, and keep answering with the last prices it read while Moneta cannot be reached; before the first successful read it shall return the plans with no prices |
+| FR-BL-04 | The system shall keep one subscription per user profile, paid or granted, with its plan, its period (none for a grant), its state, the end of its current period or the end of its grant, a plan change Moneta has scheduled, and the date its server data is deleted once it has ended |
+| FR-BL-05 | The system shall start a Moneta hosted checkout for a plan and a period chosen by a user signed in through Heimdall and answer its address, carrying the profile's public identifier as the checkout's reference with its proof in the checkout's metadata and the address Heimdall holds for the person as the customer's; it shall refuse a checkout while the profile's paid subscription is live (§4.13.2), and a paid subscription replaces a grant |
+| FR-BL-06 | The system shall apply Moneta's events only once `ArturRios.Billing.Moneta` has verified their signature, each event once, never an event older than the last one applied to the same profile, acting on the subscription state the event carries and never on its type's name; it shall answer every authentic event, recording and acting on none that names no Fortuna profile |
+| FR-BL-07 | The system shall send an allowed change of plan or period to Moneta and follow Moneta's timing: a bigger plan on the same period, or a longer period, applies at once, Moneta charging the prorated difference or crediting the unused time; a smaller plan on the same period, or a shorter period, applies at the end of the period already paid. The subscription changes only when Moneta's event arrives |
+| FR-BL-08 | The system shall cancel a paid subscription at Moneta at the end of the period already paid on the user's request; the plan holds until then |
+| FR-BL-09 | The system shall answer a session link to Moneta's customer area for a profile that has paid through Moneta, for the payment methods, bills, receipts, refunds, cancellation and paying an overdue bill |
+| FR-BL-10 | The system shall report to a signed-in user their subscription: whether they have one, paid or granted, its plan, period, state and period or grant end, a scheduled change, whether it is cancelled at the period end, the date its server data is deleted, the attachment storage and connections used against the plan's allowance, and whether the account holds any record but its profile, so a client knows whether to offer moving a device's data up (FR-EX-17) |
+| FR-BL-11 | With payments enabled, the system shall refuse every route that reads or writes a user's financial data, for a user signed in through Heimdall whose subscription does not admit using the server (§4.13.2), with `402 Payment Required` and the code `subscription-required`; the profile, plans, subscription, consent, personal-data archive, erasure and authentication routes stay open, so a user can always subscribe, take their data and leave |
+| FR-BL-12 | With payments enabled, the system shall refuse creating or reauthenticating a Pluggy connection unless the user's plan includes Open Finance (`402`, `open-finance-required`), and creating one while the user holds 5 connections that are not removed (`409`, `connection-limit`) |
+| FR-BL-13 | With payments enabled, the system shall refuse a Pluggy synchronization unless the plan includes Open Finance (`402`, `open-finance-required`), and while Moneta holds the subscription suspended (`402`, `payment-overdue`) |
+| FR-BL-14 | With payments enabled, the system shall refuse an attachment, or an archive import, that would take the stored size of the user's attachments, soft-deleted ones included, past the plan's allowance, with `413 Content Too Large`, the code `attachment-quota`, the bytes stored and the allowance |
+| FR-BL-15 | When a user's plan stops including Open Finance (a change to Sync applied, a subscription or grant ended, a grant removed), the system shall delete each of the user's connections' items at Pluggy and mark the connections removed, keeping everything they imported; a deletion Pluggy refuses or cannot take is retried until it succeeds |
+| FR-BL-16 | When a subscription ends (Moneta reports it ended, a grant reaches its end or is removed), the system shall stop admitting the user to the server (FR-BL-11), keep their data, and delete it the configured number of days after the end (30 by default) unless the user subscribes again first; the deletion removes every record the user owns, as account erasure does, but keeps the profile and its subscription so the user can sign in and subscribe again |
+| FR-BL-17 | The system shall email a user whose subscription has ended, through Hermes, when it ends and again the configured number of days before the deletion (7 by default), saying when the data is deleted and that the app can download it; a failed email is retried and never delays the deletion |
+| FR-BL-18 | The system shall, once a day, end the grants past their end, read back from Moneta every paid subscription that is cancelled, past due or suspended and still not ended a day after its period end, ending it when Moneta answers that it has ended, and delete the data of the subscriptions whose deletion date has passed; a missed day is caught up by the next run and a run repeated the same day changes nothing |
+| FR-BL-19 | The system shall let only the installation administrator grant a user a plan without payment, until a date or with no end, and remove a grant; a grant is refused while the user's paid subscription is live |
+| FR-BL-20 | The system shall cancel a user's live paid subscription at Moneta at once when the user's account is erased (UC-78) |
+| FR-BL-21 | The system shall keep, on the user's profile, the email address of the person's Heimdall identity, read from Heimdall's record of the person with their own token on their first request once payments are enabled, and use it only for the checkout's customer address and the emails of FR-BL-17 |
+| FR-BL-22 | The system shall answer `503 Service Unavailable` with the code `billing-unavailable` when Moneta cannot be reached for a checkout, a plan change, a cancellation or a customer-area link, and change nothing |
+| FR-BL-23 | The system shall list the instance's user profiles to the installation administrator, paged, with each one's public identifier, display name, email address, creation date and subscription (source, plan, state, end and deletion date), and nothing of their financial data |
+| FR-BL-24 | Fortuna's documentation site shall publish, before payments are enabled on any instance, pages with the features, the plans and their prices, the terms, the refund policy and the privacy notice; the terms and the privacy notice shall name the Owner as the seller, Stripe as the processor of card payments and Moneta as the Owner's own billing system, and name no merchant of record; the refund policy shall state Moneta's refund rules (BR-53). The wording is the Owner's to approve |
+
+### 3.16 Sync — `SY`
+
+A subscriber, or a user granted a plan, may keep a **local copy** of their data in the native core on a
+device, use it offline, and have it synced with the server, whose copy stays the real one (BR-58). The core
+records each write made in a local copy in an **outbox**, which the client replays against the server; the
+server keeps a **change journal**, from which the client takes in every change made elsewhere. Import jobs,
+imported records and reconciliation stay on the server; a transaction's reconciliation fields travel as
+plain fields of the transaction. The device's side — its mode, the sync loop and the
+conflict list on screen — is specified in fortuna-ui's requirements. The journal is in §4.14, the routes and
+headers in §5.12 and the core's replica operations in §5.13.
+
+| ID | Requirement |
+| --- | --- |
+| FR-SY-01 | While local copies are enabled (FR-SY-19), the system shall keep a change journal holding one row per synced record of an account — its resource, public identifier, sequence, kind (*upsert* or *purge*) and the replay identifier of the request that last changed it (FR-SY-16) — and shall replace a record's row with one under a new sequence in the same transaction as every write to that record; a purge row is the record's tombstone |
+| FR-SY-02 | The system shall take an account's sequences from a counter of that account updated inside the write's transaction, so that one account's writes commit in sequence order and a change committed in the same instant as another is never missed by a cursor; writes of different accounts shall not wait on each other |
+| FR-SY-03 | A synced record's version shall be its current sequence in the journal; the business tables shall carry no version of their own |
+| FR-SY-04 | The system shall journal every write to a synced record, whoever makes it: derived records and cascades, Pluggy synchronizations, imports processed on the server, the archive import (FR-EX-16), background jobs, and bulk statements such as category reassignment, counterparty merging, replace-mode restore and the deletion of FR-BL-16; an operation that commits several times shall journal each part in the transaction it commits in (IR-31) |
+| FR-SY-05 | The system shall journal exchange rates as instance data: rows with no owner, sequenced by an instance-wide counter of their own |
+| FR-SY-06 | The system shall answer the acting user's change feed after a cursor: the account's journal rows after it, in sequence order, at most the requested limit (500 by default, at most 1 000), each with its resource, public identifier, version and kind and, for an upsert, the record's current body in the personal-data archive's record format, a purge carrying none; then the exchange rates changed after the cursor's rate part; with the new cursor and whether more remain |
+| FR-SY-07 | A cursor shall be opaque to the client and encode the account's and the exchange rates' sequences; a cursor that is not one of the acting user's shall be refused as invalid input |
+| FR-SY-08 | The system shall answer, for chosen public identifiers, each record's current body and version, or *purged* for an identifier the account holds no record under, another user's included (FR-ID-08); it shall take at most 200 identifiers per call and refuse more as invalid input |
+| FR-SY-09 | The system shall keep a tombstone for the configured number of days (180 by default) and then remove it; a cursor older than the tombstones kept — one that a removed tombstone came after — shall be answered `410 Gone`, and the client then sends its pending changes and takes a fresh copy (FR-SY-21) |
+| FR-SY-10 | The system shall accept on every write, from any client, a `Fortuna-Assigned-Ids` header: a JSON map from a role to a public identifier for the records the write creates — `id` for the main record, and `outbound`, `inbound`, `transfer`, `charge:{n}`, `statement:{cardId}:{closingDate}`, `occurrence:{ruleId}:{date}`, `counterparty:{normalizedName}`, `tag:{normalizedName}`, `category:{normalizedPath}`, `category:transfers`, `movement` and `transaction` for derived records — and create each record under its role's identifier, or under a new random one when the map names none. The hosted API and the native core shall implement the same roles, pinned by shared test fixtures |
+| FR-SY-11 | The system shall refuse an assigned identifier that is not a well-formed GUID as invalid input, and one another account uses, or another resource of the same account uses, with `409 Conflict`, code `id-taken`, saying nothing about the record that has it |
+| FR-SY-12 | The system shall treat a create whose `id` already names a record of the same account and resource as already applied, answering the existing record unchanged |
+| FR-SY-13 | When a write finds an existing record by natural key instead of creating its role's record — a statement by card and closing date; a counterparty, tag or category by normalized name; the "Transfers" category; a recurring occurrence by rule and date — the system shall use the existing record and report the assigned identifier and the existing record's in a `Fortuna-Superseded` header (`{deviceId: serverId}`) |
+| FR-SY-14 | The system shall answer every write with a `Fortuna-Versions` header: the new version of each record it changed and the identifiers it purged, the current version of each server record named in `Fortuna-Superseded` and of a create answered as already applied (FR-SY-12), and, as *observed*, the identifiers among those whose version it reports without having written them, whose current body the client reads (FR-SY-08) before it takes their version. A write that changes more than 1 000 records, and whose journal rows are one unbroken run of the account's sequences, names that range of the change feed instead, which the client reads; one whose rows have a gap (it committed more than once with another writer's change between) lists them all. An assigned identifier the write neither created a record under nor superseded is *dropped* |
+| FR-SY-15 | The system shall compare an update's, delete's, restore's or purge's `If-Match` header, when present, with the target's current version (0 for a record never journaled), and refuse the write when the current version is greater than that version with `412 Precondition Failed`, code `changed-since`, changing nothing; a write without `If-Match` shall behave as before, the last writer winning |
+| FR-SY-16 | The system shall keep, for a write carrying a `Fortuna-Replay-Id` header, a receipt per account and replay identifier — the status, the response headers and the body — written right after the write commits and kept the configured number of days (90 by default), or until the deletion of FR-BL-16; a repeat of that replay identifier shall be answered from the receipt and applied no second time |
+| FR-SY-17 | A repeat that finds no receipt but finds its target's journal row carrying its replay identifier shall be answered as applied, with the current versions |
+| FR-SY-18 | The system shall apply a replayed write by its own rules and data, converting a foreign-currency amount at its own rate; that result is the server's (BR-58), reaches the device through the feed and is not a refusal |
+| FR-SY-19 | The system shall offer local copies only while its configuration enables them (`FORTUNA_SYNC_ENABLED`, off by default), and shall refuse to start with them enabled unless it runs on PostgreSQL with Heimdall sign-in and local accounts disabled; it shall say whether they are enabled in `GET /api/server` (FR-BL-02), and while they are not it shall answer the sync routes `404 Not Found` and write no change journal |
+| FR-SY-20 | With payments enabled, the sync routes shall need the user's subscription to admit the server, as every route on the user's financial data does (FR-BL-11): otherwise `402 Payment Required`, code `subscription-required`. A grant admits the server; without payments nothing is gated |
+| FR-SY-21 | The system shall read the account's cursor before it builds a personal-data archive (FR-EX-09) and report that cursor with the finished archive, so that a local copy started from the archive takes in through the feed every change made after that read |
+| FR-SY-22 | The system shall remove, once a day, the tombstones and replay receipts older than their retention (IR-32); an account's erasure (FR-RL-12) shall remove its journal rows, counter and receipts with it, while the deletion of FR-BL-16 and a replace-mode archive import leave a tombstone for each record they remove, and the deletion of FR-BL-16 also removes the account's replay receipts and superseded-id mappings |
+| FR-SY-23 | The native core shall hold a local copy only once started as one, and keep then a replica marker with the server's address, the Heimdall subject the copy was made for and the cursor, which it reports, so that the client replays the outbox only under that subject's session (BR-60); a replica operation (§5.13) other than starting a copy shall answer `409 Conflict`, code `not-a-replica`, outside a local copy |
+| FR-SY-24 | The native core shall take, when a local copy is started, a device key of 32 random bytes, which the client keeps in the platform's secure store beside the session token, keep only its hash, and open a session on the copy with that key and no password. The key authenticates the client to the core; the database file is not encrypted on disk, as in free local mode |
+| FR-SY-25 | The native core shall fill the assigned-identifier map (FR-SY-10) for every write it executes, with the identifiers it assigned, derived records' included, and return it with the response |
+| FR-SY-26 | In a local copy, the native core shall record each successful write in its outbox in the same transaction as the write — sequence, replay identifier, method, route, query, body (an upload with its bytes, file name and content type), the assigned-identifier map and the base version of each record the write targets — so that a write and its entry commit together or not at all; reads, exports, reports and refused writes shall add no entry |
+| FR-SY-27 | The native core shall keep, for each record of a local copy, the version the server last delivered or returned for it, and take an outbox entry's base versions from them |
+| FR-SY-28 | The native core shall refuse in a local copy, with `409 Conflict`, code `replica-server-only`, doing no work and adding no outbox entry, every route the client sends to the server instead: the file imports (Excel, PDF), the import jobs, their retry and review, reconciliation, recording a manual exchange rate, the personal-data import, erasure, and the local-account routes |
+| FR-SY-29 | The native core shall give the client its pending outbox entries in order, and settle an entry the server accepted: store the versions the server returned, rewrite each superseded identifier in every record that refers to it and then remove the device's record, and remove each dropped record |
+| FR-SY-30 | The native core shall move an entry the server refused to a conflict list, with the server's status and message, and with it, unsent, every later pending entry whose route or body names a record a moved entry touched or created, transitively, with the reason "depends on a refused change"; only then, in the same operation, shall it take in the server's current state of the records the refused entry touched or created (FR-SY-08), which no pending entry then touches. It shall list conflicts oldest first, so a dependent change is redone after the one it depends on, record the new reason of a conflict redone and refused again, and remove a conflict only when the client reports it redone, bringing in the server's answer (the superseded ids rewritten and the records the client read applied at their versions, with no base version substituted), or the user discards it |
+| FR-SY-31 | The native core shall apply a page of feed entries verbatim — an upsert by public identifier keeping the server's timestamps, lifecycle state and server-owned fields through the archive's record mapping, or a purge — applying a profile entry to the core's own profile as the archive import does, running no business rule, adding no outbox entry, and storing each record's version and the new cursor; it shall refuse a page with `409 Conflict`, code `outbox-not-empty`, while any outbox entry is pending |
+| FR-SY-32 | After the last page of a catch-up, the native core shall recompute the statement offsets of every statement whose record or charges changed in it, so that its totals equal the server's stored ones; applying an entry twice shall leave the copy as applying it once |
+| FR-SY-33 | The native core shall start a local copy only in an empty database, by importing the archive of FR-SY-21 (FR-EX-16, natively) in replica mode, which skips the import jobs and imported records, and recording the cursor reported with it |
+| FR-SY-34 | The native core shall, on the client's request, either end a local copy keeping its data — its pending changes stay applied, its outbox and conflict list are dropped once the client has told the user how many changes will not reach the server, and it becomes free local data that a local account then opens — or erase the copy and its device key, with or without the device key (a copy whose key is lost is forgotten), refusing while entries are pending unless the client says to discard them (`discardPending`); in a database with no copy and no local account, forgetting clears leftovers as the start's own rule defines them — any leftover work row of a copy (outbox, conflict, statement to recompute or id to refresh), more than one profile, or records no single profile can adopt — erasing every profile as an erasure does and every work row with them, and it refuses, touching nothing, the data a copy ended keeping (exactly one profile and no work row, which the next local account opens), an empty database and a local account |
+| FR-SY-35 | With sync on, the server shall refuse, before it runs, every write that carries a replay id unless it also carries the sending copy's feed cursor and that cursor names the caller's current account: a missing or malformed cursor with 400 `invalid-cursor`, and a cursor of another account — a copy taken before the account was erased — with 409 `copy-account-erased`, so a copy's unsent changes never reach the new, empty account of a person who erased theirs. |
+| FR-SY-36 | The native core shall answer, without a session, whether it holds a local copy, a local account, the data a copy ended keeping (which the next local account opens), or rows no account there can open, using the same rule its start uses — a start is refused whenever it holds any of them — so that a client can decide before downloading the server's archive |
 
 ---
 
@@ -520,6 +624,7 @@ erDiagram
 | PublicId | `uuid` | Required, unique | External identifier. |
 | ExternalSubject | `text` | Unique, nullable | The Heimdall subject claim this profile was provisioned from. Null for a local-account-only profile. |
 | DisplayName | `varchar(200)` | Required | Shown in the client; sourced from the token on provisioning. |
+| Email | `varchar(320)` | Nullable | The Heimdall identity's address, read from Heimdall with the person's token; used only for billing (FR-BL-21). Null for a local-account profile. |
 | DisplayCurrencyId | `bigint` | FK → Currency, required | The currency multi-currency aggregates default to. |
 | IsDeleted | `boolean` | Required, default false | Soft-deletion flag. |
 | CreatedAt / UpdatedAt | `timestamptz` | Required | Lifecycle timestamps. |
@@ -760,6 +865,114 @@ required for owner-scoped audit reads but contains no audit facts itself. Accoun
 this mapping; audit rows have no user foreign key, name, external subject, credential or record
 content and therefore remain append-only without continuing to identify the erased person.
 
+### 4.13 Subscription and Billing Event Fields
+
+| Subscription field | Type | Constraints | Description |
+| --- | --- | --- | --- |
+| Id | `bigint` | PK | Internal key. Not addressable: a profile has at most one. |
+| UserId | `bigint` | FK → User, unique | The profile it belongs to. |
+| Source | `smallint` | Required | `Paid` (through Moneta) or `Grant` (UC-90). |
+| Plan | `smallint` | Required | `Sync` or `SyncOpenFinance` (§4.13.1). |
+| Period | `smallint` | Nullable | `Monthly` or `Yearly`; none for a grant. |
+| State | `smallint` | Required | §4.13.2. |
+| CurrentPeriodEndsAt | `timestamptz` | Nullable | The end of the period paid, or of a grant; none for a grant with no end. |
+| CancelsAtPeriodEnd | `boolean` | Required | Cancelled, holding its plan until the period end. |
+| ScheduledPlan / ScheduledPeriod / ScheduledAt | `smallint` / `smallint` / `timestamptz` | Nullable | A change Moneta applies at the period end. |
+| ProviderSubscriptionId / ProviderCustomerId | `varchar(200)` | Nullable | Moneta's identifiers; none for a grant. |
+| EndedAt | `timestamptz` | Nullable | When it ended. |
+| DataDeletesAt / DataDeletedAt | `timestamptz` | Nullable | When the server data is, or was, deleted (FR-BL-16). |
+| EndEmailSentAt / WarningEmailSentAt | `timestamptz` | Nullable | The emails of FR-BL-17. |
+| LastEventAt | `timestamptz` | Nullable | When the last Moneta event applied occurred; older events are not applied. |
+| UpdatedAt | `timestamptz` | Required, concurrency token | Last change. |
+
+| Billing Event field | Type | Constraints | Description |
+| --- | --- | --- | --- |
+| Id | `bigint` | PK | Internal key. |
+| Provider / ProviderEventId | `varchar(50)` / `varchar(200)` | Required, unique together | Moneta's event, recorded once (FR-BL-06). |
+| EventType | `varchar(100)` | Required | As Moneta names it; recorded, never acted on. |
+| OccurredAt / ReceivedAt | `timestamptz` | Required | When Moneta and Fortuna saw it. |
+| UserId | `bigint` | FK → User, nullable | The profile it applied to; cleared on erasure. |
+| Applied | `boolean` | Required | Whether it changed the subscription. |
+
+A user's erasure (UC-78) removes their subscription and clears `UserId` on their billing events, which hold
+nothing else about them.
+
+#### 4.13.1 Plans
+
+| Plan | Moneta code | Attachments | Connections | Open Finance | Monthly | Yearly |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Sync` | `sync` | 1 GiB | 0 | No | $4 / R$ 19,90 | $40 / R$ 199,00 |
+| `SyncOpenFinance` | `sync-open-finance` | 1 GiB | 5 | Yes | $10 / R$ 49,90 | $100 / R$ 499,00 |
+
+The allowances are Fortuna's, in code; 1 GiB is 1 073 741 824 bytes. The prices are the amounts in Moneta's
+catalogue, shown here as the owner set them; Fortuna reads them from Moneta (FR-BL-02) and never from this
+table. There is no free trial.
+
+#### 4.13.2 Subscription States
+
+| State | From Moneta's state | Admits the server | Pluggy synchronization | The app says |
+| --- | --- | --- | --- | --- |
+| `Active` | Active, Trialing | Yes | Yes, with Open Finance | The plan, and the renewal or the end if cancelled |
+| `PastDue` | PastDue | Yes | Yes, with Open Finance | The payment is late; Moneta retries it |
+| `Suspended` | Suspended (`Unpaid`) | Yes | No (FR-BL-13) | The payment is overdue; pay it in the customer area |
+| `Ended` | Canceled, IncompleteExpired, TrialEnded, Paused | No | No | The date the server data is deleted |
+
+A grant is `Active` until its end, then `Ended`. A subscription is **live** while it is not `Ended`. Moneta's
+`Incomplete` and unknown states are recorded and not applied.
+
+### 4.14 Sync Fields
+
+The tables below hold what §3.16 needs. Their exact layouts — types, keys and indexes — are the plans' to
+settle.
+
+| Sync Change field (`sync_change`) | Type | Constraints | Description |
+| --- | --- | --- | --- |
+| UserId | `bigint` | FK → User, nullable | The account; none for an exchange rate (FR-SY-05). |
+| Resource | `text` | Required | The record's kind, as the personal-data archive names it. |
+| PublicId | `uuid` | Required, unique with the account and resource | The record: one row per record. |
+| Sequence | `bigint` | Required | The record's version (FR-SY-03), replaced on every write. |
+| Kind | `smallint` | Required | `Upsert`, or `Purge` for a tombstone. |
+| ReplayId | `text` | Nullable | The replay identifier of the request that last changed the record (FR-SY-17). |
+| ChangedAt | `timestamptz` | Required | When; a tombstone's retention counts from it (FR-SY-09). |
+
+| Sync Account field (`sync_account`) | Type | Constraints | Description |
+| --- | --- | --- | --- |
+| UserId | `bigint` | FK → User, unique, nullable | The account whose counter it is; one row with none is the exchange rates' counter. |
+| LastSequence | `bigint` | Required | The last sequence taken. Updated inside every write's transaction, its row lock orders the account's writes (FR-SY-02). |
+| RemovedThrough | `bigint` | Required | The sequence of the newest tombstone removed; a cursor before it is answered `410 Gone` (FR-SY-09). |
+
+| Replay Receipt field | Type | Constraints | Description |
+| --- | --- | --- | --- |
+| UserId | `bigint` | FK → User, required | The account. |
+| ReplayId | `text` | Required, unique with the account | The `Fortuna-Replay-Id` of the write. |
+| Status / Headers / Body | — | Required | The answer the write was given, repeated to a repeat (FR-SY-16). |
+| CreatedAt | `timestamptz` | Required | Its retention counts from it (90 days by default). |
+
+The native core keeps a local copy's state in its own schema (IR-26):
+
+| Replica field | Description |
+| --- | --- |
+| ServerAddress | The server the copy syncs with. |
+| Subject | The Heimdall subject the copy was made for (FR-SY-23). |
+| Cursor | The feed cursor after the last page applied. |
+| DeviceKeyHash | The device key's hash (FR-SY-24). |
+| Record versions | Each record's version, as the server last delivered or returned it (FR-SY-27); how they are stored is the plans'. |
+
+| Outbox Entry field (`native_replica_outbox`) | Description |
+| --- | --- |
+| Sequence | The entry's order; entries are replayed in it. |
+| ReplayId | Sent as `Fortuna-Replay-Id`. |
+| Method / Route / Query / Body | The request, as the client sent it to the core; an upload keeps its bytes, file name and content type. |
+| AssignedIds | The role → identifier map the core filled (FR-SY-25). |
+| BaseVersions | The version of each record the write targets, sent as `If-Match`. |
+| CreatedAt | When the write was made. |
+
+| Conflict field | Description |
+| --- | --- |
+| The entry | The refused outbox entry's replay identifier, request, assigned identifiers and creation time. |
+| Status / Reason | The server's status and message, or "depends on a refused change" for an entry moved with one; replaced when a redo is refused again (FR-SY-30). |
+| RefusedAt | When the server refused it. |
+
 ---
 
 ## 5. HTTP and Native Interface Overview
@@ -774,7 +987,7 @@ request is `{"token":"...","route":{...},"query":{...},"body":{...}}`; `body` is
 HTTP JSON body. Anonymous local-account operations may pass that body directly. Every response uses
 the matching HTTP numeric status and camel-case output envelope.
 
-There are 116 generated offline route exports. `fortuna_capabilities` returns the method, path,
+There are 118 generated offline route exports. `fortuna_capabilities` returns the method, path,
 area, symbol and long-running flag of each one the native core implements (`operations`), the same
 fields plus a reason for each one it exports but does not implement (`notImplemented`), and the
 unavailable route families (`unavailable`). An export that is not implemented always answers `501`
@@ -784,9 +997,11 @@ plans, statements, recurring materialization, budget consumption, goal progress 
 reconciliation; [Use Case Specification §1.4](Use%20Case%20Specification%20Document.md) lists them
 by use case. Connected `/api/auth/**`,
 Pluggy data-source and connection routes, remote exchange-rate synchronization and host-only health
-routes, hosted processing-consent routes, plus the administrator-only `DELETE /api/users/{id}`, are
-deliberately not generated. The native equivalents for health and local recovery are
-`fortuna_health` and the recovery-code operations; native manual entry needs no consent.
+routes, hosted processing-consent routes, the sync routes (§5.12), plus the administrator-only
+`DELETE /api/users/{id}`, are deliberately not generated. The native equivalents for health and local
+recovery are `fortuna_health` and the recovery-code operations; native manual entry needs no consent. The
+native core's replica operations (§5.13) are core-only exports: they have no HTTP route, are not
+generated from the OpenAPI document, and are not among the 118.
 
 ### 5.1 Identity Endpoints
 
@@ -796,6 +1011,8 @@ deliberately not generated. The native equivalents for health and local recovery
 | PUT | `/api/me` | Update display name and display currency | FR-ID-05 |
 | POST | `/api/me/data-export` | Queue a complete, expiring personal-data archive | FR-EX-09 … FR-EX-14 |
 | GET | `/api/me/data-export/{jobId}` | Read progress or retrieve the owner's finished archive | FR-EX-15 |
+| POST | `/api/me/data-import` | Queue the restore of a personal-data archive, in `empty` or `replace` mode | FR-EX-16 … FR-EX-21 |
+| GET | `/api/me/data-import/{jobId}` | Read an archive import's progress and outcome | FR-EX-16 |
 | POST | `/api/me/erasure` | Irreversibly erase the caller and every record they own after exact confirmation | FR-ID-36, FR-ID-37, FR-RL-12, FR-RL-13 |
 | GET | `/api/me/consents` | Report recognized purposes, current versions and the caller's decisions | FR-ID-38, FR-ID-42 |
 | POST | `/api/me/consents` | Explicitly grant a named current processing-consent version | FR-ID-39 |
@@ -953,6 +1170,72 @@ The liveness `contractVersion` is the OpenAPI `info.version`, not an assembly or
 client can therefore reject an incompatible contract before using a domain endpoint without
 receiving deployment detail that it cannot act on.
 
+### 5.11 Plans and Billing Endpoints
+
+| Method | Path | Description | Requirement |
+| --- | --- | --- | --- |
+| GET | `/api/server` | Whether payments are enabled, and the plans with their allowances and prices; whether the instance offers local copies — *anonymous* | FR-BL-01 … FR-BL-03, FR-SY-19 |
+| GET | `/api/subscription` | The acting user's subscription, usage and deletion date | FR-BL-10 |
+| POST | `/api/subscription/checkout` | Start a Moneta hosted checkout for a plan and period | FR-BL-05 |
+| POST | `/api/subscription/change` | Change a paid subscription's plan or period, on Moneta's timing | FR-BL-07 |
+| POST | `/api/subscription/cancellation` | Cancel a paid subscription at the period end | FR-BL-08 |
+| POST | `/api/subscription/portal` | A session link to Moneta's customer area | FR-BL-09 |
+| POST | `/api/billing/moneta/webhook` | Apply a Moneta event — *anonymous, signed by Moneta* | FR-BL-06 |
+| GET | `/api/users` | The user profiles and their subscriptions, paged — *instance administrator* | FR-BL-23 |
+| PUT | `/api/users/{id}/grant` | Grant a user a plan — *instance administrator* | FR-BL-19 |
+| DELETE | `/api/users/{id}/grant` | Remove a user's grant — *instance administrator* | FR-BL-19 |
+
+With payments disabled, every route of this table but `GET /api/server` answers `404 Not Found`. The native
+core generates none of them: local mode has no plans, and a client in local mode reads the plans from the
+hosted instance it would subscribe on. The native core does generate and implement the two archive-import
+routes of §5.1.
+
+Every refusal of FR-BL-11 to FR-BL-14 and FR-BL-22 carries its code in the failure envelope's `data.code`,
+beside the message, so a client tells them apart without reading the text.
+
+### 5.12 Sync Endpoints and Headers
+
+| Method | Path | Description | Requirement |
+| --- | --- | --- | --- |
+| GET | `/api/sync/changes?after={cursor}&limit={n}` | The account's changes after a cursor, then the exchange rates', with the new cursor and `hasMore` | FR-SY-06, FR-SY-07, FR-SY-09 |
+| GET | `/api/sync/records?ids=…` | The current body and version of chosen records, or *purged* | FR-SY-08 |
+
+| Header | Direction | Meaning | Requirement |
+| --- | --- | --- | --- |
+| `Fortuna-Assigned-Ids` | Request, on any write | The role → public identifier map of the records the write creates | FR-SY-10 … FR-SY-12 |
+| `Fortuna-Replay-Id` | Request, on a replayed write | The outbox entry's identifier; a repeat is answered from its receipt | FR-SY-16, FR-SY-17 |
+| `Fortuna-Copy-Cursor` | Request, on a replayed write | The feed cursor of the copy sending it: a missing or malformed one answers `400`, one of another account (the copy's account was erased) `409`, before the write runs | FR-SY-35 |
+| `If-Match` | Request, on a replayed update, delete, restore or purge | The version the device based the change on; a greater current version answers `412` | FR-SY-15 |
+| `Fortuna-Versions` | Response, on every write | The new version of each record changed, the identifiers purged, and the versions reported without the write having changed the record (*observed*); past 1 000 records, the write's range of the change feed | FR-SY-14 |
+| `Fortuna-Superseded` | Response, on a write that matched a natural key | `{deviceId: serverId}` for each assigned identifier the server replaced with an existing record's | FR-SY-13 |
+
+The sync routes are server-only: the native core generates neither, and an instance whose
+`FORTUNA_SYNC_ENABLED` is off answers them `404 Not Found` (FR-SY-19). The headers are part of the contract published in
+`docs/openapi/fortuna.json`; a client in server-only mode sends none of them, and its writes behave as
+before. The refusals `409 id-taken`, `412 changed-since`, `409 copy-account-erased` and `400 invalid-cursor` carry
+their code in the failure envelope's `data.code`.
+
+### 5.13 Native Replica Operations
+
+These are core-only exports (§5): a client calls them to keep a local copy, and they have no HTTP route.
+Their symbols and request shapes are the plans' to name. Every one but *Start* answers `409 Conflict`,
+code `not-a-replica`, outside a local copy (FR-SY-23); in a local copy, the routes the client sends to the
+server answer `409 Conflict`, code `replica-server-only` (FR-SY-28).
+
+| Operation | Description | Requirement |
+| --- | --- | --- |
+| Start a local copy | Into an empty database: record the server, the subject and the device key's hash, import the archive and record its cursor | FR-SY-23, FR-SY-24, FR-SY-33 |
+| Open a local copy | A session on the copy from its device key, without a password | FR-SY-24 |
+| Read the replica | Whether the database holds a local copy, and its server, subject and cursor | FR-SY-23 |
+| Read the outbox | The pending entries, in order | FR-SY-26, FR-SY-29 |
+| Settle an entry | Store the server's versions, rewrite superseded identifiers, remove dropped records | FR-SY-27, FR-SY-29 |
+| Refuse an entry | Move it, and the later entries that depend on it, to the conflict list, then take in the server's records | FR-SY-30 |
+| List, update and remove conflicts | Oldest first; a new reason; settled when redone, bringing in the server's answer (superseded ids rewritten, records applied at their versions, no base version substituted), or discarded | FR-SY-30 |
+| Apply feed entries | A page applied verbatim, refused while the outbox is not empty; offsets recomputed after the last page | FR-SY-31, FR-SY-32 |
+| End a local copy | Keep the data as free local data and drop the outbox and the conflict list | FR-SY-34 |
+| Erase a local copy | Remove the copy and its device key, with or without the key; refused while entries are pending unless the client says to discard them | FR-SY-34 |
+| Read what the core holds | Before a start, without a session: a copy, a local account, kept data, rows no account can open, or nothing, by the start's own rule | FR-SY-36 |
+
 ---
 
 ## 6. Non-Functional Requirements
@@ -997,6 +1280,10 @@ receiving deployment detail that it cannot act on.
 | NFR-36 | Responsiveness | Native long-running operations (the personal data archive) shall return an accepted job with progress immediately; callers shall monitor completion through the generated job retrieval operations rather than block the calling thread |
 | NFR-37 | Compatibility | Every integer enum published in OpenAPI shall include an `x-enum-varnames` entry whose names align positionally with its values, so generated clients preserve the domain vocabulary without changing the integer wire format |
 | NFR-38 | Privacy | The hosted API shall log the start of every request with its client IP address, taking the address from `X-Forwarded-For` only when the connection comes from a configured trusted proxy; the address shall be kept only in the application logs, never in the database, an audit entry or an export |
+| NFR-39 | Consistency | The change feed shall deliver an account's changes in the order they committed; a client that reads it from a cursor until no more remain shall have received every change committed before its last read, none missed for having committed in the same instant as another, each record in its latest state, and each purge as a tombstone |
+| NFR-40 | Idempotency | A replayed write shall take effect once however often it is sent (while its receipt exists) — after a lost response, a retry, or a crash between the write and its receipt — and produce no duplicate; applying a feed entry to the native core twice shall leave the copy as applying it once |
+| NFR-41 | Data Integrity | In a local copy, no write shall be applied without its outbox entry, no entry shall be lost unsent, no entry the server refused shall leave the device but through the conflict list (BR-59), and no server change shall be applied over a pending one (BR-61) |
+| NFR-42 | Capacity | The change journal shall hold at most one row per synced record, so that it grows no faster than the data; tombstones and replay receipts are bounded by their retention |
 
 ---
 
@@ -1018,13 +1305,27 @@ receiving deployment detail that it cannot act on.
 | Configure the instance and its integrations | ❌ | ❌ | ✅ | ❌ |
 | Manage user access to the instance | ❌ | ❌ | ⚠️ through Heimdall, not through Fortuna | ❌ |
 | Create a local account, authenticate it, consume a recovery code | ❌ | ⚠️ creation once, while none exists | ❌ | ⚠️ desktop mode only |
+| Read whether the instance takes payments, and its plans and prices | ✅ | ✅ | ✅ | ✅ |
+| Subscribe, change plan, cancel, open Moneta's customer area, read own subscription | ✅ | ❌ | ❌ | ❌ |
+| List the users and their subscriptions; grant a user a plan, remove a grant | ❌ | ❌ | ✅ | ❌ |
+| Import a personal-data archive into own account | ✅ | ✅ | ❌ | ❌ |
+| Deliver a Moneta event | ❌ | ❌ | ❌ | ⚠️ signed by Moneta |
+| Read own change feed and records by id; replay own changes with assigned identifiers, versions and replay identifiers | ⚠️ with a subscription that admits the server, a grant, or payments disabled | ❌ | ❌ | ❌ |
+| Keep a local copy in the native core (§5.13) | ⚠️ in the core, opened with the copy's device key | ❌ | ❌ | ❌ |
 | Public liveness check | ✅ | ✅ | ✅ | ✅ |
 
 **Legend:** ✅ allowed · ⚠️ allowed under the stated condition · ❌ denied.
 
 The row that matters most is *"Read or modify another user's records"*: it is `❌` in **every**
 column, administrators included. There is no role in this system that reads another person's
-financial data.
+financial data. Granting a plan (UC-90) reads and changes only the user's subscription.
+
+With payments enabled, the rows on an owner's financial data are further subject to their subscription
+admitting the server (FR-BL-11), and Open Finance to their plan (FR-BL-12, FR-BL-13).
+
+The sync routes serve only the signed-in owner's own account, on an instance with local copies enabled
+(FR-SY-19): the change feed, a record read by id and a replay never name another user's record, and an
+identifier another account uses is refused without saying whose it is (FR-SY-08, FR-SY-11).
 
 ---
 
@@ -1076,6 +1377,15 @@ Imported records, normally immutable and retained, are erased here because the d
 financial record—is being erased. The final audit entry keeps only the opaque reference, operation,
 outcome and time; deleting the mapping makes all retained entries unlinkable.
 
+**The change journal follows the records it tracks.** A hard delete, and every other purge, leaves a
+tombstone in the change journal so that a device with a local copy learns of it; the deletion of an ended
+subscription's data (FR-BL-16) and a replace-mode archive import leave one for each record they remove; the
+deletion of FR-BL-16 also removes the account's replay receipts and superseded-id mappings.
+Tombstones are kept 180 days (`FORTUNA_SYNC_TOMBSTONE_DAYS`) and replay receipts 90 days
+(`FORTUNA_SYNC_RECEIPT_DAYS`); the daily clean-up then removes them (FR-SY-09, FR-SY-16, FR-SY-22). An
+account's erasure removes its journal rows, its sequence counter and its replay receipts with the rest of
+its data. A journal row holds no record content, only what record changed and when.
+
 ---
 
 ## 9. Traceability
@@ -1097,13 +1407,15 @@ outcome and time; deleting the mapping makes all retained entries unlinkable.
 | F-11 Tabular queries | FR-RP-01, FR-TX-10, FR-TX-11 |
 | F-12 Chart aggregations with drill-down | FR-RP-02 through FR-RP-11 |
 | F-13 Forward projections | FR-PJ-01 through FR-PJ-06 |
-| F-14 Export and data portability | FR-EX-01 through FR-EX-15 |
+| F-14 Export and data portability | FR-EX-01 through FR-EX-22 |
 | F-15 Attachments | FR-AT-01 through FR-AT-11 |
 | F-16 Budgets and goals | FR-PL-01 through FR-PL-07 |
 | F-17 Identity and isolation | FR-ID-01 through FR-ID-08, FR-ID-16 through FR-ID-57 |
 | F-18 Desktop offline account | FR-ID-09 through FR-ID-15 |
 | F-19 Asynchronous operations | FR-IM-03, FR-IM-04, FR-IM-05, FR-IM-21, FR-IM-22, FR-CU-05, FR-EX-04, FR-EX-09 |
 | F-20 Two-stage deletion, account erasure and audit | FR-RL-01 through FR-RL-13, FR-IM-23 |
+| F-21 Plans and billing | FR-BL-01 through FR-BL-24, FR-EX-16 through FR-EX-22 |
+| F-22 Local copies synced with the server | FR-SY-01 through FR-SY-36 |
 
 ### 9.2 Business Rule → Requirements
 
@@ -1155,3 +1467,19 @@ outcome and time; deleting the mapping makes all retained entries unlinkable.
 | BR-44 Consent text is versioned | FR-ID-38, FR-ID-39 |
 | BR-45 Withdrawal stops external access, not local use or history | FR-ID-41, FR-ID-43, FR-IM-16 |
 | BR-46 Every request is logged with its client IP address | NFR-38 |
+| BR-47 Only the server and Open Finance are paid | FR-BL-01, FR-BL-11 through FR-BL-14 |
+| BR-48 Two plans, priced in Moneta's catalogue, no trial | FR-BL-02, FR-BL-03, §4.13.1 |
+| BR-49 Moneta decides payment | FR-BL-05 through FR-BL-09, FR-BL-18 |
+| BR-50 Moneta times a change; a smaller plan at the period end | FR-BL-07, FR-BL-15 |
+| BR-51 A late payment changes nothing; a suspension pauses Open Finance | FR-BL-13, §4.13.2 |
+| BR-52 An ended subscription keeps the data 30 days | FR-BL-15 through FR-BL-18 |
+| BR-53 Refunds follow Moneta's rules | FR-BL-09, FR-BL-24 |
+| BR-54 Only the administrator grants a plan | FR-BL-19, FR-BL-23 |
+| BR-55 Self-hosting is free | FR-BL-01 |
+| BR-56 Data moves between device and server whole | FR-EX-16 through FR-EX-22 |
+| BR-57 Subscribing needs a Heimdall identity in Fortuna's scope | FR-BL-05, FR-BL-21 |
+| BR-58 The server wins | FR-SY-15, FR-SY-18, FR-SY-30 |
+| BR-59 Nothing applied on a device is dropped unsent or refused unseen | FR-SY-26, FR-SY-29, FR-SY-30, NFR-41 |
+| BR-60 Changes are replayed only under the same subject | FR-SY-23 |
+| BR-61 A server change never overwrites an unsent device change | FR-SY-31, NFR-41 |
+| BR-62 Local copies only on Heimdall-signed PostgreSQL instances | FR-SY-19 |

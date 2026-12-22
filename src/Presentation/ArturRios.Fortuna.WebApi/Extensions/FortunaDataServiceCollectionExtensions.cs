@@ -1,6 +1,7 @@
 using ArturRios.Fortuna.Data.Accounts;
 using ArturRios.Fortuna.Data.Attachments;
 using ArturRios.Fortuna.Data.Auditing;
+using ArturRios.Fortuna.Data.Billing;
 using ArturRios.Fortuna.Data.Cards;
 using ArturRios.Fortuna.Data.Classification;
 using ArturRios.Fortuna.Data.Configuration;
@@ -13,11 +14,13 @@ using ArturRios.Fortuna.Data.Planning;
 using ArturRios.Fortuna.Data.Projections;
 using ArturRios.Fortuna.Data.Reporting;
 using ArturRios.Fortuna.Data.Seeding;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Transactions;
 using ArturRios.Fortuna.Data.Users;
 using ArturRios.Fortuna.Shared.Accounts;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Auditing;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Cards;
 using ArturRios.Fortuna.Shared.Classification;
 using ArturRios.Fortuna.Shared.Currencies;
@@ -29,10 +32,12 @@ using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Planning;
 using ArturRios.Fortuna.Shared.Projections;
 using ArturRios.Fortuna.Shared.Reporting;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Transactions;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Fortuna.WebApi.Configuration;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace ArturRios.Fortuna.WebApi.Extensions;
 
@@ -49,6 +54,14 @@ public static class FortunaDataServiceCollectionExtensions
         services.AddSingleton(new DatabaseDiagnosticsOptions(
             SensitiveDataLogging: false,
             DetailedErrors: !environment.IsProduction()));
+        // One writer for the process: it holds the per-transaction lock memory every context of a request shares.
+        services.AddSingleton<SyncJournalWriter>();
+        services.AddScoped<ISyncVersionReader, EfSyncVersionReader>();
+        services.AddScoped<ISyncFeedReader, EfSyncFeedReader>();
+        services.AddScoped<ISyncSupersededStore, EfSyncSupersededStore>();
+        services.AddScoped<ISyncCleanupStore, EfSyncCleanupStore>();
+        services.AddScoped<IReplayReceiptStore, EfReplayReceiptStore>();
+        services.AddScoped<IAssignedIdChecker, EfAssignedIdChecker>();
         services.AddDbContext<AppDbContext>((_, database) => DatabaseProvider.Configure(
             database,
             options.DataDatabaseType,
@@ -226,6 +239,14 @@ public static class FortunaDataServiceCollectionExtensions
         services.AddScoped<IPersonalDataExportStore>(provider =>
             provider.GetRequiredService<EfDataExportStore>());
         services.AddScoped<IPersonalDataArchiveBuilder, EfPersonalDataArchiveBuilder>();
+        // FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES and _MAX_RECORDS replace these defaults (AddFortunaOptions).
+        services.TryAddSingleton(ArchiveReadLimits.Default);
+        services.AddScoped<IPersonalDataArchiveRestorer, EfPersonalDataArchiveRestorer>();
+        services.AddScoped<EfDataImportStore>();
+        services.AddScoped<IDataImportStore>(provider => provider.GetRequiredService<EfDataImportStore>());
+        services.AddScoped<IBackgroundJobReconciliation>(provider => provider.GetRequiredService<EfDataImportStore>());
+        services.AddScoped<IPeriodicJobReconciliation>(provider => provider.GetRequiredService<EfDataImportStore>());
+        services.AddSingleton<IPersonalDataArchiveInspector, PersonalDataArchiveInspector>();
         services.AddScoped<IImportJobRetryStore, EfImportJobRetryStore>();
         services.AddScoped<EfBackgroundJobStore>();
         services.AddScoped<IBackgroundJobStore>(provider =>
@@ -238,6 +259,12 @@ public static class FortunaDataServiceCollectionExtensions
         services.AddScoped<IUserProfileProvisioner>(provider =>
             provider.GetRequiredService<EfUserProfileStore>());
         services.AddScoped<IUserErasureStore, EfUserErasureStore>();
+        services.AddScoped<ISubscriptionStore, EfSubscriptionStore>();
+        services.AddScoped<IBillingProfiles, EfBillingProfiles>();
+        services.AddScoped<IBillingEventLedger, EfBillingEventLedger>();
+        services.AddScoped<IBillingConnectionStore, EfBillingConnectionStore>();
+        services.AddScoped<IBillingUsers, EfBillingUsers>();
+        services.AddScoped<IUserDataPurge, EfUserDataPurge>();
         services.AddScoped<EfProcessingConsentStore>();
         services.AddScoped<IProcessingConsentStore>(provider =>
             provider.GetRequiredService<EfProcessingConsentStore>());

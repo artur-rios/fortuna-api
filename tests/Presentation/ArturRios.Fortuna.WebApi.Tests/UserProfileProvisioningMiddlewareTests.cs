@@ -1,4 +1,5 @@
 using ArturRios.Fortuna.Domain.Security;
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Security;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Fortuna.WebApi.Security;
@@ -49,7 +50,7 @@ public sealed class UserProfileProvisioningMiddlewareTests
             DisplayName = "Erasing User"
         };
 
-        await middleware.InvokeAsync(context, new StubActorAccessor(actor), provisioner, Cache());
+        await middleware.InvokeAsync(context, new StubActorAccessor(actor), provisioner, Cache(), BillingOptions.Disabled, new NoGateway());
 
         Assert.True(nextCalled);
         Assert.Equal(expectedProvisioning, provisioner.Calls);
@@ -66,8 +67,8 @@ public sealed class UserProfileProvisioningMiddlewareTests
         };
         var middleware = new UserProfileProvisioningMiddleware(_ => Task.CompletedTask);
 
-        await middleware.InvokeAsync(Context("/api/me"), new StubActorAccessor(actor), provisioner, cache);
-        await middleware.InvokeAsync(Context("/api/me"), new StubActorAccessor(actor), provisioner, cache);
+        await middleware.InvokeAsync(Context("/api/me"), new StubActorAccessor(actor), provisioner, cache, BillingOptions.Disabled, new NoGateway());
+        await middleware.InvokeAsync(Context("/api/me"), new StubActorAccessor(actor), provisioner, cache, BillingOptions.Disabled, new NoGateway());
 
         Assert.Equal(1, provisioner.Calls);
     }
@@ -83,10 +84,10 @@ public sealed class UserProfileProvisioningMiddlewareTests
         };
         var middleware = new UserProfileProvisioningMiddleware(_ => Task.CompletedTask);
 
-        await middleware.InvokeAsync(Context("/api/me"), new StubActorAccessor(actor), provisioner, cache);
+        await middleware.InvokeAsync(Context("/api/me"), new StubActorAccessor(actor), provisioner, cache, BillingOptions.Disabled, new NoGateway());
         cache.Forget(actor.SubjectId);
-        await middleware.InvokeAsync(Context("/api/me"), new StubActorAccessor(actor), provisioner, cache);
-        await middleware.InvokeAsync(Context("/api/me"), new StubActorAccessor(actor), provisioner, cache);
+        await middleware.InvokeAsync(Context("/api/me"), new StubActorAccessor(actor), provisioner, cache, BillingOptions.Disabled, new NoGateway());
+        await middleware.InvokeAsync(Context("/api/me"), new StubActorAccessor(actor), provisioner, cache, BillingOptions.Disabled, new NoGateway());
 
         Assert.Equal(3, provisioner.Calls);
     }
@@ -100,6 +101,12 @@ public sealed class UserProfileProvisioningMiddlewareTests
         context.Request.Path = path;
 
         return context;
+    }
+
+    private sealed class NoGateway : IHeimdallPersonGateway
+    {
+        public Task<string?> GetEmailAsync(string bearerToken, Guid subjectId, CancellationToken cancellationToken) =>
+            Task.FromResult<string?>(null);
     }
 
     private sealed class StubActorAccessor(RequestActor? actor) : IRequestActorAccessor
@@ -121,5 +128,10 @@ public sealed class UserProfileProvisioningMiddlewareTests
             return Task.FromResult(new UserProfileSnapshot(
                 Guid.NewGuid(), externalSubject, displayName, "BRL", false, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow));
         }
+
+
+        public Task RecordEmailAsync(Guid subject, string email, CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task<bool> HasEmailAsync(Guid subject, CancellationToken cancellationToken) => Task.FromResult(false);
     }
 }

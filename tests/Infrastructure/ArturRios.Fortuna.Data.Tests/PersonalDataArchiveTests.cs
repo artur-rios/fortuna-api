@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Exports;
+using ArturRios.Fortuna.Data.Tests.Sync;
 using ArturRios.Fortuna.Domain.Accounts;
 using ArturRios.Fortuna.Domain.Attachments;
 using ArturRios.Fortuna.Domain.Auditing;
@@ -13,6 +14,7 @@ using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Domain.Users;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Exports;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Util.Test.Attributes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -200,6 +202,80 @@ public sealed class PersonalDataArchiveTests
         }
     }
 
+    [FunctionalFact]
+    public async Task GivenSyncOn_WhenArchiveBuilt_ThenManifestCarriesCursorAndSequenceReadBeforeTheBuild()
+    {
+        await using var journal = await SyncJournalDatabase.CreateAsync();
+        var data = await SyncJournalTests.SeedAsync(journal);
+        FinancialAccount account;
+        await using (var context = journal.CreateContext())
+        {
+            context.AttachRange(data.User, data.Currency, data.Category);
+            account = data.Account(context, "Checking");
+            await context.SaveChangesAsync();
+            var transaction = data.Transaction(context, account, TransactionDirection.Expense, 5m);
+            await context.SaveChangesAsync();
+            context.Attachments.Add(new Attachment(transaction, "a.txt", "text/plain", 1, "attachments/a.txt", Now));
+            await context.SaveChangesAsync();
+            await context.Database.ExecuteSqlRawAsync(
+                "UPDATE fortuna.sync_account SET last_sequence = 7 WHERE user_id IS NULL");
+        }
+
+        var before = (await journal.CounterAsync(data.User.Id))!.Value;
+        var objects = new MemoryObjectStore();
+        await objects.PutAsync("attachments/a.txt", "a");
+        long? during = null;
+        // A change journaled while the archive is being built, after its records were loaded.
+        objects.OnRead = async () =>
+        {
+            await using var context = journal.CreateContext();
+            var renamed = await context.FinancialAccounts.SingleAsync(item => item.Id == account.Id);
+            renamed.UpdateDetails("Renamed", null, FinancialAccountType.Checking, Now.AddMinutes(1));
+            await context.SaveChangesAsync();
+            during = (await journal.ChangesAsync()).Single(item => item.PublicId == account.PublicId).Sequence;
+        };
+
+        await using var reading = journal.CreatePlainContext();
+        var built = await new EfPersonalDataArchiveBuilder(reading, objects, journal.Options).BuildAsync(
+            data.User.PublicId, Now, Now.AddHours(24), CancellationToken.None);
+
+        using var archive = new ZipArchive(new MemoryStream(built.Archive!.Content, writable: false), ZipArchiveMode.Read);
+        var manifest = JsonDocument.Parse(await ReadAsync(archive, "manifest.json")).RootElement;
+        Assert.Equal(before, manifest.GetProperty("syncSequence").GetInt64());
+        Assert.True(SyncCursor.TryDecode(manifest.GetProperty("syncCursor").GetString(), out var cursor));
+        Assert.Equal(new SyncCursor(data.User.PublicId, before, 7), cursor);
+        Assert.True(during > before, $"The change made during the build is at {during}, the archive's sequence {before}.");
+    }
+
+    [FunctionalTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GivenSyncOff_WhenArchiveBuilt_ThenNoSyncFields(bool optionsGiven)
+    {
+        var path = TemporaryDatabasePath();
+        try
+        {
+            var objects = new MemoryObjectStore();
+            await using var context = CreateContext(path);
+            await context.Database.MigrateAsync();
+            var userId = await SeedAsync(context, objects);
+
+            var builder = optionsGiven
+                ? new EfPersonalDataArchiveBuilder(context, objects, SyncOptions.Disabled)
+                : new EfPersonalDataArchiveBuilder(context, objects);
+            var result = (await builder.BuildAsync(userId, Now, Now.AddHours(24), CancellationToken.None)).Archive!;
+
+            using var archive = new ZipArchive(new MemoryStream(result.Content, writable: false), ZipArchiveMode.Read);
+            var manifest = JsonDocument.Parse(await ReadAsync(archive, "manifest.json")).RootElement;
+            Assert.False(manifest.TryGetProperty("syncCursor", out _));
+            Assert.False(manifest.TryGetProperty("syncSequence", out _));
+        }
+        finally
+        {
+            SqliteTestDatabase.Delete(path);
+        }
+    }
+
     [UnitFact]
     public void GivenMappedOwnerGraph_WhenCoverageCompared_ThenEveryOwnedEntityHasAPolicy()
     {
@@ -357,16 +433,36 @@ public sealed class PersonalDataArchiveTests
             objects[key] = copy.ToArray();
         }
 
-        public Task<AttachmentReadResult> OpenReadAsync(string key, CancellationToken cancellationToken) =>
-            Task.FromResult(objects.TryGetValue(key, out var content)
+        /// <summary>Runs before every read, as the archive builder reads an attachment.</summary>
+        public Func<Task>? OnRead { get; set; }
+
+        public async Task<AttachmentReadResult> OpenReadAsync(string key, CancellationToken cancellationToken)
+        {
+            if (OnRead is not null)
+            {
+                await OnRead();
+            }
+
+            return objects.TryGetValue(key, out var content)
                 ? AttachmentReadResult.Found(new MemoryStream(content, writable: false))
-                : AttachmentReadResult.NotFound);
+                : AttachmentReadResult.NotFound;
+        }
 
         public void Remove(string key) => objects.Remove(key);
 
         public Task DeleteAsync(string key, CancellationToken cancellationToken)
         {
             objects.Remove(key);
+
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken)
+        {
+            foreach (var key in objects.Keys.Where(key => key.StartsWith(prefix, StringComparison.Ordinal)).ToArray())
+            {
+                objects.Remove(key);
+            }
 
             return Task.CompletedTask;
         }

@@ -31,8 +31,27 @@ public sealed partial class OpenApiLayerAuditTests
         "UseAuthentication", // 401 challenge (ErrorSource.Challenge, through UseAuthorization)
         "UseMiddleware<AuthenticatedActorMiddleware>", // 401 with no body (ErrorSource.Identity)
         "UseMiddleware<UserProfileProvisioningMiddleware>", // 401 with no body (ErrorSource.Identity)
+        "UseMiddleware<SubscriptionGateMiddleware>", // 402 DataOutput<BillingRefusal> on every route that is not an open path (ErrorSource.SubscriptionGate)
+        "UseSyncProtocol", // the local copy protocol's layers, listed in SyncProtocol below
         "UseAuthorization", // 401 challenge (ErrorSource.Challenge)
         "MapControllers" // MVC: the filters below, model binding, the handlers
+    ];
+
+    // UseSyncProtocol (Sync/SyncProtocolExtensions.cs), in order: the local copy protocol's headers (contract §2). Their
+    // statuses are to be documented with the sync headers, on the write routes the core also answers.
+    private static readonly string[] SyncProtocol =
+    [
+        "UseMiddleware<SyncRequestMiddleware>", // 400 DataOutput<SyncRefusal> invalid-assigned-ids; 400 DataOutput for a malformed replay id
+        "UseMiddleware<SyncReplayMiddleware>" // a receipt's stored answer; 200 DataOutput ReplayApplied (the crash rule); 503 DataOutput ReplayInProgress with Retry-After
+    ];
+
+    // AddSyncProtocol's global MVC filters, the only global filters there are, with what each answers.
+    private static readonly string[] SyncGlobalFilters =
+    [
+        "SyncRefusalExceptionFilter", // 409 id-taken, 412 changed-since, DataOutput<SyncRefusal>
+        "SyncAssignedIdsFilter", // 409 id-taken, DataOutput<SyncRefusal>
+        "SyncPreconditionFilter", // 400 DataOutput for a malformed If-Match; 412 changed-since, DataOutput<SyncRefusal>
+        "SyncSupersededVersionsFilter" // nothing: names the records a 2xx answers without changing in Fortuna-Versions
     ];
 
     // Every filter an action or controller carries, with what it answers.
@@ -41,10 +60,15 @@ public sealed partial class OpenApiLayerAuditTests
         typeof(ApiControllerAttribute), // 400 from model state, problem details for a client error (415, 403)
         typeof(ConsumesAttribute), // 415 with no body (ErrorSource.Consumes)
         typeof(ProducesResponseTypeAttribute), // nothing: metadata
+        typeof(ProducesResponseTypeAttribute<>), // nothing: metadata, typed
         typeof(RoleRequirementAttribute), // 403 ProcessOutput (ErrorSource.Role)
         typeof(InstallationAdministratorRequirementAttribute), // 403 problem details
+        typeof(BillingGateAttribute), // 402, 409, 413 DataOutput<BillingRefusal>, declared through IApiResponseMetadataProvider
         typeof(UploadLimitAttribute), // 400 DataOutput (ErrorSource.UploadLimit)
-        typeof(AllowedQueryAttribute) // 400 with the action's envelope (ErrorSource.AllowedQuery)
+        typeof(AllowedQueryAttribute), // 400 with the action's envelope (ErrorSource.AllowedQuery)
+        typeof(SyncEnabledAttribute), // 404 DataOutput while local copies are off (ErrorSource.LocalCopies)
+        typeof(RequestSizeLimitAttribute), // nothing itself: Kestrel's 413 as the body is read (ErrorSource.RequestBody)
+        typeof(ResponseCacheAttribute) // nothing: a Cache-Control header on the answer
     ];
 
     [UnitFact]
@@ -66,6 +90,7 @@ public sealed partial class OpenApiLayerAuditTests
                 .Concat(action.Value.DeclaringType!.GetCustomAttributes(inherit: true)))
             .Where(attribute => attribute is IFilterMetadata or IFilterFactory)
             .Select(attribute => attribute.GetType())
+            .Select(type => type.IsGenericType ? type.GetGenericTypeDefinition() : type)
             .Distinct()
             .ToArray();
 
@@ -88,6 +113,32 @@ public sealed partial class OpenApiLayerAuditTests
             filter => Filters.Contains(filter.GetType())));
     }
 
+    [UnitFact]
+    public void GivenTheSyncProtocol_WhenRead_ThenItsLayersAndGlobalFiltersAreTheNamedOnes()
+    {
+        var protocol = File.ReadAllText(Path.Combine(Repository(), "src", "Presentation", "ArturRios.Fortuna.WebApi",
+            "Sync", "SyncProtocolExtensions.cs"));
+        var services = File.ReadAllText(Path.Combine(Repository(), "src", "Presentation", "ArturRios.Fortuna.WebApi",
+            "Extensions", "FortunaWebApiServiceCollectionExtensions.cs"));
+
+        var layers = Layer().Matches(protocol).Select(match => match.Groups[1].Value).ToArray();
+        var filters = GlobalFilter().Matches(protocol).Select(match => match.Groups[1].Value).ToArray();
+
+        Assert.Equal(SyncProtocol, layers);
+        Assert.Equal(SyncGlobalFilters, filters);
+        // Every global filter is added in the one form read above, and the services add the protocol once.
+        Assert.Equal(filters.Length, Regex.Matches(protocol, @"Filters\.Add").Count);
+        Assert.Single(Regex.Matches(services, @"\.AddSyncProtocol\(\)"));
+    }
+
+    [UnitFact]
+    public void GivenTheSyncGlobalFilters_WhenOrdered_ThenAssignedIdsRunAfterActionFiltersAndBeforeThePrecondition()
+    {
+        // The filters an action carries (the billing gate) run at order 0, so their 402, 409 and 413 answer first; a
+        // taken id refuses the write whatever its target's version, so its 409 answers before a 412.
+        Assert.InRange(SyncAssignedIdsFilter.FilterOrder, 1, SyncPreconditionFilter.FilterOrder - 1);
+    }
+
     private static string Repository()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
@@ -102,4 +153,8 @@ public sealed partial class OpenApiLayerAuditTests
 
     [GeneratedRegex(@"app\.((?:Use\w+|Map\w+)(?:<\w+>)?)\(")]
     private static partial Regex Layer();
+
+    // A global filter, with an optional order: Filters.Add<T>() or Filters.Add<T>(T.FilterOrder).
+    [GeneratedRegex(@"Filters\.Add<(\w+)>\((?:\w+\.FilterOrder)?\)")]
+    private static partial Regex GlobalFilter();
 }

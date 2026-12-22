@@ -92,6 +92,8 @@ public sealed class PostgreSqlUserErasureTests : IAsyncLifetime
 
         public Task DeleteAsync(string key, CancellationToken cancellationToken) => Task.CompletedTask;
 
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken) => Task.CompletedTask;
+
         public Task<bool> IsReachableAsync(CancellationToken cancellationToken) => Task.FromResult(true);
 
         public Task<bool> IsHealthyAsync(CancellationToken cancellationToken) => Task.FromResult(true);

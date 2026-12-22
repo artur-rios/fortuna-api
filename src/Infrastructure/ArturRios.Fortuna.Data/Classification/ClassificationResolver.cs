@@ -1,7 +1,10 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.EntityMaps;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Classification;
+using ArturRios.Fortuna.Domain.Lifecycle;
 using ArturRios.Fortuna.Domain.Users;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Classification;
@@ -10,6 +13,9 @@ namespace ArturRios.Fortuna.Data.Classification;
 // must run inside a database transaction: a missing record is saved immediately, so a
 // concurrent creation of the same live name surfaces as a unique violation on the live-name
 // index, after which the record the other writer created is read back and reused.
+// A record created takes the id the request assigned to its role (counterparty:NAME, tag:NAME,
+// category:NAME); one found by its name is the role's natural key, so the assigned id is
+// superseded by it (FR-SY-13), before the caller's save commits the write.
 internal static class ClassificationResolver
 {
     private const int CreationAttempts = 3;
@@ -19,6 +25,7 @@ internal static class ClassificationResolver
         UserProfile user,
         string? name,
         DateTimeOffset createdAt,
+        AssignedIds ids,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(name))
@@ -30,6 +37,8 @@ internal static class ClassificationResolver
 
         return await GetOrCreateAsync(
             context,
+            ids,
+            SyncRoles.Counterparty(normalizedName),
             () => context.Counterparties.SingleOrDefaultAsync(item =>
                 item.UserId == user.Id &&
                 item.NormalizedName == normalizedName &&
@@ -45,6 +54,7 @@ internal static class ClassificationResolver
         UserProfile user,
         IReadOnlyCollection<string> names,
         DateTimeOffset createdAt,
+        AssignedIds ids,
         CancellationToken cancellationToken)
     {
         var requested = names
@@ -57,6 +67,8 @@ internal static class ClassificationResolver
             var normalizedName = Normalize(name);
             tags.Add(await GetOrCreateAsync(
                 context,
+                ids,
+                SyncRoles.Tag(normalizedName),
                 () => context.Tags.SingleOrDefaultAsync(item =>
                     item.UserId == user.Id &&
                     item.NormalizedName == normalizedName &&
@@ -70,17 +82,25 @@ internal static class ClassificationResolver
         return tags;
     }
 
+    /// <summary>
+    ///     The user's live root category named <paramref name="name" />, created when missing; its role is
+    ///     <paramref name="role" />, by default <c>category:NAME</c>.
+    /// </summary>
     public static Task<Category> GetOrCreateRootCategoryAsync(
         AppDbContext context,
         UserProfile user,
         string name,
         DateTimeOffset createdAt,
-        CancellationToken cancellationToken)
+        AssignedIds ids,
+        CancellationToken cancellationToken,
+        string? role = null)
     {
         var normalizedName = Normalize(name);
 
         return GetOrCreateAsync(
             context,
+            ids,
+            role ?? SyncRoles.Category(normalizedName),
             () => context.Categories.SingleOrDefaultAsync(item =>
                 item.UserId == user.Id &&
                 item.ParentId == null &&
@@ -96,21 +116,26 @@ internal static class ClassificationResolver
 
     private static async Task<TEntity> GetOrCreateAsync<TEntity>(
         AppDbContext context,
+        AssignedIds ids,
+        string role,
         Func<Task<TEntity?>> find,
         Func<TEntity> create,
         string liveNameIndex,
         CancellationToken cancellationToken)
-        where TEntity : class
+        where TEntity : RecordLifecycleEntity
     {
         for (var attempt = 1; ; attempt++)
         {
             var existing = await find();
             if (existing is not null)
             {
+                ids.Supersede(role, existing.PublicId);
+
                 return existing;
             }
 
             var created = create();
+            AssignedIdentifiers.ApplyNaturalKey(created, ids, role);
             context.Add(created);
             try
             {

@@ -5,6 +5,7 @@ using ArturRios.Fortuna.Shared.Ingestion;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.WebApi.Filters;
 using ArturRios.Fortuna.WebApi.Requests;
+using ArturRios.Fortuna.WebApi.Sync;
 using ArturRios.Output;
 using ArturRios.Util.WebApi.Security.Attributes;
 using Microsoft.AspNetCore.Mvc;
@@ -13,6 +14,7 @@ namespace ArturRios.Fortuna.WebApi.Controllers;
 
 [ApiController]
 [Route("api/imports")]
+[RetriedOnDeadlock]
 public sealed class ImportsController(
     UploadLimits uploadLimits) : FortunaController
 {

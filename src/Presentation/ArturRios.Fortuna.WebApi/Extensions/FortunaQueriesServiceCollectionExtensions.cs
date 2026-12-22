@@ -54,6 +54,12 @@ public static class FortunaQueriesServiceCollectionExtensions
         services.AddValidatedQueryHandler<GetGoalProgressQuery,
             GoalProgressDetailOutput, GetGoalProgressQueryHandler,
             GetGoalProgressQueryValidator>();
+        services.AddScoped<IQueryHandlerAsync<GetServerQuery, ServerQueryOutput>, GetServerQueryHandler>();
+        services.AddScoped<IQueryHandlerAsync<GetSyncChangesQuery, SyncChangesQueryOutput>,
+            GetSyncChangesQueryHandler>();
+        services.AddScoped<IQueryHandlerAsync<GetSyncRecordsQuery, SyncRecordsQueryOutput>,
+            GetSyncRecordsQueryHandler>();
+        services.AddScoped<IQueryHandlerAsync<GetSubscriptionQuery, SubscriptionQueryOutput>, GetSubscriptionQueryHandler>();
         services.AddScoped<IQueryHandlerAsync<ListSupportedCurrenciesQuery,
             ListSupportedCurrenciesQueryOutput>, ListSupportedCurrenciesQueryHandler>();
         services.AddValidatedQueryHandler<GetCurrencyByCodeQuery,
@@ -133,6 +139,8 @@ public static class FortunaQueriesServiceCollectionExtensions
         services.AddValidatedQueryHandler<GetConnectionByIdQuery,
             ConnectionOutput, GetConnectionByIdQueryHandler,
             GetConnectionByIdQueryValidator>();
+        services.AddValidatedPaginatedQueryHandler<ListUsersQuery,
+            UserSummaryOutput, ListUsersQueryHandler, ListUsersQueryValidator>();
         services.AddValidatedPaginatedQueryHandler<ListConnectionsQuery,
             ConnectionOutput, ListConnectionsQueryHandler,
             ListConnectionsQueryValidator>();
@@ -145,6 +153,9 @@ public static class FortunaQueriesServiceCollectionExtensions
         services.AddValidatedQueryHandler<GetPersonalDataExportQuery,
             PersonalDataExportQueryOutput, GetPersonalDataExportQueryHandler,
             GetPersonalDataExportQueryValidator>();
+        services.AddValidatedQueryHandler<GetPersonalDataImportQuery,
+            PersonalDataImportQueryOutput, GetPersonalDataImportQueryHandler,
+            GetPersonalDataImportQueryValidator>();
         services.AddValidatedPaginatedQueryHandler<ListImportJobsQuery,
             ImportJobOutput, ListImportJobsQueryHandler,
             ListImportJobsQueryValidator>();

@@ -7,6 +7,144 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.6.0] - 2026-12-22
+
+### Added
+
+- Plans and billing through Moneta on a hosted instance, behind `FORTUNA_PAYMENTS_ENABLED` (off by default: nothing
+  is gated and every billing route but `GET /api/server` answers `404`; UC-83 … UC-91).
+  - **Plans:** `Sync` and `SyncOpenFinance` (1 GiB of attachments; 0 and 5 connections). `GET /api/server`
+    answers whether payments are on and, if so, the plans and their prices from Moneta's catalogue.
+  - **Subscription:** `GET /api/subscription`, `POST /api/subscription/checkout`, `/change`, `/cancellation` and
+    `/portal` read, start, change and cancel it, and open Moneta's customer area.
+  - **Moneta's events:** `POST /api/billing/{provider}/webhook` applies the signed events to the subscription
+    and its ledger. A second paid subscription that goes live while one is live (two checkouts paid at once) never
+    replaces it: it is recorded, not applied, and logged at Error for the owner to refund or cancel at Moneta,
+    unless Moneta says the one held was already cancelled. A live event on a price that maps to no plan is logged at
+    Error too.
+  - **Gates:** a user without a subscription, with an unpaid one, or past a plan's limit is refused with the codes
+    `subscription-required`, `open-finance-required`, `payment-overdue`, `connection-limit`, `attachment-quota`
+    and `billing-unavailable`; the checkout, change and cancellation answer `subscription-exists`,
+    `no-paid-subscription` and `paid-subscription-live`. Retrying a failed Pluggy synchronization
+    (`POST /api/import-jobs/{id}/retry`) is refused as `/sync` is, and a synchronization queued before a suspension
+    or a move to a plan without Open Finance fails with that reason.
+  - **Cancellation:** a cancellation Moneta refuses because it already cancelled the subscription (an end event
+    Fortuna missed) ends it here and answers `202` with that date.
+  - **Grants:** an administrator lists the users with their subscriptions (`GET /api/users`) and grants a plan to a
+    user or removes it (`PUT` and `DELETE /api/users/{id}/grant`). A grant keeps the Moneta customer, so a past
+    payer still opens the customer area.
+  - **Daily run:** ends subscriptions, warns by email before the deletion, deletes the data of a subscription
+    ended for the retention period, and removes the user's Pluggy items. It asks Moneta about every live paid
+    subscription a day past its period end, and a subscription it ends on Moneta's word is not resumed by an older
+    event that arrives late.
+  - **Profile email:** read from Heimdall.
+  - **Settings:** `FORTUNA_PAYMENTS_ENABLED`, `FORTUNA_MONETA_BASE_URL`, `FORTUNA_MONETA_API_KEY`,
+    `FORTUNA_MONETA_WEBHOOK_SECRET`, `FORTUNA_MONETA_PRICE_IDS`, `FORTUNA_MONETA_SUCCESS_URL`,
+    `FORTUNA_MONETA_CANCEL_URL`, `FORTUNA_MONETA_RETURN_URL`, `FORTUNA_SUBSCRIPTION_RETENTION_DAYS` (30, 1 to 365),
+    `FORTUNA_SUBSCRIPTION_WARNING_DAYS` (7, below the retention), `FORTUNA_HERMES_BASE_URL` and
+    `FORTUNA_HERMES_API_KEY`; with payments off only `FORTUNA_PAYMENTS_ENABLED` is read.
+  - **Migration:** `AddBilling`, in both databases (SQLite and PostgreSQL), with the subscription indexed by Moneta's
+    subscription id.
+  - **Native core:** the new routes are not generated; it has no plans.
+  - **Archive import:** `POST /api/me/data-import` takes a personal-data archive (UC-79) written by this API or by
+    the native core, with `mode` `empty` or `replace`, and answers `202` with a job read at
+    `GET /api/me/data-import/{jobId}` (UC-92). `empty` on an account that holds records answers `409`
+    `account-not-empty`; an archive over `FORTUNA_ARCHIVE_IMPORT_MAX_BYTES` (default 2 GiB) answers `413`, and so does
+    one whose attachments pass the plan's allowance with payments on (`attachment-quota`). The `DataImport` job
+    validates the whole archive first, then restores in one transaction; a refusal names the part or file at fault, and
+    an archive whose records already belong to another account on the instance is refused as a collision.
+    `FORTUNA_ARCHIVE_IMPORT_MAX_DATA_BYTES` (default 128 MiB) bounds what the manifest and data parts inflate to, and
+    `FORTUNA_ARCHIVE_IMPORT_MAX_RECORDS` (default 500 000) the records the manifest counts, checked before any part is
+    parsed; each part is parsed a record at a time and refused as soon as it holds more records than counted. A
+    manifest over 16 MiB, and a record (or other part field) over 1 MiB, is refused before it is parsed. A
+    storage outage or a lost database connection leaves the import running and retries it (up to three claims), and
+    an instance that keeps serving queues again, every 5 minutes, an import left by a run that went away. Files a
+    stopped run stored are deleted by the next run, by the failure of an import interrupted too often, and by an
+    erasure or the deletion of the account's data.
+  - **Migration:** `AddDataImports`, in both databases (SQLite and PostgreSQL).
+  - **Native core:** imports an archive through two new exports, `fortuna_api_me_data_import_post` and
+    `fortuna_api_me_data_import_by_job_id_get`, and answers the new status `FORTUNA_STATUS_PAYLOAD_TOO_LARGE` (413).
+    An archive is limited to 512 MiB on desktop hosts and 128 MiB in the web core and on Android, to 500 000
+    records, to a 16 MiB manifest and to 1 MiB a record; invalid base64 answers `400`, and a `replace` while another import or a data export of the account is
+    pending or running answers `409`. Core schema version 10.
+
+- Local copies of a person's data on the server's side, behind `FORTUNA_SYNC_ENABLED` (off by default: no change is
+  journaled, every `/api/sync` route answers `404`, and `Fortuna-Replay-Id` and `If-Match` are ignored while
+  `Fortuna-Assigned-Ids` is still honoured; UC-93 … UC-96). Turning it on is refused at start-up unless the database
+  is PostgreSQL and `FORTUNA_LOCAL_AUTH_ENABLED` is off, so only Heimdall sign-ins sync. With it on, a write that
+  carries `Fortuna-Replay-Id` must also carry `Fortuna-Copy-Cursor`, the copy's feed cursor: a missing or malformed
+  one is refused with `400` `invalid-cursor`, and one of another account (the copy's account was erased) with `409`
+  `copy-account-erased`, before anything runs. A fortuna-ui that does not send `Fortuna-Copy-Cursor` is refused on every
+  replayed write, so ship the two together.
+  - **Change journal:** with sync on, every change to an account's records is journaled with a version, and a deletion
+    leaves a tombstone, so an app can catch up. `GET /api/server` answers `localCopies` (whether the server offers
+    them).
+  - **Reading:** `GET /api/sync/changes` pages the account's changes after a cursor (`limit` 1 to 1,000, 500 by
+    default) with the exchange rates changed since; `GET /api/sync/records?ids=` answers the current state of up to
+    200 records a call, in the order asked, a record the account does not have as a purge. A refused cursor is
+    `invalid-cursor` (`400`), and one older than the tombstones the server still keeps is `cursor-expired` (`410`),
+    after which the app takes a fresh copy.
+  - **Writing:** the write routes a copy replays take `Fortuna-Assigned-Ids` (ids the app gave the records it creates;
+    honoured on every server and database, sync on or off), `Fortuna-Replay-Id` (a write sent again after a lost
+    answer is applied once and answers what the first did, with `Fortuna-Replayed: true`; while the first is still
+    running the answer is `503` with `Retry-After`) and `If-Match` (the version the change is based on, on a record's
+    own route). They answer `Fortuna-Versions` (the records a write changed with their versions, and in `observed` the
+    ids whose version it reports without having written them, a natural key's record or a create sent again, whose
+    bodies the app reads before taking their versions; a write that changes more than 1,000 names its range of the
+    feed instead, `{"range":{"after":"<cursor>","through":<sequence>}}`, when its journal rows are one unbroken run) and
+    `Fortuna-Superseded` (an id the app assigned that a natural key answered with a record the server already had).
+    A refusal carries its code in `data.code`: `invalid-assigned-ids` (`400`), `id-taken` (`409`) and `changed-since`
+    (`412`). A write a deadlock aborts runs once more.
+  - **Archive:** the manifest of a personal-data archive on a server with local copies has `syncCursor` and
+    `syncSequence`, the account's position when the archive was read.
+  - **Settings:** `FORTUNA_SYNC_ENABLED`, `FORTUNA_SYNC_TOMBSTONE_DAYS` (default 180) and
+    `FORTUNA_SYNC_RECEIPT_DAYS` (default 90), the two day counts read only with sync on. A daily clean-up removes the
+    tombstones and the replay receipts older than them; the deletion of an ended subscription's data (FR-BL-16) also
+    deletes the account's replay receipts and superseded-id mappings; the tombstones stay.
+  - **Migration:** `AddSyncJournal`, in both databases (SQLite and PostgreSQL).
+  - **Native core:** lists `/api/sync/**` as unavailable in `fortuna_capabilities`; a copy never serves the feed
+    itself. No export is added or removed.
+  - **Operators:** set `FORTUNA_SYNC_ENABLED=true` on development, homologation and production before this release
+    (Operations & Infrastructure Document, 6.3).
+
+- Local copies in the native core (UC-96 … UC-99): a core restored from a sync-enabled server's personal-data
+  archive keeps the account offline and prepares its changes for the server.
+  - **Exports:** 17 core-only `fortuna_replica_*` exports (state, start, open, outbox, changes, records, settle,
+    refuse, conflicts, discard, conflict_refused, conflict_settle, attachments_missing, attachment_content, end,
+    forget, vacancy), not in `fortuna_capabilities`; the 118 route exports are unchanged.
+  - **Outbox:** every write in a copy is recorded with its replay id, assigned ids and base versions, and settled
+    with the server's versions or moved to the conflicts when refused, with the writes that depend on it.
+  - **Redo:** a conflict the server accepted on a Redo is settled into the copy (`conflict_settle`): the ids the
+    server superseded are rewritten in the records, the pending writes and the other conflicts, and the server's
+    records are stored at their versions.
+  - **Refusals:** `not-a-replica`, `core-not-empty`, `outbox-not-empty`, `replica-server-only` (imports, import
+    jobs, reconciliation, manual rates, data import, erasure and local accounts run on the server) and
+    `attachment-not-downloaded`.
+  - **Ending:** a copy ends keeping or erasing its records; erasing refuses while changes wait to be sent unless
+    told to discard them (`discardPending`); `forget` erases a copy whose device key is lost.
+  - **Vacancy:** `vacancy` says, without a token and by the start's own rule, whether the core holds a copy, a local
+    account, a copy's kept data or rows no account can open, before a start downloads the server's archive; a start
+    is refused in a core that holds any of them. `forget` clears those rows, never a local account or kept data.
+  - **Status:** `FORTUNA_STATUS_NO_CONTENT` (204). Core schema version 11.
+
+### Changed
+
+- A local account created after a local copy ends keeping its data owns that data.
+- Erasing an account with payments on first cancels a live paid subscription at Moneta, and queues the deletion of
+  the user's Pluggy items. It is refused with `503 billing-unavailable` only while Moneta cannot say the
+  subscription is cancelled: one Moneta already cancelled is erased. With payments off, erasing a profile whose paid
+  subscription is still live logs a warning naming it, for the owner to cancel at Moneta by hand.
+- The native core's personal-data archive now has the API's parts, fields and attachment paths, so one archive moves
+  between the core and the server in both directions. Amounts finer than 4 decimal places (rates, 8) are rounded half
+  away from zero when the core writes them; the core's manual exchange rates are no longer in its archive; and an
+  export with a malformed record fails, naming the part, record and field.
+- A restored statement keeps an imported invoice's own totals.
+- The native core deletes for good (`/hard`) as the API does: a record goes with the soft-deleted records only it holds
+  up (attachments, transfer legs, installments, subcategories, recurring transactions, movements), and a live referrer
+  or a budget, goal or recurring transaction refuses it with `409` in the API's wording, so its archives never hold a
+  dangling reference; one left by a hand-edited database is written as `null` (or dropped from a list), and a required
+  one fails the export naming it.
+
 ## [4.5.1] - 2026-12-19
 
 ### Fixed
@@ -691,7 +829,8 @@ holders sign in again.
 - A public liveness check that reports the API contract version, an administrator-only detailed health check, and
   Prometheus metrics on a private port.
 
-[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.5.1...HEAD
+[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.6.0...HEAD
+[4.6.0]: https://github.com/artur-rios/fortuna-api/compare/v4.5.1...v4.6.0
 [4.5.1]: https://github.com/artur-rios/fortuna-api/compare/v4.5.0...v4.5.1
 [4.5.0]: https://github.com/artur-rios/fortuna-api/compare/v4.4.1...v4.5.0
 [4.4.1]: https://github.com/artur-rios/fortuna-api/compare/v4.4.0...v4.4.1

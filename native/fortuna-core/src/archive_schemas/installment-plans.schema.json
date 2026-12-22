@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fortuna InstallmentPlan portability records",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "records"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "creditCardId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "deletionCascadeId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "installmentCount": {
+            "type": "integer"
+          },
+          "isDeleted": {
+            "type": "boolean"
+          },
+          "publicId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "purchasedOn": {
+            "type": "string",
+            "format": "date"
+          },
+          "totalAmount": {
+            "type": "string",
+            "pattern": "^-?[0-9]\u002B(?:\\.[0-9]\u002B)?$"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      }
+    }
+  }
+}

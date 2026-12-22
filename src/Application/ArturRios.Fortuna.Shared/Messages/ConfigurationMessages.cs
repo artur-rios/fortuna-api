@@ -62,6 +62,12 @@ public static class ConfigurationMessages
     public static string MustDiffer(string key, string otherKey) =>
         $"Environment variable '{key}' must differ from '{otherKey}'.";
 
+    public static string MustBeBelow(string key, string otherKey) =>
+        $"Environment variable '{key}' must be less than '{otherKey}'.";
+
+    public static string RetentionDaysRange(string key, int maximum) =>
+        $"Environment variable '{key}' must be a whole number of days from 1 to {maximum}.";
+
     public static string CronInvalid(string key, string reason) =>
         $"{key} must be a valid five-field UTC cron expression: {reason}";
 
@@ -70,6 +76,12 @@ public static class ConfigurationMessages
 
     public static string AddressesInvalid(string key) =>
         $"Environment variable '{key}' must be a comma-separated list of IP addresses.";
+
+    public const string SyncRequiresPostgreSql =
+        "FORTUNA_SYNC_ENABLED=true requires FORTUNA_DATA_DATABASETYPE=PostgreSql: the change journal relies on its row locks.";
+
+    public const string SyncRequiresHeimdallSignIn =
+        "FORTUNA_SYNC_ENABLED=true requires FORTUNA_LOCAL_AUTH_ENABLED to be off: local copies sign in through Heimdall.";
 
     public static string MetricsPortCollides(string metricsKey, int port) =>
         $"{metricsKey} ({port}) must differ from the API port; otherwise every API request is answered 404.";

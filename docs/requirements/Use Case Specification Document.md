@@ -13,7 +13,7 @@ in a path, a body or a flow.
 
 Alternative flows are numbered `AF-01` upward **within** each use case, restarting for each.
 
-Three conventions hold across every use case and are therefore not repeated in each one:
+These conventions hold across every use case and are therefore not repeated in each one:
 
 - **Authentication.** Every use case except UC-03, UC-04, UC-05, UC-76's explicitly anonymous
   exchanges, UC-81's and UC-82's registration, and UC-77's recovery, reset and verification
@@ -24,6 +24,11 @@ Three conventions hold across every use case and are therefore not repeated in e
   a record that does not exist (`FR-ID-08`), so that no response reveals what another user holds.
 - **Audit.** Every domain write produces exactly one audit entry, whether it succeeded or was refused
   (`FR-RL-06`). Credential exchanges modify no Fortuna state and are not audit entries.
+- **Plans.** On a hosted instance that takes payments, every use case that reads or writes an owner's
+  financial data also needs their subscription to admit the server; otherwise it is refused with
+  `402 Payment Required`, code `subscription-required` (`FR-BL-11`). UC-54 … UC-58's Open Finance
+  operations further need a plan with Open Finance (`FR-BL-12`, `FR-BL-13`), and UC-64's attachments
+  stop at the plan's allowance (`FR-BL-14`). Without payments, and in the native core, nothing is gated.
 - **Transport.** “HTTP + native” below means the same use-case request body, status family and
   camel-case output contract are available either through the ASP.NET route or its generated C ABI
   function. The C request wraps bearer, route and query metadata around that unchanged body.
@@ -37,9 +42,11 @@ Three conventions hold across every use case and are therefore not repeated in e
 | --- | --- |
 | **Account Owner** | The human who owns a set of financial records, authenticated by a Heimdall-issued token. The primary actor of nearly every use case. |
 | **Local Account Holder** | The same authority, on a desktop installation authenticated by a Fortuna-owned local account rather than by Heimdall. Wherever a use case says "Account Owner", a Local Account Holder may act identically — except where a network source is required. |
-| **Instance Administrator** | Operates a shared deployment. Configures the instance and reads operational status; appears in these use cases only as the actor a domain request is **refused** for. |
+| **Instance Administrator** | Operates a shared deployment. Configures the instance, reads operational status and grants plans (UC-90); otherwise appears in these use cases only as the actor a domain request is **refused** for. |
 | **Fortuna Client** | The Flutter application. The caller through which every human actor acts. |
 | **Heimdall API** | External. Exchanges credentials, issues tokens and manages the connected identity through UC-76, UC-77, UC-81 and UC-82. Tokens are then validated locally by Fortuna on domain request paths. |
+| **Moneta** | External. The owner's billing system: sells the plans on its hosted checkout and customer area and reports each subscription's state by signed events (UC-83 … UC-91). |
+| **Hermes** | External. The owner's email service, through which Fortuna warns a user before deleting their server data (UC-91). |
 | **Pluggy** | External. The open-banking aggregator synchronization pulls from. |
 | **Banco Central do Brasil (PTAX)** | External. Publishes the exchange rates the rate synchronization job fetches. |
 | **Job Runner** | Internal. Executes accepted jobs off the request thread; the actor of the flows that no human triggers directly. |
@@ -88,6 +95,15 @@ graph LR
         UC73[UC-73 … UC-74<br/>Export]
     end
 
+    subgraph Billing
+        UC83[UC-83 … UC-91<br/>Plans, subscription,<br/>Moneta events, grants]
+        UC92[UC-92<br/>Archive import]
+    end
+
+    subgraph Sync
+        UC93[UC-93 … UC-99<br/>Local copies: feed,<br/>replay, replica]
+    end
+
     OWNER --> UC01
     OWNER --> UC07
     OWNER --> UC11
@@ -102,6 +118,10 @@ graph LR
     OWNER --> UC67
     OWNER --> UC71
     OWNER --> UC73
+    OWNER --> UC83
+    OWNER --> UC92
+    OWNER --> UC93
+    RUNNER --> UC83
     RUNNER --> UC07
     RUNNER --> UC54
     RUNNER --> UC73
@@ -141,6 +161,11 @@ graph LR
 | UC-78 | HTTP + native owner erasure. The administrator route is HTTP-only because an offline installation has no instance administrator. |
 | UC-79 | HTTP + native. Each transport owns its persistence and archive implementation; both return an owner-scoped asynchronous job and a complete, expiring ZIP without credentials or tokens. |
 | UC-80 | HTTP only. Consent governs the hosted Pluggy processor. Native has no external processor, reports the route family unavailable, and leaves manual entry ungated. |
+| UC-83 … UC-91 | HTTP only. Plans and billing belong to a hosted instance; the native core generates none of their routes. |
+| UC-92 | HTTP + native. Natively the archive travels as base64 in the JSON body's `content`, and the import restores into the local database. |
+| UC-93 … UC-95 | HTTP only. The sync routes are server-only; the native core generates none of them. |
+| UC-96 | HTTP + native. The server builds the archive with its cursor; the core imports it through UC-92's native route and its replica operations. |
+| UC-97 … UC-99 | Native only, through the core-only replica operations (System Requirements §5.13), which have no HTTP route. |
 
 `fortuna_capabilities` returns the generated list of available operations, the exported operations
 the native core does not implement (`notImplemented`, each with its reason), and the deliberately
@@ -2557,7 +2582,7 @@ what that does to its own guessing bound.
 | **Description** | Irreversibly erase a person and their complete ownership graph while preserving an unlinkable audit trail |
 | **Preconditions** | The caller is the owner erasing themselves, or an instance administrator acting on a documented request; the caller supplies the exact `ERASE` confirmation |
 | **Postconditions** | The profile, credentials, records, jobs, connections, imported data, stored objects and audit mapping are gone; audit entries remain without identifying the person |
-| **Requirements** | FR-ID-36, FR-ID-37, FR-RL-12, FR-RL-13 |
+| **Requirements** | FR-ID-36, FR-ID-37, FR-RL-12, FR-RL-13, FR-BL-20 |
 
 **Main Flow**
 
@@ -2582,6 +2607,7 @@ what that does to its own guessing bound.
 | AF-03 | The profile does not exist or has already been erased | `404 Not Found` |
 | AF-04 | A database or stored-object step fails | The transaction rolls back and staged objects are restored; no partial erasure is reported or retained |
 | AF-05 | One or more connections are live | Their access tokens are destroyed and they are marked revoked before removal; the response reports the count without exposing connection data |
+| AF-06 | The person's paid subscription is live, on an instance that takes payments | Fortuna cancels it at Moneta at once before erasing (FR-BL-20); if Moneta cannot be reached, the erasure is refused with `503 Service Unavailable`, code `billing-unavailable`, and nothing is erased |
 
 UC-78 is deliberately not UC-52 applied in a loop. It does not soft-delete anything, and immutable
 import evidence is in scope because the subject—not a single record—is being erased. Audit rows
@@ -2779,6 +2805,582 @@ which already covers these routes.
 
 ---
 
+### UC-83: Read the Plans and Prices
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-83 |
+| **Name** | Read the Plans and Prices |
+| **Actors** | Fortuna Client (anonymous or signed in), Moneta |
+| **Description** | Learn whether the instance takes payments and, when it does, which plans it sells, what each allows and what it costs |
+| **Preconditions** | None |
+| **Postconditions** | Nothing changes, apart from the cached catalogue being refreshed when it is due |
+| **Requirements** | FR-BL-01, FR-BL-02, FR-BL-03 |
+
+**Main Flow**
+
+1. A client sends `GET /api/server`, with or without a token.
+2. Fortuna answers `200 OK` with `paymentsEnabled: true` and the two plans of §4.13.1, each with its
+   `plan` (`Sync`, `SyncOpenFinance`), `attachmentBytes`, `connections` and `prices`: one entry per
+   `period` (`Monthly`, `Yearly`), each with the `amounts` Moneta's catalogue holds, one per currency
+   (`BRL`, `USD`), in minor units, sorted by currency code.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | Payments are disabled (FR-BL-01) | `200 OK` with `paymentsEnabled: false` and no plans: every feature is available without a plan |
+| AF-02 | The cached catalogue is older than an hour | Fortuna reads Moneta's catalogue (`GET products` through `ArturRios.Billing.Moneta`) and answers with it |
+| AF-03 | Moneta cannot be reached | Fortuna answers with the last prices it read and tries again a minute later; before any successful read the plans carry no prices, and a client shows "Price at checkout" |
+| AF-04 | Moneta's catalogue holds a price whose identifier `FORTUNA_MONETA_PRICE_IDS` does not name | It is ignored: the catalogue is the seller's, shared by the owner's apps |
+
+The answer may be cached by a client or a proxy for five minutes. It names no Moneta price identifier.
+
+### UC-84: Subscribe through Moneta's Checkout
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-84 |
+| **Name** | Subscribe through Moneta's Checkout |
+| **Actors** | Account Owner, Moneta |
+| **Description** | Start a hosted checkout for a plan and a period; the subscription begins when Moneta reports it paid (UC-89) |
+| **Preconditions** | Payments are enabled; the owner is signed in through Heimdall; their profile has no live paid subscription |
+| **Postconditions** | A Moneta checkout exists for the profile; nothing in Fortuna changes until Moneta's event arrives |
+| **Requirements** | FR-BL-05, FR-BL-21, FR-BL-22 |
+
+**Main Flow**
+
+1. The owner sends `POST /api/subscription/checkout` with `{ plan, period }`.
+2. Fortuna asks Moneta for a hosted checkout of that plan's price for that period, with the profile's
+   public identifier as the reference and its proof in the metadata, the address the profile holds
+   (FR-BL-21) as the customer's, and the configured success and cancel addresses.
+3. Fortuna answers `200 OK` with `{ checkoutUrl }`; the client opens it. Card details are entered on
+   Moneta's page only.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | The profile's paid subscription is live (Active, PastDue or Suspended) | `409 Conflict`, code `subscription-exists`: the plan is changed through UC-86 |
+| AF-02 | The profile holds a grant | The checkout is allowed; the paid subscription replaces the grant when Moneta reports it (UC-89) |
+| AF-03 | The profile's subscription has ended and its data is not yet deleted | The checkout is allowed; once paid, the server admits the user again and the deletion is cancelled (UC-89 AF-05) |
+| AF-04 | An unknown plan or period | `400 Bad Request` |
+| AF-05 | The profile holds no email address yet and Heimdall cannot be reached to read it | `503 Service Unavailable`, code `billing-unavailable` |
+| AF-06 | The caller is the local account, or an instance administrator | `403 Forbidden`: only a Heimdall user of Fortuna's scope subscribes |
+| AF-07 | Moneta cannot be reached or refuses the request | `503 Service Unavailable`, code `billing-unavailable` |
+| AF-08 | Payments are disabled | `404 Not Found` |
+
+### UC-85: Read the Subscription
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-85 |
+| **Name** | Read the Subscription |
+| **Actors** | Account Owner |
+| **Description** | Learn what the profile's subscription allows and what happens next |
+| **Preconditions** | Payments are enabled |
+| **Postconditions** | Nothing changes |
+| **Requirements** | FR-BL-10 |
+
+**Main Flow**
+
+1. The owner sends `GET /api/subscription`.
+2. Fortuna answers `200 OK` with `source` (`Paid`, `Grant` or none), `plan`, `period`, `state`
+   (§4.13.2), `admitsServer`, `currentPeriodEndsAt` (a grant's end, or none for a grant with no end),
+   `cancelsAtPeriodEnd`, the scheduled change (`plan`, `period`, `at`), `dataDeletesAt`,
+   `attachmentBytes` used against `attachmentBytesAllowed`, `connections` used against
+   `connectionsAllowed`, and `holdsData`, whether the account holds any record but its profile.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | The profile has never subscribed | `200 OK` with no source, no plan and `admitsServer: false` |
+| AF-02 | Payments are disabled | `404 Not Found`; a client reads `GET /api/server` first |
+
+### UC-86: Change the Plan or Period
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-86 |
+| **Name** | Change the Plan or Period |
+| **Actors** | Account Owner, Moneta |
+| **Description** | Move a paid subscription to the other plan or period, on Moneta's timing |
+| **Preconditions** | Payments are enabled; the profile's paid subscription is Active or PastDue |
+| **Postconditions** | Moneta holds the change; Fortuna applies it when Moneta's event arrives (UC-89) |
+| **Requirements** | FR-BL-07, FR-BL-22 |
+
+**Main Flow**
+
+1. The owner sends `POST /api/subscription/change` with `{ plan, period }`.
+2. Fortuna sends the change to Moneta and answers `202 Accepted` with when it applies: `now` for a bigger
+   plan on the same period or a longer period, `periodEnd` with the date for a smaller plan or a shorter
+   period.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | The plan and period are the current ones | `400 Bad Request` |
+| AF-02 | The profile has no paid subscription, holds a grant, or its subscription is Suspended or Ended | `409 Conflict`, code `no-paid-subscription` or `payment-overdue` |
+| AF-03 | A change to Sync is scheduled and Moneta applies it at the period end | UC-89 applies the smaller plan; the connections are removed at Pluggy (FR-BL-15) |
+| AF-04 | Moneta cannot be reached or refuses | `503 Service Unavailable`, code `billing-unavailable`; nothing changes |
+
+### UC-87: Cancel a Subscription
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-87 |
+| **Name** | Cancel a Subscription |
+| **Actors** | Account Owner, Moneta |
+| **Description** | Stop the paid subscription from renewing; the plan holds until the end of the period already paid |
+| **Preconditions** | Payments are enabled; the profile's paid subscription is Active or PastDue and not already cancelled |
+| **Postconditions** | Moneta cancels at the period end; Fortuna records it when Moneta's event arrives, and ends the subscription when Moneta reports it ended (UC-89, UC-91) |
+| **Requirements** | FR-BL-08, FR-BL-22 |
+
+**Main Flow**
+
+1. The owner sends `POST /api/subscription/cancellation`.
+2. Fortuna asks Moneta to cancel the subscription at the period end and answers `202 Accepted` with the
+   date the plan ends.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | The subscription is already cancelled | `202 Accepted` with the same date; Moneta is not asked again |
+| AF-02 | The profile holds a grant or no paid subscription | `409 Conflict`, code `no-paid-subscription` |
+| AF-03 | The owner changes their mind | Undoing a cancellation is done in Moneta's customer area (UC-88) |
+| AF-04 | Moneta cannot be reached or refuses | `503 Service Unavailable`, code `billing-unavailable` |
+
+### UC-88: Open Moneta's Customer Area
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-88 |
+| **Name** | Open Moneta's Customer Area |
+| **Actors** | Account Owner, Moneta |
+| **Description** | Reach the payment methods, bills, receipts, refunds and an overdue bill on Moneta's own pages |
+| **Preconditions** | Payments are enabled; the profile has paid through Moneta at least once |
+| **Postconditions** | Nothing changes in Fortuna; what the owner does there arrives as Moneta's events |
+| **Requirements** | FR-BL-09, FR-BL-22 |
+
+**Main Flow**
+
+1. The owner sends `POST /api/subscription/portal`.
+2. Fortuna asks Moneta for a session link to the customer's area and answers `200 OK` with `{ url }`.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | The profile has never paid through Moneta | `409 Conflict`, code `no-paid-subscription` |
+| AF-02 | Moneta cannot be reached | `503 Service Unavailable`, code `billing-unavailable` |
+
+The customer area is shared by the owner's apps, so the owner also sees there what they pay for Heimdall
+or Mosaic.
+
+### UC-89: Apply a Moneta Event
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-89 |
+| **Name** | Apply a Moneta Event |
+| **Actors** | Moneta |
+| **Description** | Bring a profile's paid subscription in step with what Moneta reports |
+| **Preconditions** | Payments are enabled |
+| **Postconditions** | The event is recorded once; the subscription reflects the state it carries |
+| **Requirements** | FR-BL-06, FR-BL-15, FR-BL-16, FR-BL-17 |
+
+**Main Flow**
+
+1. Moneta sends `POST /api/billing/moneta/webhook`, signed as Standard Webhooks.
+2. Fortuna verifies the signature through `ArturRios.Billing.Moneta`, finds the profile by the
+   checkout's verified reference or by the Moneta subscription it already holds, and locks it.
+3. Fortuna records the event by Moneta's event identifier and applies the subscription state it carries
+   (§4.13.2): plan, period, period end, a scheduled change and the cancellation flag.
+4. Fortuna answers `200 OK`.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | The signature does not verify | `401 Unauthorized`; nothing is recorded |
+| AF-02 | The body cannot be read | `400 Bad Request` |
+| AF-03 | The event was already recorded, is older than the last one applied to the profile, or names no Fortuna profile | `200 OK`; nothing changes, and an event naming no profile is not recorded |
+| AF-04 | The state is one Fortuna does not apply (`Incomplete`, unknown) | `200 OK`; the event is recorded as not applied |
+| AF-05 | Moneta reports the subscription Active for a profile whose subscription had ended | The subscription is live again and the deletion is cancelled; a profile whose data was already deleted starts empty |
+| AF-06 | Moneta reports the subscription ended | UC-91's end applies: the connections are removed at Pluggy, the deletion date is set and the first email is sent |
+| AF-07 | Moneta applies a plan without Open Finance | The connections are removed at Pluggy (FR-BL-15) |
+| AF-08 | A paid subscription arrives for a profile holding a grant | The paid subscription replaces the grant |
+| AF-09 | Payments are disabled | `404 Not Found` |
+
+The route is anonymous, accepts at most 64 KiB and is rate-limited per client address.
+
+### UC-90: Grant a Plan, Remove a Grant
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-90 |
+| **Name** | Grant a Plan, Remove a Grant |
+| **Actors** | Instance Administrator |
+| **Description** | Give a user a plan without payment, until a date or with no end, or take it back |
+| **Preconditions** | Payments are enabled; the caller is the instance administrator; the user exists |
+| **Postconditions** | The user's subscription is a grant of that plan, or the grant has ended |
+| **Requirements** | FR-BL-19, FR-BL-23, FR-BL-15, FR-BL-16 |
+
+**Main Flow**
+
+1. The administrator lists the users with `GET /api/users` (FR-BL-23), finds the user, and sends
+   `PUT /api/users/{id}/grant` with `{ plan, until }`, `until` optional.
+2. Fortuna stores a grant of that plan, Active, ending at `until` or never, replacing an earlier grant or
+   an ended subscription and cancelling its deletion, and answers `200 OK`.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | The administrator removes a grant: `DELETE /api/users/{id}/grant` | The grant ends at once as UC-91's end does: the server stops admitting the user, the connections are removed and the 30 days begin |
+| AF-02 | The user's paid subscription is live | `409 Conflict`, code `paid-subscription-live` |
+| AF-03 | A grant moves from Sync + Open Finance to Sync | The connections are removed at Pluggy (FR-BL-15) |
+| AF-04 | `until` is in the past | `400 Bad Request` |
+| AF-05 | Removing a grant the user does not hold | `404 Not Found` |
+| AF-06 | The caller is not the instance administrator | `403 Forbidden` |
+
+At the release of billing, the owner grants Sync + Open Finance, with no end, to every user already on
+the hosted instance (BR-54).
+
+### UC-91: End a Subscription and Delete the Server Data
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-91 |
+| **Name** | End a Subscription and Delete the Server Data |
+| **Actors** | Job Runner, Moneta, Pluggy, Hermes |
+| **Description** | The daily run that ends grants and lapsed subscriptions, warns the user and deletes the data 30 days after the end |
+| **Preconditions** | Payments are enabled |
+| **Postconditions** | Every subscription due to end has ended, every warning due has been sent, every deletion due has run |
+| **Requirements** | FR-BL-15, FR-BL-16, FR-BL-17, FR-BL-18 |
+
+**Main Flow**
+
+1. Once a day the runner ends every grant past its end.
+2. For every paid subscription that is cancelled, past due or suspended and still not ended a day after its
+   period end, it asks Moneta for its state and ends it if Moneta answers that it has ended.
+3. Ending a subscription records when it ended, sets the deletion date the configured days later (30 by
+   default), removes the connections at Pluggy (FR-BL-15) and emails the user (FR-BL-17).
+4. It emails every user whose deletion is the configured days away (7 by default) and not yet warned.
+5. It deletes the data of every profile whose deletion date has passed, keeping the profile and its
+   subscription, and records when it did.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | Moneta cannot be reached | That subscription waits for the next run; the others go on |
+| AF-02 | Pluggy refuses or cannot take a deletion | The connection is removed in Fortuna and the deletion at Pluggy is retried until it succeeds |
+| AF-03 | Hermes cannot be reached | The email is retried on the next run; the deletion is never delayed for it |
+| AF-04 | The user subscribed again, or was granted a plan, before the deletion | Nothing is deleted |
+| AF-05 | The runner missed a day | The next run does everything due; a second run the same day changes nothing |
+
+### UC-92: Import a Personal-data Archive
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-92 |
+| **Name** | Import a Personal-data Archive |
+| **Actors** | Account Owner, Job Runner |
+| **Description** | Restore a personal-data archive (UC-79), written by the hosted API or by the native core, into the owner's account: moving local data up when subscribing, the server's data down when a subscription ends |
+| **Preconditions** | With payments enabled on the hosted instance, the owner's subscription admits the server |
+| **Postconditions** | The account holds exactly the archive's restorable records (FR-EX-19), or, on a refusal or failure, what it held before |
+| **Requirements** | FR-EX-16 through FR-EX-22, FR-BL-14 |
+
+**Main Flow**
+
+1. The owner sends `POST /api/me/data-import` with the archive and `mode` (`empty` or `replace`).
+2. Fortuna checks the size and mode, stores the archive and answers `202 Accepted` with the job's handle.
+3. The runner validates the whole archive (FR-EX-21), then, in one transaction, in `replace` mode removes
+   every record the account holds, and restores the records and attachment files with their public
+   identifiers, timestamps and soft-deleted state.
+4. The owner reads `GET /api/me/data-import/{jobId}` until it reports `Completed` with the count restored
+   per part.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | `empty` mode and the account holds any record but its profile | `409 Conflict`, code `account-not-empty`; nothing is stored |
+| AF-02 | The archive is refused (FR-EX-21) | The job reports `Failed` with the reason; the account is unchanged |
+| AF-03 | The archive's attachments would pass the plan's allowance | `413 Content Too Large`, code `attachment-quota`, when known from the request; otherwise the job fails with that reason |
+| AF-04 | The archive is larger than `FORTUNA_ARCHIVE_IMPORT_MAX_BYTES` | `413 Content Too Large`; nothing is stored |
+| AF-05 | The process stops during the import | The transaction is rolled back and the job is run again (FR-IM-21) |
+| AF-06 | A foreign, absent or expired handle | `404 Not Found` |
+
+Natively the core answers the same two routes: the archive travels as base64 in the JSON body's
+`content`, and the import restores into the local database. A client moving data down reads the server's
+archive (UC-79) and imports it into the core in `empty` mode, or `replace` mode when the device's own data
+is to be replaced. The core holds the archive in memory only, so an import interrupted when its process stops
+is failed as "interrupted" and is not run again (unlike AF-05): the database is unchanged, and the owner imports
+again. The core refuses an archive over 512 MiB on desktop hosts and over 128 MiB in the web core and on
+Android, answering `413 Content Too Large`; on every target, and on the server, an archive whose parts count
+more than 500 000 records is refused before any part is parsed.
+
+### UC-93: Read the Change Feed
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-93 |
+| **Name** | Read the Change Feed |
+| **Actors** | Account Owner (through the Fortuna Client keeping a local copy) |
+| **Description** | Take every change made to the owner's synced records since a cursor, wherever it was made, and the exchange rates changed since |
+| **Preconditions** | The instance offers local copies; with payments enabled, the owner's subscription admits the server; the client holds a cursor (UC-96) |
+| **Postconditions** | Nothing changes on the server; the client holds the page and the new cursor |
+| **Requirements** | FR-SY-01 through FR-SY-07, FR-SY-09, FR-SY-19, FR-SY-20, FR-SY-22 |
+
+**Main Flow**
+
+1. The client sends `GET /api/sync/changes?after={cursor}&limit={n}`.
+2. Fortuna reads the account's journal rows after the cursor's account part, in sequence order, at most
+   `limit` of them (500 by default).
+3. For each it answers the record's `resource`, public identifier, `version` and `kind`, and for an
+   upsert the record's current body in the personal-data archive's record format.
+4. Fortuna adds the exchange rates changed after the cursor's rate part.
+5. Fortuna answers `200 OK` with the entries, the new `cursor` and `hasMore`.
+6. The client applies the page to its local copy (UC-97), and reads again from the new cursor until
+   `hasMore` is false.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | A record changed several times since the cursor | It comes once, in its latest state and version, at the place of its last change |
+| AF-02 | A record was purged | Its entry is a tombstone, `kind` purge, with no body |
+| AF-03 | The cursor is older than the tombstones kept (FR-SY-09) | `410 Gone`; the client sends its pending changes, then takes a fresh copy (UC-96) |
+| AF-04 | The cursor is malformed or not one of the owner's | `400 Bad Request` |
+| AF-05 | `limit` is not a positive number, or is above 1 000 | `400 Bad Request` |
+| AF-06 | With payments enabled, the subscription does not admit the server | `402 Payment Required`, code `subscription-required`; the client pauses syncing and shows the billing notice |
+| AF-07 | The instance does not offer local copies | `404 Not Found` |
+
+A change committed while the page is read is either in it or after its cursor, never skipped: one
+account's changes commit in sequence order (FR-SY-02).
+
+### UC-94: Read Records by Id
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-94 |
+| **Name** | Read Records by Id |
+| **Actors** | Account Owner (through the Fortuna Client keeping a local copy) |
+| **Description** | Read the server's current state of chosen records, so a device undoes a change the server refused |
+| **Preconditions** | The instance offers local copies; with payments enabled, the owner's subscription admits the server |
+| **Postconditions** | Nothing changes |
+| **Requirements** | FR-SY-08, FR-SY-19, FR-SY-20 |
+
+**Main Flow**
+
+1. The client sends `GET /api/sync/records?ids=…` with the public identifiers of every record a refused
+   change touched or created.
+2. Fortuna answers `200 OK` with, for each identifier, the record's current body and version.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | The account holds no record under an identifier, another user's record included | That identifier is answered *purged*, and the device removes its record |
+| AF-02 | An identifier is not a well-formed GUID, or the call names more than 200 | `400 Bad Request` |
+| AF-03 | With payments enabled, the subscription does not admit the server | `402 Payment Required`, code `subscription-required` |
+| AF-04 | The instance does not offer local copies | `404 Not Found` |
+
+### UC-95: Replay a Device's Change
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-95 |
+| **Name** | Replay a Device's Change |
+| **Actors** | Account Owner (through the Fortuna Client keeping a local copy) |
+| **Description** | Apply on the server, once, a write first made in a local copy, keeping the identifiers the device assigned |
+| **Preconditions** | The client is signed in as the Heimdall subject the copy was made for (BR-60); with payments enabled, the owner's subscription admits the server |
+| **Postconditions** | The write is applied once, or refused with nothing changed; either answer is kept as the replay's receipt |
+| **Requirements** | FR-SY-10 through FR-SY-18, FR-SY-20, FR-SY-35 |
+
+**Main Flow**
+
+1. The client sends the outbox entry's request — its method, route, query and body — with
+   `Fortuna-Replay-Id`, `Fortuna-Copy-Cursor`, `Fortuna-Assigned-Ids` and, for an update, delete,
+   restore or purge, `If-Match` with the version the device based it on.
+2. Fortuna finds no receipt for the replay identifier in the account.
+3. Fortuna finds the target's current version not greater than `If-Match`.
+4. Fortuna applies the write by its own rules, creating each record under the identifier its role names,
+   and journals every record it changes with the replay identifier (FR-SY-01).
+5. Fortuna answers as it answers that route, with `Fortuna-Versions` (each changed record's new version,
+   the purged identifiers, and as *observed* the versions it reports of records it did not change, whose
+   bodies the client reads before it takes them) and, when it matched a natural key, `Fortuna-Superseded`.
+6. Right after the write commits, Fortuna keeps the answer as the replay's receipt.
+7. The client settles the entry in its local copy (UC-98).
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | A receipt exists for the replay identifier | Fortuna answers the receipt's status, headers and body; nothing is applied again |
+| AF-02 | No receipt, but the target's journal row carries the replay identifier (the process stopped between the write and its receipt) | Answered as applied, with the current versions |
+| AF-03 | The target's current version is greater than `If-Match` | `412 Precondition Failed`, code `changed-since`; nothing changes |
+| AF-04 | A create's `id` already names a record of the same account and resource | Treated as already applied: the existing record is answered, unchanged |
+| AF-05 | An assigned identifier is used by another account, or by another resource of the same account | `409 Conflict`, code `id-taken`, saying nothing about the record that has it; nothing changes |
+| AF-06 | An assigned identifier is not a well-formed GUID | `400 Bad Request`, naming the header |
+| AF-07 | The write finds a statement, counterparty, tag, category, the "Transfers" category or a recurring occurrence by its natural key | The existing record is used; `Fortuna-Superseded` maps the device's identifier to it, and the device rewrites its references |
+| AF-08 | An assigned identifier is neither created under nor superseded | It is dropped; the device removes its record, and the server's own arrives through the feed |
+| AF-09 | The server refuses the write by its rules (`400`, `403`, `404`, `409`, `413`, `422`), other than AF-13 | The refusal is answered as to any client and kept as the receipt; the client moves the entry to the conflict list (UC-98 AF-04) |
+| AF-10 | A foreign-currency amount is converted at the server's own rate | Applied; the server's figure reaches the device through the feed and is not a conflict |
+| AF-11 | A write carries no `If-Match` | It behaves as any write: the last writer wins |
+| AF-12 | With payments enabled, the subscription does not admit the server | `402 Payment Required`, code `subscription-required`; nothing is applied, the client pauses and keeps the entry |
+| AF-13 | The copy's feed cursor is missing or malformed, or names another account than the caller's current one (FR-SY-35) | `400 Bad Request`, code `invalid-cursor`, or `409 Conflict`, code `copy-account-erased` (the copy's account was erased); refused before the write runs, so nothing changes and no receipt is kept, and the client does not move the entry to the conflict list |
+
+`Fortuna-Assigned-Ids` is honoured on every write from any client; a client in server-only mode sends none,
+and its writes behave as before. File imports are not replayed: in a local copy they are sent to the
+server and their results arrive through the feed (UC-59, UC-60).
+
+### UC-96: Start a Local Copy
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-96 |
+| **Name** | Start a Local Copy |
+| **Actors** | Account Owner, Fortuna Client, Job Runner |
+| **Description** | Download the owner's data into the device's native core with the cursor it was taken at, so the copy syncs from there |
+| **Preconditions** | The instance offers local copies; with payments enabled, the owner's subscription admits the server; the device's core is empty |
+| **Postconditions** | The core holds a local copy of the owner's data, with its replica marker, device key and cursor |
+| **Requirements** | FR-SY-19, FR-SY-21, FR-SY-23, FR-SY-24, FR-SY-33 |
+
+**Main Flow**
+
+1. The client reads `GET /api/server` and finds that the instance offers local copies.
+2. The client requests the owner's personal-data archive (UC-79).
+3. The runner reads the account's cursor, then builds the archive.
+4. The client reads the job's handle until it reports `Completed`, and takes the archive and its cursor.
+5. The client starts a local copy in the core (§5.13 of the System Requirements) with the server's
+   address, the owner's Heimdall subject and a new device key, which it keeps in the platform's secure
+   store.
+6. The core imports the archive into its empty database (UC-92, natively) in replica mode, skipping the
+   import jobs and imported records, which stay on the server, and records the replica marker, the device
+   key's hash and the cursor.
+7. The client reads the feed from that cursor (UC-93) and applies it (UC-97).
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | A record changed between the cursor's read and the archive's build | It comes again through the feed; applying it twice is harmless (FR-SY-32) |
+| AF-02 | The core holds data | Refused, as UC-92 AF-01; the device's data is moved first, as Project 2's moves do (BR-56) |
+| AF-03 | The instance does not offer local copies | The client does not offer the choice; the sync routes answer `404 Not Found` |
+| AF-04 | The archive import fails | The core is left empty and holds no local copy; the owner starts again |
+| AF-05 | With payments enabled, the subscription does not admit the server | `402 Payment Required`, code `subscription-required` |
+
+### UC-97: Take in the Server's Changes
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-97 |
+| **Name** | Take in the Server's Changes |
+| **Actors** | Fortuna Client |
+| **Description** | Apply a page of the change feed to a local copy exactly as the server holds it |
+| **Preconditions** | The core holds a local copy, opened with its device key; its outbox is empty |
+| **Postconditions** | The copy holds the server's state of every record in the page, its versions and the new cursor |
+| **Requirements** | FR-SY-27, FR-SY-31, FR-SY-32 |
+
+**Main Flow**
+
+1. The client passes a page read through UC-93 to the core's *Apply feed entries* operation.
+2. The core applies each entry verbatim: an upsert by public identifier, keeping the server's timestamps,
+   lifecycle state and server-owned fields through the archive's record mapping, or a purge; a profile
+   entry is applied to the core's own profile, as the archive import does. It runs no business rule and
+   adds no outbox entry.
+3. The core stores each record's version and the new cursor, in the same transaction.
+4. After the page with `hasMore` false, the core recomputes the statement offsets of every statement whose
+   record or charges changed in the catch-up, so its totals equal the server's.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | The outbox holds a pending entry | `409 Conflict`, code `outbox-not-empty`; nothing is applied, and the client sends the outbox first (UC-95) |
+| AF-02 | An entry is already applied | Applying it again leaves the copy as it was |
+| AF-03 | The page carries exchange rates | They are applied as instance data |
+| AF-04 | The core does not hold a local copy | `409 Conflict`, code `not-a-replica`; nothing is applied |
+
+### UC-98: Record and Settle a Local Copy's Changes
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-98 |
+| **Name** | Record and Settle a Local Copy's Changes |
+| **Actors** | Account Owner, Fortuna Client |
+| **Description** | Keep every write made in a local copy for replay, and settle or refuse each one by the server's answer |
+| **Preconditions** | The core holds a local copy, opened with its device key |
+| **Postconditions** | Every write applied in the copy is pending, settled, or in the conflict list |
+| **Requirements** | FR-SY-25, FR-SY-26, FR-SY-28, FR-SY-29, FR-SY-30 |
+
+**Main Flow**
+
+1. The owner makes a change; the client sends the write to the core.
+2. The core applies it, filling the role → identifier map of every record it creates, and in the same
+   transaction records an outbox entry with the request, the map, a new replay identifier and the base
+   version of each record the write targets.
+3. The core answers the write with the map.
+4. When the server can be reached, the client reads the pending entries in order and replays each
+   (UC-95).
+5. On a `2xx`, the client settles the entry in the core: the versions the server returned are stored,
+   each superseded identifier is rewritten in every record that refers to it and the device's record
+   removed, and each dropped record removed.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | The core refuses the write | No entry is recorded |
+| AF-02 | A read, an export or a report | No entry is recorded |
+| AF-03 | A route the client sends to the server: an Excel or PDF import, import jobs, their retry and review, reconciliation, a manual exchange rate, the personal-data import, erasure, or a local-account route | `409 Conflict`, code `replica-server-only`, doing no work; no entry is recorded |
+| AF-04 | The server refuses the entry (`400`, `403`, `404`, `409`, `412`, `413`, `422`) | The client reads the records it touched or created (UC-94) and refuses the entry in the core: the core moves it to the conflict list with the server's status and message, and with it, unsent, every later pending entry whose route or body names one of those records, transitively, with the reason "depends on a refused change"; only then does it take in the records verbatim. The client goes on with the next pending entry |
+| AF-05 | The server cannot be reached, times out or answers `5xx` | The entry stays pending; the client retries later |
+| AF-06 | The server answers `401` or `402` | The entry stays pending until the same subject signs in again, or the subscription admits the server |
+| AF-07 | The owner redoes a conflict and the server accepts it | The core removes the conflict; the records it touched arrive through the next feed pull (UC-97), never applied directly |
+| AF-08 | The owner redoes a conflict and the server refuses it again | The conflict stays, with the new reason |
+| AF-09 | The owner discards a conflict | The core removes it |
+
+Conflicts are listed oldest first, so a dependent change is redone after the one it depends on. Redoing one sends it
+straight to the server with a new replay identifier, the same body and assigned identifiers, and the
+current version as its base; it does not go back through the core. The conflict list on screen is
+fortuna-ui's.
+
+### UC-99: End or Erase a Local Copy
+
+| Field | Value |
+| --- | --- |
+| **ID** | UC-99 |
+| **Name** | End or Erase a Local Copy |
+| **Actors** | Account Owner, Fortuna Client |
+| **Description** | Stop keeping a local copy: erase it when the device goes back to server only or the owner signs out, or keep it as free local data when the subscription ends |
+| **Preconditions** | The core holds a local copy |
+| **Postconditions** | The core holds no local copy: either nothing, or the same data as free local data |
+| **Requirements** | FR-SY-34 |
+
+**Main Flow**
+
+1. The owner turns the copy off.
+2. The client sends the pending entries first (UC-98), which needs a connection.
+3. The client asks the core to erase the copy; the core removes its data, replica marker and device key's
+   hash, and the client removes the device key from the secure store. The device works server only.
+
+**Alternative Flows**
+
+| ID | Condition | Outcome |
+| --- | --- | --- |
+| AF-01 | Conflicts remain when turning the copy off | The owner discards them or keeps the copy |
+| AF-02 | The owner signs out | The copy and its device key are erased as in step 3; the next sign-in on the device downloads it again (UC-96). When changes are pending, the client first says how many, and the owner sends them, saves the whole copy as a personal-data archive and signs out, or cancels |
+| AF-03 | The subscription has ended | The client tells the owner how many changes will not reach the server, then asks the core to end the copy keeping its data: the pending changes stay applied, the outbox and the conflict list are dropped, and the owner sets a local-account password to go on in local mode |
+
+---
+
 ## 3. Use Case — Requirements Traceability
 
 | Use Case | Requirements |
@@ -2859,11 +3461,28 @@ which already covers these routes.
 | UC-74: Retrieve a Completed Export | FR-EX-04, FR-EX-08 |
 | UC-76: Authenticate through the Fortuna API | FR-ID-17 through FR-ID-24, FR-ID-49 |
 | UC-77: Manage Credentials and Two-Factor Authentication through the Fortuna API | FR-ID-25 through FR-ID-35, FR-ID-44, FR-ID-49 |
-| UC-78: Erase a User Account | FR-ID-36, FR-ID-37, FR-RL-12, FR-RL-13 |
+| UC-78: Erase a User Account | FR-ID-36, FR-ID-37, FR-RL-12, FR-RL-13, FR-BL-20 |
 | UC-79: Export All Personal Data | FR-EX-09 through FR-EX-15 |
 | UC-80: Record Processing Consent | FR-ID-38 through FR-ID-43 |
 | UC-81: Register through the Fortuna API | FR-ID-45 through FR-ID-49 |
 | UC-82: Sign Up by Invitation through the Fortuna API | FR-ID-49 through FR-ID-55 |
+| UC-83: Read the Plans and Prices | FR-BL-01, FR-BL-02, FR-BL-03 |
+| UC-84: Subscribe through Moneta's Checkout | FR-BL-05, FR-BL-21, FR-BL-22 |
+| UC-85: Read the Subscription | FR-BL-10 |
+| UC-86: Change the Plan or Period | FR-BL-07, FR-BL-22 |
+| UC-87: Cancel a Subscription | FR-BL-08, FR-BL-22 |
+| UC-88: Open Moneta's Customer Area | FR-BL-09, FR-BL-22 |
+| UC-89: Apply a Moneta Event | FR-BL-06, FR-BL-15, FR-BL-16, FR-BL-17 |
+| UC-90: Grant a Plan, Remove a Grant | FR-BL-15, FR-BL-16, FR-BL-19, FR-BL-23 |
+| UC-91: End a Subscription and Delete the Server Data | FR-BL-15 through FR-BL-18 |
+| UC-92: Import a Personal-data Archive | FR-EX-16 through FR-EX-22, FR-BL-14 |
+| UC-93: Read the Change Feed | FR-SY-01 through FR-SY-07, FR-SY-09, FR-SY-19, FR-SY-20, FR-SY-22 |
+| UC-94: Read Records by Id | FR-SY-08, FR-SY-19, FR-SY-20 |
+| UC-95: Replay a Device's Change | FR-SY-10 through FR-SY-18, FR-SY-20 |
+| UC-96: Start a Local Copy | FR-SY-19, FR-SY-21, FR-SY-23, FR-SY-24, FR-SY-33 |
+| UC-97: Take in the Server's Changes | FR-SY-27, FR-SY-31, FR-SY-32 |
+| UC-98: Record and Settle a Local Copy's Changes | FR-SY-25, FR-SY-26, FR-SY-28, FR-SY-29, FR-SY-30 |
+| UC-99: End or Erase a Local Copy | FR-SY-34 |
 
 Every `FR-<AREA>-xx` defined in [System Requirements §3](System%20Requirements%20Document.md)
 appears at least once above. The platform requirements `IR-xx` and the health check requirements

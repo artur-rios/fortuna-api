@@ -1,10 +1,12 @@
 using System.Text.Json;
 using ArturRios.Fortuna.Command.Handlers;
+using ArturRios.Fortuna.Command.Tests.Billing;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Shared.Ingestion;
 using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Util.Test.Attributes;
+using Microsoft.Extensions.Logging;
 
 namespace ArturRios.Fortuna.Command.Tests;
 
@@ -85,6 +87,21 @@ public sealed class ExcelImportJobHandlerTests
         Assert.Equal(ImportJobMessages.ProcessingFailed, store.FailedReason);
     }
 
+    [UnitFact]
+    public async Task GivenCompletionDeadlocksOnce_WhenExecuted_ThenItRunsOnceMoreAndAWarningIsLogged()
+    {
+        var store = new StubStore { DeadlocksFirst = 1 };
+        var logger = new RecordingLogger<ExcelImportJobHandler>();
+
+        var result = await new ExcelImportJobHandler(store, new StubParser(), new FixedTimeProvider(Now), logger)
+            .ExecuteAsync(JsonSerializer.Serialize(Payload()), CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Equal(2, store.CompleteCalls);
+        Assert.Null(store.FailedReason);
+        Assert.Single(logger.Lines, line => line.Level == LogLevel.Warning);
+    }
+
     private static ExcelImportJobPayload Payload() => new(
         Guid.NewGuid(),
         Guid.NewGuid(),
@@ -115,6 +132,8 @@ public sealed class ExcelImportJobHandlerTests
         public ImportCompletionResult CompletionResult { get; init; } =
             ImportCompletionResult.Completed;
         public Exception? CompleteFailure { get; init; }
+        public int DeadlocksFirst { get; init; }
+        public int CompleteCalls { get; private set; }
         public Guid? BegunJobId { get; private set; }
         public Guid? CompletedJobId { get; private set; }
         public IReadOnlyCollection<ExcelWorkbookRow>? Rows { get; private set; }
@@ -137,6 +156,11 @@ public sealed class ExcelImportJobHandlerTests
             bool createMissingCategories, IReadOnlyCollection<ExcelWorkbookRow> rows,
             DateTimeOffset completedAt, CancellationToken cancellationToken)
         {
+            if (++CompleteCalls <= DeadlocksFirst)
+            {
+                return Task.FromException<ImportCompletionResult>(new TestDeadlockException());
+            }
+
             if (CompleteFailure is not null)
             {
                 return Task.FromException<ImportCompletionResult>(CompleteFailure);

@@ -10,7 +10,7 @@
 
 checks:
   test:                                  # tests.yml / test: helper tests, build, OpenAPI document, unit and functional tests, coverage
-    image: mcr.microsoft.com/dotnet/sdk:10.0.405@sha256:90e7fd8e883c907d946b623372587fbca8c4f89e10823881f38409610c907fde
+    image: mcr.microsoft.com/dotnet/sdk:10.0.405@sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e
     run: ci/test.sh
     docker: true                         # the functional tests start PostgreSQL with Testcontainers
     credentials:

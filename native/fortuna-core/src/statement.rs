@@ -16,6 +16,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::capture::Role;
 use super::operation::{
     OperationRequest, OperationSpec, currency_minor_units, decimal_number, failure, paginated,
     query_value, request_body, route_uuid, success, value_decimal,
@@ -223,7 +224,7 @@ fn settle(
         return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR);
     };
     let paid = core.store.write(user_id, timestamp, |records| {
-        pay(records, id, account, amount, payment_date)
+        pay(records, id, account, amount, payment_date, Role::Transfer)
     });
     match paid {
         Ok(Ok(settlement)) => success(FORTUNA_STATUS_OK, settlement, SETTLED_SUCCESSFULLY),
@@ -257,16 +258,18 @@ fn settlement_errors(id: Option<Uuid>, body: &Value, today: NaiveDate) -> Vec<St
     errors.into_iter().map(str::to_owned).collect()
 }
 
-/// Pays statement `id` from `account_id`, as `EfCreditCardStatementStore.SettleAsync` does: an
-/// expense on the account and an earning on the card, paired as a transfer; the statement is
-/// settled by the earning, and what the payment leaves unpaid carries to the next statement that
-/// is not settled. Answers the settlement, or the refusal's status and message.
+/// Pays statement `id` with `amount` from account `account_id` on `payment_date`, as
+/// `EfCreditCardStatementStore.SettleAsync` does: an expense on the account and an earning on the
+/// card, paired as a transfer that plays `transfer_role` in the write; the statement is settled
+/// by the earning, and what the payment leaves unpaid carries to the next statement that is not
+/// settled. Answers the settlement, or the refusal's status and message.
 pub(crate) fn pay(
     records: &RecordTransaction<'_>,
     id: Uuid,
     account_id: Uuid,
     amount: Decimal,
     payment_date: &str,
+    transfer_role: Role<'_>,
 ) -> Result<Result<Value, (c_int, &'static str)>, StoreError> {
     let Some((mut statement, card)) = live_statement(records, id)? else {
         return Ok(Err((FORTUNA_STATUS_NOT_FOUND, NOT_FOUND)));
@@ -331,6 +334,7 @@ pub(crate) fn pay(
         leg
     };
     records.insert(
+        Role::Outbound,
         TRANSACTIONS,
         leg(
             outbound_id,
@@ -354,10 +358,11 @@ pub(crate) fn pay(
         inbound["appliedRate"] = Value::Number(decimal_number(*rate));
         inbound["rateDate"] = Value::String(rate_date.clone());
     }
-    records.insert(TRANSACTIONS, inbound)?;
+    records.insert(Role::Inbound, TRANSACTIONS, inbound)?;
     let applied_rate = conversion.as_ref().map(|(rate, _)| decimal_number(*rate));
     let rate_date = conversion.as_ref().map(|(_, date)| date.clone());
     records.insert(
+        transfer_role,
         TRANSFERS,
         json!({
             "id": transfer_id,
@@ -658,12 +663,14 @@ fn output(
         };
         key(left).cmp(&key(right))
     });
-    let purchase_total = purchase_total(&charges);
+    let (purchase_offset, due_offset) = offsets(records, id)?;
+    let purchase_total = purchase_total(&charges) + purchase_offset;
     let decimal = |name: &str| value_decimal(&statement[name]).unwrap_or_default();
     let amount_due = decimal("previousBalance") - decimal("paymentsReceived")
         + purchase_total
         + decimal("foreignTaxTotal")
-        + decimal("otherEntries");
+        + decimal("otherEntries")
+        + due_offset;
     let number = |value: Decimal| Value::Number(decimal_number(value));
     Ok(json!({
         "id": id,
@@ -704,7 +711,7 @@ fn output(
 }
 
 /// What a statement's live charges add to it: expenses less earnings.
-fn purchase_total(charges: &[Value]) -> Decimal {
+pub(crate) fn purchase_total(charges: &[Value]) -> Decimal {
     charges.iter().fold(Decimal::ZERO, |total, charge| {
         let amount = value_decimal(&charge["amount"]).unwrap_or_default();
         if charge["direction"].as_i64() == Some(2) {
@@ -734,13 +741,33 @@ pub(crate) fn figures(
         .filter(|transaction| uuid(&transaction["statementId"]) == Some(id))
         .collect();
     let decimal = |name: &str| value_decimal(&statement[name]).unwrap_or_default();
-    let purchases = purchase_total(&charges);
+    let (purchase_offset, due_offset) = offsets(records, id)?;
+    let purchases = purchase_total(&charges) + purchase_offset;
     Ok((
         purchases,
         decimal("previousBalance") - decimal("paymentsReceived")
             + purchases
             + decimal("foreignTaxTotal")
-            + decimal("otherEntries"),
+            + decimal("otherEntries")
+            + due_offset,
+    ))
+}
+
+/// What a restored statement's archived totals differ by from its charges
+/// (`archive_format::PURCHASE_TOTAL_OFFSET`, `AMOUNT_DUE_OFFSET`): zero for any other
+/// statement. Served, settled and archived alike, so the three agree.
+fn offsets(records: &RecordTransaction<'_>, id: Uuid) -> Result<(Decimal, Decimal), StoreError> {
+    let extra = records.archive_extra(STATEMENTS, id)?;
+    let offset = |name: &str| {
+        extra
+            .as_ref()
+            .and_then(|extra| extra.get(name))
+            .and_then(value_decimal)
+            .unwrap_or_default()
+    };
+    Ok((
+        offset(crate::archive_format::PURCHASE_TOTAL_OFFSET),
+        offset(crate::archive_format::AMOUNT_DUE_OFFSET),
     ))
 }
 
@@ -785,7 +812,8 @@ fn get_or_create(
     }
 }
 
-/// Stores a new open statement of card `card_id` for `cycle`, closing on its last day.
+/// Stores a new open statement of card `card_id` for `cycle`, closing on its last day: the
+/// card's statement for that closing date in the write.
 pub(crate) fn insert(
     records: &RecordTransaction<'_>,
     card_id: Uuid,
@@ -793,6 +821,10 @@ pub(crate) fn insert(
 ) -> Result<Value, StoreError> {
     let end = cycle.period_end.to_string();
     records.insert(
+        Role::Statement {
+            card: card_id,
+            closing: cycle.period_end,
+        },
         STATEMENTS,
         json!({
             "creditCardId": card_id,

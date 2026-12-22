@@ -127,7 +127,10 @@ fn read_operations(contract: &PathBuf) -> Vec<Operation> {
                 area,
                 long_running: matches!(
                     path.as_str(),
-                    "/api/imports/excel" | "/api/imports/pdf" | "/api/exports"
+                    "/api/imports/excel"
+                        | "/api/imports/pdf"
+                        | "/api/exports"
+                        | "/api/me/data-import"
                 ),
                 response_schema,
                 not_implemented: not_implemented_reason(method, path),
@@ -152,8 +155,17 @@ fn exclusion_reason(_method: &str, path: &str) -> Option<&'static str> {
     if path == "/api/me/consents" || path.starts_with("/api/me/consents/") {
         return Some("external-processing consent applies only to hosted integrations");
     }
+    if path == "/api/server"
+        || path.starts_with("/api/billing")
+        || path.starts_with("/api/subscription")
+    {
+        return Some("hosted billing");
+    }
     if path.starts_with("/api/users") {
         return Some("offline installations have no instance administrator");
+    }
+    if path == "/api/sync" || path.starts_with("/api/sync/") {
+        return Some("local copies sync with the server");
     }
     match path {
         "/api/exchange-rates/sync" => Some("rate synchronization requires a remote source"),
@@ -287,7 +299,7 @@ fn generate_rust(operations: &[Operation]) -> String {
 
 /// The C exports written by hand in src/lib.rs. Every other request export is generated per
 /// route above. `fortuna_string_free` is not a request and is never dispatched.
-const HAND_WRITTEN_EXPORTS: [&str; 7] = [
+const HAND_WRITTEN_EXPORTS: [&str; 24] = [
     "fortuna_capabilities",
     "fortuna_initialize",
     "fortuna_shutdown",
@@ -295,6 +307,23 @@ const HAND_WRITTEN_EXPORTS: [&str; 7] = [
     "fortuna_health",
     "fortuna_api_local_accounts_authenticate",
     "fortuna_api_accounts_get_by_id",
+    "fortuna_replica_state",
+    "fortuna_replica_start",
+    "fortuna_replica_open",
+    "fortuna_replica_outbox",
+    "fortuna_replica_changes",
+    "fortuna_replica_records",
+    "fortuna_replica_settle",
+    "fortuna_replica_refuse",
+    "fortuna_replica_conflicts",
+    "fortuna_replica_discard",
+    "fortuna_replica_conflict_refused",
+    "fortuna_replica_attachments_missing",
+    "fortuna_replica_attachment_content",
+    "fortuna_replica_end",
+    "fortuna_replica_forget",
+    "fortuna_replica_conflict_settle",
+    "fortuna_replica_vacancy",
 ];
 
 /// `export_by_symbol`, which finds a request export by its C ABI symbol: the hand-written ones
@@ -325,7 +354,7 @@ fn append_operation_declarations(contents: String, operations: &[Operation]) -> 
     // Glob patterns are spelled `/api/auth/...` rather than with `**`: a slash followed by an
     // asterisk inside a C block comment opens a nested comment, which compilers warn about.
     let mut declarations = String::from(
-        "\n#ifdef __cplusplus\nextern \"C\" {\n#endif  // __cplusplus\n\n/**\n * Offline route exports generated from docs/openapi/fortuna.json.\n * Request metadata uses {token, route, query, body}; body is the unchanged HTTP JSON body.\n * Deliberately unavailable: /api/auth/... (Heimdall), /api/connections/... and\n * GET /api/data-sources (Pluggy), POST /api/exchange-rates/sync (remote rate source),\n * DELETE /api/users/{id} (no offline administrator), /api/me/consents/... (hosted\n * external processing only), POST /api/local-accounts/password-reset (use recovery\n * codes), and the HTTP-host health routes.\n *\n",
+        "\n#ifdef __cplusplus\nextern \"C\" {\n#endif  // __cplusplus\n\n/**\n * Offline route exports generated from docs/openapi/fortuna.json.\n * Request metadata uses {token, route, query, body}; body is the unchanged HTTP JSON body.\n * Deliberately unavailable: /api/auth/... (Heimdall), /api/connections/... and\n * GET /api/data-sources (Pluggy), POST /api/exchange-rates/sync (remote rate source),\n * DELETE /api/users/{id} (no offline administrator), /api/me/consents/... (hosted\n * external processing only), POST /api/local-accounts/password-reset (use recovery\n * codes), /api/sync/... (local copies sync with the server), and the HTTP-host health\n * routes.\n *\n",
     );
     let not_implemented: Vec<&Operation> = operations
         .iter()

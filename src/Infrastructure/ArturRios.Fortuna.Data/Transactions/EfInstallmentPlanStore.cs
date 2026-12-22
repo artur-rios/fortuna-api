@@ -2,10 +2,12 @@ using ArturRios.Fortuna.Data.Cards;
 using ArturRios.Fortuna.Data.Classification;
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Currencies;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Domain.Cards;
 using ArturRios.Fortuna.Domain.Classification;
 using ArturRios.Fortuna.Domain.Currencies;
 using ArturRios.Fortuna.Domain.Transactions;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Transactions;
 using Microsoft.EntityFrameworkCore;
 
@@ -13,7 +15,8 @@ namespace ArturRios.Fortuna.Data.Transactions;
 
 public sealed class EfInstallmentPlanStore(
     AppDbContext context,
-    ITransactionLifecycleStore transactionLifecycle)
+    ITransactionLifecycleStore transactionLifecycle,
+    ISyncRequestAccessor? syncRequests = null)
     : IInstallmentPlanStore, IInstallmentPlanReader, IInstallmentPlanLifecycleStore
 {
     public async Task<InstallmentPlanRecordResult> RecordAsync(
@@ -33,6 +36,15 @@ public sealed class EfInstallmentPlanStore(
         if (card is null)
         {
             return Result(InstallmentPlanRecordOutcome.CreditCardNotFound);
+        }
+
+        var ids = AssignedIds.Of(syncRequests);
+        if (await AssignedIdentifiers.FindExistingAsync<InstallmentPlan>(context, ids, card.UserId, cancellationToken)
+            is { } existing)
+        {
+            return Result(
+                InstallmentPlanRecordOutcome.Succeeded,
+                await FindByIdAsync(record.UserId, existing.PublicId, includeDeleted: true, cancellationToken));
         }
 
         var category = await context.Categories.SingleOrDefaultAsync(item =>
@@ -101,6 +113,7 @@ public sealed class EfInstallmentPlanStore(
             card.User,
             record.Counterparty,
             record.CreatedAt,
+            ids,
             cancellationToken);
         // The split brings the total to the card currency's minor unit; the plan records that
         // total so it always equals the sum of its installments (BR-10).
@@ -110,6 +123,7 @@ public sealed class EfInstallmentPlanStore(
             record.InstallmentCount,
             record.PurchasedOn,
             record.CreatedAt);
+        AssignedIdentifiers.Apply(plan, ids, SyncRoles.Id);
 
         // FR-TX-20: each installment goes to the cycle after the previous one. The same day of
         // the following month is not enough: AddMonths clamps a 29th–31st to a short month,
@@ -146,12 +160,14 @@ public sealed class EfInstallmentPlanStore(
                     record.CreatedAt);
             }
 
+            AssignedIdentifiers.Apply(transaction, ids, SyncRoles.Charge(index + 1));
             plan.AddInstallment(transaction, (short)(index + 1), record.CreatedAt);
             await CreditCardStatementResolver.AssignAsync(
                 context,
                 transaction,
                 card,
                 record.CreatedAt,
+                ids,
                 cancellationToken);
         }
 

@@ -43,6 +43,7 @@ public sealed class ConnectionsController : FortunaController
 
     [HttpPost]
     [RoleRequirement((int)HeimdallRoles.User)]
+    [BillingGate(BillingGates.OpenFinance | BillingGates.ConnectionSlot)]
     [ProducesResponseType(typeof(DataOutput<CreateConnectionCommandOutput?>),
         StatusCodes.Status201Created)]
     public async Task<ActionResult<DataOutput<CreateConnectionCommandOutput?>>> Create(
@@ -55,6 +56,8 @@ public sealed class ConnectionsController : FortunaController
 
     [HttpPost("{id:guid}/reauthenticate")]
     [RoleRequirement((int)HeimdallRoles.User)]
+    [BillingGate(BillingGates.OpenFinance)]
+    [ProducesResponseType(typeof(DataOutput<ReauthenticateConnectionCommandOutput?>), StatusCodes.Status200OK)]
     public async Task<ActionResult<DataOutput<ReauthenticateConnectionCommandOutput?>>> Reauthenticate(
         Guid id,
         [FromBody] ReauthenticateConnectionCommand command)

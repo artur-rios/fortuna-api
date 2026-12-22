@@ -1,14 +1,19 @@
+using ArturRios.Fortuna.Shared.Billing;
 using ArturRios.Fortuna.Shared.Ingestion;
 using ArturRios.Fortuna.Shared.Jobs;
 using ArturRios.Fortuna.Shared.Messages;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Output;
+using Microsoft.Extensions.Logging;
 
 namespace ArturRios.Fortuna.Command.Handlers;
 
 public sealed class PluggySynchronizationJobHandler(
     IPluggySynchronizationStore synchronizations,
     IPluggySynchronizationGateway pluggy,
-    TimeProvider timeProvider) : IBackgroundJobHandler
+    SynchronizationGate gate,
+    TimeProvider timeProvider,
+    ILogger<PluggySynchronizationJobHandler>? logger = null) : IBackgroundJobHandler
 {
     public string JobType => PluggySynchronizationJob.Type;
 
@@ -26,6 +31,14 @@ public sealed class PluggySynchronizationJobHandler(
         if (context is null)
         {
             return ProcessOutput.New.WithError(ImportJobMessages.NotFound);
+        }
+
+        // FR-BL-13: a job queued before its owner's suspension, or before a move to a plan without Open Finance, fails
+        // rather than waiting: a pending job would hold its connection's one unfinished synchronization, and the
+        // failure shows why; once paid, the job is retried or a new synchronization asked.
+        if (await gate.RefuseOwnerAsync(context.UserId, cancellationToken) is { } refusal)
+        {
+            return await FailAsync(request.ImportJobId, refusal);
         }
 
         try
@@ -50,11 +63,18 @@ public sealed class PluggySynchronizationJobHandler(
                     return await FailAsync(request.ImportJobId, PluggySynchronizationMessages.SourceUnavailable);
             }
 
-            var completion = await synchronizations.CompleteAsync(
-                request.ImportJobId,
-                result.Batch!,
-                timeProvider.GetUtcNow(),
-                cancellationToken);
+            // The synchronization writes the account's records: its counter is locked first, and a deadlock runs it
+            // once more (the store rolls back and clears its tracker when a completion fails).
+            ImportCompletionResult completion;
+            using (SyncAccountScope.Enter(context.UserId))
+            {
+                completion = await SyncDeadlock.RetryOnceAsync(_ => synchronizations.CompleteAsync(
+                    request.ImportJobId,
+                    result.Batch!,
+                    timeProvider.GetUtcNow(),
+                    cancellationToken),
+                    logger);
+            }
 
             return completion.Outcome switch
             {

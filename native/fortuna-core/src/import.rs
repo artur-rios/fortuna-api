@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::capture::Role;
 use super::invoice::{self, Invoice, Kind};
 use super::operation::{
     OperationRequest, currency_minor_units, currency_supported, decimal_number, failure,
@@ -713,7 +714,7 @@ fn apply(
         if on_card {
             statement::assign(records, &mut transaction)?;
         }
-        records.insert(TRANSACTIONS, transaction)?;
+        records.insert(Role::Id, TRANSACTIONS, transaction)?;
         recorder.record(
             IMPORTED,
             &row.raw_payload,
@@ -746,6 +747,7 @@ impl Recorder<'_, '_> {
     ) -> Result<(), StoreError> {
         self.number += 1;
         self.records.insert(
+            Role::Id,
             IMPORTED_RECORDS,
             json!({
                 "number": self.number,
@@ -846,7 +848,9 @@ fn apply_invoice(
     let number = |value: Decimal| Value::Number(decimal_number(value));
     if !late {
         // `CreditCardStatement.TryApplyImportedSummary`.
-        let currency = card["currencyCode"].as_str().unwrap_or("BRL");
+        let currency = card["currencyCode"]
+            .as_str()
+            .unwrap_or(crate::operation::DEFAULT_CURRENCY);
         let minor_unit = Decimal::new(1, currency_minor_units(currency));
         let calculated = invoice.previous_balance - invoice.payments_received
             + invoice.purchase_total
@@ -966,7 +970,7 @@ fn apply_invoice(
                 assign_installment(records, &mut transaction, line, card_id, number, count)?;
             }
         }
-        let stored = records.insert(TRANSACTIONS, transaction)?;
+        let stored = records.insert(Role::Id, TRANSACTIONS, transaction)?;
         recorder.record(
             IMPORTED,
             &line.raw_payload,
@@ -1041,6 +1045,7 @@ fn uncategorized(records: &RecordTransaction<'_>) -> Result<Value, StoreError> {
     match existing {
         Some(category) => Ok(category["id"].clone()),
         None => Ok(records.insert(
+            Role::Category("UNCATEGORIZED"),
             CATEGORIES,
             json!({"name": "Uncategorized", "parentId": null}),
         )?["id"]
@@ -1150,6 +1155,7 @@ fn assign_installment(
         None => {
             let amount = value_decimal(&transaction["amount"]).ok_or(StoreError)?;
             records.insert(
+                Role::Id,
                 PLANS,
                 json!({
                     "creditCardId": card_id,
@@ -1245,7 +1251,11 @@ fn resolve_category(
     if let Some(found) = find(categories, name) {
         return Ok(found);
     }
-    let created = records.insert(CATEGORIES, json!({"name": name, "parentId": null}))?;
+    let created = records.insert(
+        Role::Category(&upper(name.trim())),
+        CATEGORIES,
+        json!({"name": name, "parentId": null}),
+    )?;
     let id = created["id"].clone();
     categories.push(created);
     Ok(id)
@@ -1737,11 +1747,14 @@ pub(crate) fn job_output(job: &Value, imported: &[Value]) -> Value {
     })
 }
 
+/// The job's `TransactionSourceType`. Manual and Pluggy jobs are only ever restored from a
+/// personal-data archive, never run.
 fn source_type(job: &Value) -> i64 {
-    if job["kind"].as_str() == Some(EXCEL) {
-        SOURCE_EXCEL
-    } else {
-        SOURCE_PDF
+    match job["kind"].as_str() {
+        Some(EXCEL) => SOURCE_EXCEL,
+        Some("/api/imports/manual") => 1,
+        Some("/api/imports/pluggy") => 2,
+        _ => SOURCE_PDF,
     }
 }
 

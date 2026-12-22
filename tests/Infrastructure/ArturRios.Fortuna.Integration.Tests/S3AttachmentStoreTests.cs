@@ -104,6 +104,63 @@ public sealed class S3AttachmentStoreTests
             store.WriteAsync(key, new MemoryStream([1]), CancellationToken.None));
     }
 
+    [UnitFact]
+    public async Task GivenObjectsUnderAPrefixOverSeveralPages_WhenDeletedByPrefix_ThenEachPageIsDeletedInBatches()
+    {
+        var keys = Enumerable.Range(0, 2500).Select(index => $"attachments/u1/import-a1-{index:0000}").ToList();
+        using var client = new StubS3Client { Listed = keys, PageSize = 1000 };
+        var store = new S3AttachmentStore(client, "receipts");
+
+        await store.DeleteByPrefixAsync("attachments/u1/import-a1-", CancellationToken.None);
+
+        Assert.All(client.ListRequests, request =>
+        {
+            Assert.Equal("receipts", request.BucketName);
+            Assert.Equal("attachments/u1/import-a1-", request.Prefix);
+        });
+        Assert.Equal(3, client.ListRequests.Count);
+        Assert.Equal([1000, 1000, 500], client.DeleteBatches.Select(batch => batch.Objects.Count));
+        Assert.All(client.DeleteBatches, batch => Assert.Equal("receipts", batch.BucketName));
+        Assert.Equal(keys, client.DeleteBatches.SelectMany(batch => batch.Objects).Select(item => item.Key));
+    }
+
+    [UnitFact]
+    public async Task GivenNoObjectUnderAPrefix_WhenDeletedByPrefix_ThenNothingIsDeleted()
+    {
+        using var client = new StubS3Client { Listed = [] };
+        var store = new S3AttachmentStore(client, "receipts");
+
+        await store.DeleteByPrefixAsync("attachments/u1/import-", CancellationToken.None);
+
+        Assert.Single(client.ListRequests);
+        Assert.Empty(client.DeleteBatches);
+    }
+
+    [UnitFact]
+    public async Task GivenAnObjectTheBatchCouldNotDelete_WhenDeletedByPrefix_ThenItThrowsNamingTheKey()
+    {
+        using var client = new StubS3Client { Listed = ["attachments/u1/import-a1-x"], FailDeleteOf = "attachments/u1/import-a1-x" };
+        var store = new S3AttachmentStore(client, "receipts");
+
+        var exception = await Assert.ThrowsAsync<IOException>(() =>
+            store.DeleteByPrefixAsync("attachments/u1/import-a1-", CancellationToken.None));
+
+        Assert.Contains("attachments/u1/import-a1-x", exception.Message, StringComparison.Ordinal);
+    }
+
+    [UnitTheory]
+    [InlineData("")]
+    [InlineData("/attachments/")]
+    [InlineData("attachments/../other/")]
+    public async Task GivenUnsafePrefix_WhenDeletedByPrefix_ThenInputIsRejected(string prefix)
+    {
+        using var client = new StubS3Client();
+        var store = new S3AttachmentStore(client, "receipts");
+
+        await Assert.ThrowsAsync<ArgumentException>(() => store.DeleteByPrefixAsync(prefix, CancellationToken.None));
+        Assert.Empty(client.ListRequests);
+    }
+
     private sealed class StubS3Client()
         : AmazonS3Client(new AnonymousAWSCredentials(), RegionEndpoint.USEast1)
     {
@@ -114,6 +171,44 @@ public sealed class S3AttachmentStoreTests
         public bool FailHealth { get; init; }
         public bool MissingObject { get; init; }
         public bool FailRead { get; init; }
+        public IReadOnlyList<string> Listed { get; init; } = [];
+        public int PageSize { get; init; } = 1000;
+        public string? FailDeleteOf { get; init; }
+        public List<ListObjectsV2Request> ListRequests { get; } = [];
+        public List<DeleteObjectsRequest> DeleteBatches { get; } = [];
+
+        // Pages the listed keys as S3 does: at most PageSize a page, the next page named by a continuation token.
+        public override Task<ListObjectsV2Response> ListObjectsV2Async(
+            ListObjectsV2Request request,
+            CancellationToken cancellationToken = default)
+        {
+            ListRequests.Add(request);
+            var start = request.ContinuationToken is null ? 0 : int.Parse(request.ContinuationToken);
+            var page = Listed.Where(key => key.StartsWith(request.Prefix, StringComparison.Ordinal))
+                .Skip(start)
+                .Take(PageSize)
+                .ToList();
+            var more = start + page.Count < Listed.Count(key => key.StartsWith(request.Prefix, StringComparison.Ordinal));
+
+            return Task.FromResult(new ListObjectsV2Response
+            {
+                S3Objects = page.Select(key => new S3Object { Key = key }).ToList(),
+                IsTruncated = more,
+                NextContinuationToken = more ? (start + page.Count).ToString() : null
+            });
+        }
+
+        public override Task<DeleteObjectsResponse> DeleteObjectsAsync(
+            DeleteObjectsRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            DeleteBatches.Add(request);
+            var failed = request.Objects.Where(item => item.Key == FailDeleteOf)
+                .Select(item => new DeleteError { Key = item.Key, Code = "AccessDenied", Message = "denied" })
+                .ToList();
+
+            return Task.FromResult(new DeleteObjectsResponse { DeleteErrors = failed });
+        }
 
         public override Task<PutObjectResponse> PutObjectAsync(
             PutObjectRequest request,

@@ -63,12 +63,14 @@ public sealed record ImportJobSnapshot(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt);
 
+/// <summary>A started synchronization: its job, connection and period, and the profile that owns them.</summary>
 public sealed record PluggySynchronizationContext(
     Guid ImportJobId,
     Guid ConnectionId,
     string ExternalReference,
     DateOnly? PeriodStart,
-    DateOnly? PeriodEnd);
+    DateOnly? PeriodEnd,
+    long UserId);
 
 public enum PluggyResourceKind
 {

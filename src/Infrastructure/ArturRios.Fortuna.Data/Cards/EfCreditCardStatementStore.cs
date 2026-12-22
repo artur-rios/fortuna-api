@@ -1,15 +1,17 @@
 using ArturRios.Fortuna.Data.Configuration;
 using ArturRios.Fortuna.Data.Currencies;
+using ArturRios.Fortuna.Data.Sync;
 using ArturRios.Fortuna.Data.Transactions;
 using ArturRios.Fortuna.Domain.Cards;
 using ArturRios.Fortuna.Domain.Currencies;
 using ArturRios.Fortuna.Domain.Transactions;
 using ArturRios.Fortuna.Shared.Cards;
+using ArturRios.Fortuna.Shared.Sync;
 using Microsoft.EntityFrameworkCore;
 
 namespace ArturRios.Fortuna.Data.Cards;
 
-public sealed class EfCreditCardStatementStore(AppDbContext context)
+public sealed class EfCreditCardStatementStore(AppDbContext context, ISyncRequestAccessor? syncRequests = null)
     : ICreditCardStatementCloser, ICreditCardStatementReader,
         ICreditCardStatementSettlementStore
 {
@@ -119,6 +121,20 @@ public sealed class EfCreditCardStatementStore(AppDbContext context)
             return SettlementResult(CreditCardStatementSettlementOutcome.StatementNotFound);
         }
 
+        var ids = AssignedIds.Of(syncRequests);
+        if (settlement.TransferRole == SyncRoles.Id &&
+            await AssignedIdentifiers.FindExistingAsync<Transfer>(
+                context, ids, statement.CreditCard.UserId, cancellationToken,
+                belongs: transfer => transfer.InboundTransactionId is { } inbound &&
+                                     inbound == statement.SettlementTransactionId) is { } paid)
+        {
+            // A transfer route paying the statement, sent again: its id names this statement's payment, which is
+            // answered as the first application made it. Any other record holding the id refused it above (409).
+            return SettlementResult(
+                CreditCardStatementSettlementOutcome.Succeeded,
+                await PaymentSnapshotAsync(statement, paid, cancellationToken));
+        }
+
         if (statement.Status == CreditCardStatementStatus.Open)
         {
             return SettlementResult(CreditCardStatementSettlementOutcome.StatementOpen);
@@ -173,11 +189,11 @@ public sealed class EfCreditCardStatementStore(AppDbContext context)
             }
         }
 
-        var transferCategory = await TransactionCategoryResolver.GetOrCreateAsync(
+        var transferCategory = await TransactionCategoryResolver.GetOrCreateTransfersAsync(
             context,
             account.User,
-            TransactionCategoryResolver.Transfers,
             settlement.CreatedAt,
+            ids,
             cancellationToken);
         var outbound = new FinancialTransaction(
             account.User,
@@ -216,13 +232,16 @@ public sealed class EfCreditCardStatementStore(AppDbContext context)
         CreditCardStatement? carryStatement = null;
         if (remainingBalance > 0m)
         {
-            carryStatement = await CarryStatementAsync(statement, settlement.CreatedAt, cancellationToken);
+            carryStatement = await CarryStatementAsync(statement, settlement.CreatedAt, ids, cancellationToken);
             carryStatement.SetPreviousBalance(
                 carryStatement.PreviousBalance + remainingBalance,
                 settlement.CreatedAt);
         }
 
         statement.Settle(inbound, settlement.CreatedAt);
+        AssignedIdentifiers.Apply(outbound, ids, SyncRoles.Outbound);
+        AssignedIdentifiers.Apply(inbound, ids, SyncRoles.Inbound);
+        AssignedIdentifiers.Apply(transfer, ids, settlement.TransferRole);
         context.FinancialTransactions.AddRange(outbound, inbound);
         context.Transfers.Add(transfer);
         await context.SaveChangesAsync(cancellationToken);
@@ -248,6 +267,53 @@ public sealed class EfCreditCardStatementStore(AppDbContext context)
                 exchangeRate?.Rate,
                 exchangeRate?.RateDate,
                 settlement.PaymentDate));
+    }
+
+    /// <summary>
+    ///     The settlement <paramref name="payment" /> made, as its first answer reported it: the amounts are its legs',
+    ///     the balance left and the credit follow from the statement's amount due, frozen once settled, and the carry is
+    ///     the card's first later statement.
+    /// </summary>
+    private async Task<CreditCardStatementSettlementSnapshot> PaymentSnapshotAsync(
+        CreditCardStatement statement,
+        Transfer payment,
+        CancellationToken cancellationToken)
+    {
+        var outbound = await context.FinancialTransactions
+            .Include(item => item.FinancialAccount!)
+            .ThenInclude(item => item.Currency)
+            .SingleAsync(item => item.Id == payment.OutboundTransactionId, cancellationToken);
+        var inbound = payment.InboundTransaction!;
+        var remainingBalance = Math.Max(statement.AmountDue - inbound.Amount, 0m);
+        var carry = remainingBalance > 0m
+            ? await context.CreditCardStatements
+                .Where(item => item.CreditCardId == statement.CreditCardId &&
+                               item.ClosingDate > statement.ClosingDate &&
+                               !item.IsDeleted)
+                .OrderBy(item => item.ClosingDate)
+                .Select(item => (Guid?)item.PublicId)
+                .FirstOrDefaultAsync(cancellationToken)
+            : null;
+
+        return new CreditCardStatementSettlementSnapshot(
+            statement.PublicId,
+            statement.Status.ToString(),
+            payment.PublicId,
+            outbound.PublicId,
+            inbound.PublicId,
+            outbound.FinancialAccount!.PublicId,
+            outbound.Amount,
+            outbound.FinancialAccount.Currency.Code,
+            inbound.Amount,
+            statement.CreditCard.Currency.Code,
+            statement.AmountDue,
+            remainingBalance,
+            carry,
+            Math.Max(inbound.Amount - statement.AmountDue, 0m),
+            payment.AppliedRate,
+            payment.RateDate,
+            outbound.OccurredOn)
+        { CreatedAt = payment.CreatedAt };
     }
 
     public async Task<CreditCardStatementCloseResult> CloseAsync(
@@ -331,6 +397,7 @@ public sealed class EfCreditCardStatementStore(AppDbContext context)
     private async Task<CreditCardStatement> CarryStatementAsync(
         CreditCardStatement statement,
         DateTimeOffset changedAt,
+        AssignedIds ids,
         CancellationToken cancellationToken)
     {
         var card = statement.CreditCard;
@@ -345,6 +412,7 @@ public sealed class EfCreditCardStatementStore(AppDbContext context)
                 card,
                 cycle,
                 changedAt,
+                ids,
                 cancellationToken);
             await RowLock.LockForUpdateAsync<CreditCardStatement>(
                 context,

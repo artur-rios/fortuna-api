@@ -30,7 +30,8 @@ public static partial class AuditEntityTypes
         ["SynchronizeExchangeRates"] = "ExchangeRate",
         ["RecordManualExchangeRate"] = "ExchangeRate",
         ["ImportExcelWorkbook"] = "ImportJob",
-        ["ImportPdfInvoice"] = "ImportJob"
+        ["ImportPdfInvoice"] = "ImportJob",
+        ["RequestPersonalDataImport"] = "DataImport"
     };
 
     public static string Resolve(string commandName)

@@ -78,6 +78,12 @@ public interface IAttachmentLifecycleStore
     Task<AttachmentObjectDeletion> DeleteObjectsAsync(
         IReadOnlyCollection<string> storageKeys,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Deletes every stored object under <paramref name="prefix" />, after a committed deletion of the records that
+    /// could name them. A failure leaves them behind instead of failing the deletion: answers whether they went.
+    /// </summary>
+    Task<bool> DeleteObjectsUnderAsync(string prefix, CancellationToken cancellationToken);
 }
 
 public sealed record AttachmentRemoval(
@@ -107,9 +113,14 @@ public enum AttachmentMetadataOutcome
     TransactionNotFound = 2
 }
 
+/// <param name="Existing">
+///     The attachment was already there under the request's assigned id (a repeated upload): it is answered as it is,
+///     and the object the request just wrote is not kept.
+/// </param>
 public sealed record AttachmentMetadataResult(
     AttachmentMetadataOutcome Outcome,
-    AttachmentSnapshot? Attachment = null);
+    AttachmentSnapshot? Attachment = null,
+    bool Existing = false);
 
 public sealed record AttachmentSnapshot(
     Guid Id,

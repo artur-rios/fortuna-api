@@ -6,6 +6,7 @@ using ArturRios.Fortuna.Query.Output;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.WebApi.Filters;
 using ArturRios.Fortuna.WebApi.Requests;
+using ArturRios.Fortuna.WebApi.Sync;
 using ArturRios.Output;
 using ArturRios.Util.WebApi.Security.Attributes;
 using Microsoft.AspNetCore.Mvc;
@@ -14,6 +15,7 @@ namespace ArturRios.Fortuna.WebApi.Controllers;
 
 [ApiController]
 [Route("api/transactions")]
+[RetriedOnDeadlock]
 public sealed class TransactionsController(
     UploadLimits uploadLimits) : FortunaController
 {
@@ -159,6 +161,7 @@ public sealed class TransactionsController(
     [Consumes("multipart/form-data")]
     [UploadLimit(UploadKind.Attachment)]
     [RoleRequirement((int)HeimdallRoles.User)]
+    [BillingGate(BillingGates.AttachmentQuota)]
     [ProducesResponseType(typeof(DataOutput<AttachDocumentCommandOutput?>),
         StatusCodes.Status201Created)]
     public async Task<ActionResult<DataOutput<AttachDocumentCommandOutput?>>> AttachDocument(

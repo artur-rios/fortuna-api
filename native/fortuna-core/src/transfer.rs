@@ -7,12 +7,15 @@
 //! Each leg carries `isTransfer` and its `transferId`; a leg is deleted, restored and erased only
 //! with the other one and the transfer, and is left out of income and expense totals.
 
+use std::collections::HashSet;
 use std::ffi::c_int;
 
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::capture::Role;
+use super::hard_delete;
 use super::operation::{
     OperationRequest, OperationSpec, currency_minor_units, decimal_number, failure,
     project_payload, query_bool, request_body, route_uuid, success, value_decimal,
@@ -29,6 +32,7 @@ use super::{
 
 const TRANSFERS: &str = "transfers";
 const TRANSACTIONS: &str = "transactions";
+const MOVEMENTS: &str = "investment-movements";
 const ACCOUNTS: &str = "accounts";
 const CATEGORIES: &str = "categories";
 /// `TransactionCategoryResolver.Transfers`: the root category both legs are filed under.
@@ -206,6 +210,7 @@ fn record(
             })
         };
         records.insert(
+            Role::Outbound,
             TRANSACTIONS,
             leg(outbound_id, origin_id, &origin_currency, 1, amount),
         )?;
@@ -222,8 +227,9 @@ fn record(
             inbound["appliedRate"] = Value::Number(decimal_number(*rate));
             inbound["rateDate"] = Value::String(rate_date.clone());
         }
-        records.insert(TRANSACTIONS, inbound)?;
+        records.insert(Role::Inbound, TRANSACTIONS, inbound)?;
         let transfer = records.insert(
+            Role::Id,
             TRANSFERS,
             json!({
                 "id": transfer_id,
@@ -272,7 +278,14 @@ fn pay_statement(
         return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR);
     };
     let paid = core.store.write(user_id, timestamp, |records| {
-        let paid = statement::pay(records, statement_id, origin_id, amount, occurred_on)?;
+        let paid = statement::pay(
+            records,
+            statement_id,
+            origin_id,
+            amount,
+            occurred_on,
+            Role::Id,
+        )?;
         let settlement = match paid {
             Ok(settlement) => settlement,
             Err(refusal) => return Ok(Err(refusal)),
@@ -370,17 +383,35 @@ pub(crate) fn leg_lifecycle(
                 cascade(records, &transfer, false)?;
             }
             LegStep::HardDelete => {
+                // As `EfTransactionStore.HardDeleteAsync`: the transfer, both legs, the
+                // investment movement it paid into and the legs' attachments go together.
                 let parts = parts(records, &transfer)?;
-                if !parts.iter().all(|(_, record)| is_deleted(record)) {
+                let transfer_id = record_id(&transfer).ok_or(StoreError)?;
+                let movement = hard_delete::inbound_movement(records, transfer_id)?;
+                if !parts.iter().all(|(_, record)| is_deleted(record))
+                    || movement
+                        .as_ref()
+                        .is_some_and(|movement| !is_deleted(movement))
+                {
                     return Ok(Some(DeletionOutcome::NotSoftDeleted));
                 }
                 if frozen(records, &transfer)? {
                     return Ok(Some(DeletionOutcome::Frozen));
                 }
+                let mut erasure = hard_delete::Erasure::default();
+                let mut legs = HashSet::new();
                 for (resource, record) in &parts {
                     let id = record_id(record).ok_or(StoreError)?;
-                    records.remove(resource, id)?;
+                    erasure.add(resource, id);
+                    if *resource == TRANSACTIONS {
+                        legs.insert(id);
+                    }
                 }
+                if let Some(movement) = movement {
+                    erasure.add(MOVEMENTS, record_id(&movement).ok_or(StoreError)?);
+                }
+                erasure.add_attachments_of(records, &legs)?;
+                return erasure.erase(records).map(Some);
             }
         }
         Ok(Some(DeletionOutcome::Changed))
@@ -520,6 +551,7 @@ pub(crate) fn transfers_category(records: &RecordTransaction<'_>) -> Result<Uuid
     let category = match existing {
         Some(category) => category,
         None => records.insert(
+            Role::CategoryTransfers,
             CATEGORIES,
             json!({"name": TRANSFERS_CATEGORY, "parentId": null}),
         )?,

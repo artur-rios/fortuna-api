@@ -5,6 +5,7 @@ using ArturRios.Fortuna.Query.Input;
 using ArturRios.Fortuna.Query.Output;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.WebApi.Security;
+using ArturRios.Fortuna.WebApi.Sync;
 using ArturRios.Output;
 using ArturRios.Util.WebApi.Security.Attributes;
 using Microsoft.AspNetCore.Mvc;
@@ -53,6 +54,7 @@ public sealed class ExchangeRatesController : FortunaController
         return await QueryAsync<ConvertFigureQuery, ConvertFigureQueryOutput>(query);
     }
 
+    [RetriedOnDeadlock]
     [HttpPost]
     [InstallationAdministratorRequirement]
     [ProducesResponseType(typeof(DataOutput<RecordManualExchangeRateCommandOutput?>),

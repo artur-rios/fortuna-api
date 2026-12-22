@@ -5,6 +5,7 @@ using ArturRios.Fortuna.Command.Output;
 using ArturRios.Fortuna.Shared.Attachments;
 using ArturRios.Fortuna.Shared.Messages;
 using ArturRios.Fortuna.Shared.Security;
+using ArturRios.Fortuna.Shared.Sync;
 using ArturRios.Fortuna.Shared.Users;
 using ArturRios.Mediator.Command.Interfaces;
 using ArturRios.Util.Test.Attributes;
@@ -93,6 +94,50 @@ public sealed class AttachDocumentCommandHandlerTests
     }
 
     [UnitFact]
+    public async Task GivenMetadataDeadlock_WhenDocumentAttached_ThenObjectIsDeletedAndTheDeadlockPropagates()
+    {
+        // The request runs the command once more after a deadlock: the handler must let it through, not answer it.
+        var metadata = new StubMetadataStore { DeadlockOnCreate = true };
+        var storage = new StubAttachmentStore();
+
+        await Assert.ThrowsAsync<TestDeadlockException>(() => Handler(metadata, storage).HandleAsync(Command()));
+
+        Assert.NotNull(storage.WrittenKey);
+        Assert.Equal(storage.WrittenKey, storage.DeletedKey);
+    }
+
+    [UnitFact]
+    public async Task GivenAssignedIdTaken_WhenDocumentAttached_ThenObjectIsDeletedAndTheRefusalPropagates()
+    {
+        // 409 id-taken is answered above the handler: it must let the refusal through, not answer it as a failure.
+        var metadata = new StubMetadataStore { TakenOnCreate = true };
+        var storage = new StubAttachmentStore();
+
+        await Assert.ThrowsAsync<AssignedIdTakenException>(() => Handler(metadata, storage).HandleAsync(Command()));
+
+        Assert.NotNull(storage.WrittenKey);
+        Assert.Equal(storage.WrittenKey, storage.DeletedKey);
+    }
+
+    [UnitFact]
+    public async Task GivenRepeatedUpload_WhenTheStoreAnswersTheExistingAttachment_ThenItIsAnsweredAndTheNewObjectDeleted()
+    {
+        var existing = new AttachmentSnapshot(
+            Guid.NewGuid(), TransactionId, "first.pdf", "application/pdf", 5, Now.AddDays(-1));
+        var metadata = new StubMetadataStore { Existing = existing };
+        var storage = new StubAttachmentStore();
+
+        var result = await Handler(metadata, storage).HandleAsync(Command());
+
+        Assert.True(result.Success);
+        Assert.Equal(existing.Id, result.Data?.Id);
+        Assert.Equal("first.pdf", result.Data?.FileName);
+        Assert.Equal(existing.CreatedAt, result.Data?.CreatedAt);
+        Assert.NotNull(storage.WrittenKey);
+        Assert.Equal(storage.WrittenKey, storage.DeletedKey);
+    }
+
+    [UnitFact]
     public async Task GivenTransactionDeletedDuringUpload_WhenMetadataSaved_ThenObjectIsDeleted()
     {
         var metadata = new StubMetadataStore
@@ -160,6 +205,9 @@ public sealed class AttachDocumentCommandHandlerTests
     {
         public bool IsOwned { get; init; } = true;
         public bool ThrowOnCreate { get; init; }
+        public bool DeadlockOnCreate { get; init; }
+        public bool TakenOnCreate { get; init; }
+        public AttachmentSnapshot? Existing { get; init; }
         public AttachmentMetadataOutcome Outcome { get; init; } = AttachmentMetadataOutcome.Succeeded;
         public AttachmentMetadataWrite? Write { get; private set; }
 
@@ -175,6 +223,22 @@ public sealed class AttachDocumentCommandHandlerTests
             if (ThrowOnCreate)
             {
                 throw new InvalidOperationException("database unavailable");
+            }
+
+            if (DeadlockOnCreate)
+            {
+                throw new TestDeadlockException();
+            }
+
+            if (TakenOnCreate)
+            {
+                throw new AssignedIdTakenException(Guid.NewGuid());
+            }
+
+            if (Existing is not null)
+            {
+                return Task.FromResult(new AttachmentMetadataResult(
+                    AttachmentMetadataOutcome.Succeeded, Existing, Existing: true));
             }
 
             var snapshot = Outcome == AttachmentMetadataOutcome.Succeeded
@@ -225,6 +289,8 @@ public sealed class AttachDocumentCommandHandlerTests
 
             return Task.CompletedTask;
         }
+
+        public Task DeleteByPrefixAsync(string prefix, CancellationToken cancellationToken) => Task.CompletedTask;
 
         public Task<AttachmentReadResult> OpenReadAsync(string key, CancellationToken cancellationToken) =>
             throw new NotSupportedException();

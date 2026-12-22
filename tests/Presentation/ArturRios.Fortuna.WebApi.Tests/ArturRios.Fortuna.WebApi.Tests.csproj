@@ -13,4 +13,14 @@
     <ProjectReference Include="..\..\..\src\Presentation\ArturRios.Fortuna.WebApi\ArturRios.Fortuna.WebApi.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The API's committed archive fixture, which the import tests restore. -->
+    <None Include="..\..\..\native\fortuna-core\tests\fixtures\archives\api-v1.zip"
+          Link="Archives\api-v1.zip"
+          CopyToOutputDirectory="PreserveNewest" />
+    <!-- Compares two archives part by part; Data.Tests owns it, and the import tests compare through it. -->
+    <Compile Include="..\..\Infrastructure\ArturRios.Fortuna.Data.Tests\Exports\ArchiveComparer.cs"
+             Link="Archives\ArchiveComparer.cs" />
+  </ItemGroup>
+
 </Project>

@@ -16,12 +16,15 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use super::aggregation;
+use super::archive_import;
+use super::capture::{self, CaptureGuard, CapturedRequest, Role};
 use super::classification::{self, CounterpartyLink, CounterpartyRename};
 use super::export;
+use super::hard_delete;
 use super::import;
 use super::installment;
 use super::materialize;
-use super::persistence::{self, DeletionOutcome, LocalAccountCreationError};
+use super::persistence::{self, DeletionOutcome, LocalAccountCreationError, Refusal};
 use super::planning;
 use super::projection;
 use super::reconcile;
@@ -35,10 +38,11 @@ use super::{
     AUTHENTICATED, AuthenticateRequest, Core, DataOutput, FORTUNA_STATUS_ACCEPTED,
     FORTUNA_STATUS_BAD_REQUEST, FORTUNA_STATUS_CONFLICT, FORTUNA_STATUS_CREATED,
     FORTUNA_STATUS_INTERNAL_ERROR, FORTUNA_STATUS_NOT_FOUND, FORTUNA_STATUS_NOT_IMPLEMENTED,
-    FORTUNA_STATUS_NOT_INITIALIZED, FORTUNA_STATUS_OK, FORTUNA_STATUS_UNAUTHORIZED, INTERNAL_ERROR,
-    INVALID_AUTHENTICATION_REQUEST, INVALID_CREDENTIALS, INVALID_JSON, LOCAL_AUTH_DISABLED,
-    NATIVE_OPERATIONS, NOT_IMPLEMENTED_OPERATIONS, NOT_INITIALIZED, current_core, hash_secret,
-    read_json, serialize, wire_timestamp,
+    FORTUNA_STATUS_NOT_INITIALIZED, FORTUNA_STATUS_OK, FORTUNA_STATUS_PAYLOAD_TOO_LARGE,
+    FORTUNA_STATUS_UNAUTHORIZED, INTERNAL_ERROR, INVALID_AUTHENTICATION_REQUEST,
+    INVALID_CREDENTIALS, INVALID_JSON, LOCAL_AUTH_DISABLED, NATIVE_OPERATIONS,
+    NOT_IMPLEMENTED_OPERATIONS, NOT_INITIALIZED, current_core, hash_secret, read_json, serialize,
+    wire_timestamp,
 };
 
 const INVALID_TOKEN: &str = "The local authentication token is invalid or expired.";
@@ -48,12 +52,21 @@ const NOT_FOUND: &str = "The requested record was not found.";
 const RECOVERY_WARNING: &str = "Store these recovery codes securely. They are shown only once.";
 const INVALID_RECOVERY_CODE: &str = "The recovery code is invalid or has already been used.";
 const LOCAL_ACCOUNT_EXISTS: &str = "A local account already exists on this installation.";
+const IMPORT_EMPTY: &str = "empty";
+const IMPORT_REPLACE: &str = "replace";
+const IMPORT_MODE_INVALID: &str = "The mode must be empty or replace.";
+pub(crate) const IMPORT_ARCHIVE_REQUIRED: &str = "An archive file is required.";
+pub(crate) const IMPORT_ARCHIVE_NOT_BASE64: &str = "The archive is not valid base64.";
+const IMPORT_NOT_FOUND: &str = "The personal data archive import was not found.";
+const IMPORT_RESTORE_FAILED: &str = "The archive could not be restored.";
 /// Mirrors `LocalAccountInputLimits` in the HTTP host. Lengths count characters, not bytes.
 const NAME_MAXIMUM_LENGTH: usize = 200;
 /// `FORTUNA_UPLOAD_MAX_BYTES`'s default, the limit of an attachment's file.
 const ATTACHMENT_MAXIMUM_BYTES: usize = 10 * 1024 * 1024;
 const ATTACHMENT_CONTENT_TYPES: [&str; 3] = ["application/pdf", "image/jpeg", "image/png"];
 const ATTACHMENT_FILE_REQUIRED: &str = "A document file is required.";
+/// The route that uploads a transaction's attachment.
+const ATTACHMENTS: &str = "/api/transactions/{id}/attachments";
 const SECRET_MINIMUM_LENGTH: usize = 8;
 /// Bounds the input handed to Argon2 from anonymous requests.
 const SECRET_MAXIMUM_LENGTH: usize = 1024;
@@ -164,6 +177,10 @@ const UNAVAILABLE: &[UnavailableOperation<'_>] = &[
         reason: "A single-user offline installation has no instance administrator; its owner uses POST /api/me/erasure.",
     },
     UnavailableOperation {
+        routes: "/api/sync/**",
+        reason: "Local copies sync with the server; a copy never serves the sync feed itself.",
+    },
+    UnavailableOperation {
         routes: "GET /healthcheck; GET /healthcheck/detailed",
         reason: "HTTP-host health is represented in-process by fortuna_health.",
     },
@@ -221,6 +238,17 @@ pub(crate) fn execute(operation: OperationSpec, request_json: *const c_char) -> 
         return failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_JSON);
     };
 
+    if let Some(refused) =
+        super::replica::refuse_server_only(&core, operation.method, operation.path)
+    {
+        return refused;
+    }
+    // In a local copy, the writes this call commits are recorded in its outbox entry, until the
+    // guard is dropped with the call.
+    let _capture = match begin_capture(&core, operation, &request) {
+        Ok(capture) => capture,
+        Err(response) => return response,
+    };
     let response = match (operation.method, operation.path) {
         ("POST", "/api/local-accounts") => create_local_account(&core, &mut request),
         ("GET", "/api/local-accounts/status") => local_account_status(&core),
@@ -232,6 +260,92 @@ pub(crate) fn execute(operation: OperationSpec, request_json: *const c_char) -> 
         _ => execute_authenticated(&core, operation, &mut request),
     };
     normalize_decimal_response(operation, response)
+}
+
+/// Begins capturing `request` when this core holds a local copy and records `operation` in its
+/// outbox (see [`super::replica::captured`]), before the route reads or consumes the request.
+fn begin_capture(
+    core: &Core,
+    operation: OperationSpec,
+    request: &OperationRequest,
+) -> Result<Option<CaptureGuard>, (c_int, String)> {
+    if !super::replica::captured(operation.method, operation.path) {
+        return Ok(None);
+    }
+    match core.store.replica_marker() {
+        Ok(Some(_)) => Ok(Some(capture::begin(captured_request(operation, request)))),
+        Ok(None) => Ok(None),
+        Err(_) => Err(failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR)),
+    }
+}
+
+/// The request `operation` executes, as its outbox entry replays it: the values the route reads
+/// (a missing `body` or route value falls back to the request's top level, as
+/// [`request_body`] and [`route_value`] do), an attachment's file apart from its body, and the
+/// record the route targets.
+fn captured_request(operation: OperationSpec, request: &OperationRequest) -> CapturedRequest {
+    let mut body = request.body.clone().or_else(|| {
+        (!request.extra.is_empty())
+            .then(|| Value::Object(request.extra.clone().into_iter().collect()))
+    });
+    let mut upload = None;
+    let uploads = (operation.method, operation.path) == ("POST", ATTACHMENTS);
+    if uploads && let Some(Value::Object(fields)) = body.as_mut() {
+        let file: Map<String, Value> = ["fileName", "contentType", "content"]
+            .into_iter()
+            .map(|name| (name.to_owned(), fields.remove(name).unwrap_or(Value::Null)))
+            .collect();
+        upload = Some(Value::Object(file));
+        if fields.is_empty() {
+            body = None;
+        }
+    }
+    // The records a route adds to its parent are not the parent's changes: their base version
+    // is not the parent's.
+    let adds_to_parent = matches!(
+        (operation.method, operation.path),
+        (
+            "POST",
+            "/api/investments/{id}/movements" | "/api/investments/{id}/valuations" | ATTACHMENTS
+        )
+    );
+    let target = if adds_to_parent || !operation.path.contains("{id}") {
+        None
+    } else {
+        route_uuid(request, "id")
+    };
+    CapturedRequest {
+        method: operation.method,
+        route: concrete_route(operation.path, request),
+        query: Value::Object(request.query.clone().into_iter().collect()),
+        body,
+        upload,
+        target,
+    }
+}
+
+/// `path` with each `{name}` replaced by the request's route value, an id in its canonical
+/// (lowercase, hyphenated) form.
+fn concrete_route(path: &str, request: &OperationRequest) -> String {
+    let mut route = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some((before, after)) = rest.split_once('{') {
+        let Some((name, remainder)) = after.split_once('}') else {
+            break;
+        };
+        route.push_str(before);
+        match route_value(request, name) {
+            Some(Value::String(text)) => match Uuid::parse_str(text) {
+                Ok(id) => route.push_str(&id.to_string()),
+                Err(_) => route.push_str(text),
+            },
+            Some(other) => route.push_str(&other.to_string()),
+            None => {}
+        }
+        rest = remainder;
+    }
+    route.push_str(rest);
+    route
 }
 
 fn execute_authenticated(
@@ -314,6 +428,12 @@ fn execute_authenticated(
     }
     if operation.path == "/api/me/data-export/{jobId}" {
         return get_personal_archive(core, request, user_id);
+    }
+    if operation.path == "/api/me/data-import" {
+        return request_data_import(core, request, user_id, &timestamp);
+    }
+    if operation.path == "/api/me/data-import/{jobId}" {
+        return get_data_import(core, request, user_id);
     }
     if operation.path == import::EXCEL {
         return import::excel(core, request, user_id, &timestamp);
@@ -464,6 +584,197 @@ fn get_personal_archive(core: &Core, request: &OperationRequest, user_id: Uuid) 
         Ok(None) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
         Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
     }
+}
+
+/// Answers `POST /api/me/data-import` as `RequestPersonalDataImportCommandHandler` does (UC-92):
+/// what can be decided at once is, before anything is stored; the archive is then imported by a
+/// job, answered by its handle. Natively the archive is the body's base64 `content`.
+fn request_data_import(
+    core: &Core,
+    request: &mut OperationRequest,
+    user_id: Uuid,
+    timestamp: &str,
+) -> (c_int, String) {
+    let body = take_request_body(request);
+    let text = |name: &str| {
+        body.as_object().and_then(|object| {
+            object
+                .get(name)
+                .or_else(|| {
+                    object
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value)
+                })
+                .and_then(Value::as_str)
+        })
+    };
+    let encoded = text("content").map(str::trim).unwrap_or_default();
+    // The size is known before the archive is decoded, so an oversized one never is.
+    let limit = archive_import::archive_limit();
+    if encoded.len() / 4 * 3 > limit.saturating_add(2) {
+        return failure(FORTUNA_STATUS_PAYLOAD_TOO_LARGE, archive_too_large(limit));
+    }
+    let mode = text("mode").unwrap_or_default().to_owned();
+    let mut errors = Vec::new();
+    if mode != IMPORT_EMPTY && mode != IMPORT_REPLACE {
+        errors.push(IMPORT_MODE_INVALID.to_owned());
+    }
+    let given = !encoded.is_empty();
+    let content = match STANDARD.decode(encoded) {
+        Ok(content) => content,
+        Err(_) => {
+            errors.push(IMPORT_ARCHIVE_NOT_BASE64.to_owned());
+            Vec::new()
+        }
+    };
+    // The base64 text is a third larger than the archive; with an inline worker (the web
+    // core) it would otherwise stay alive through the whole restore.
+    drop(body);
+    if content.is_empty() && !given {
+        errors.push(IMPORT_ARCHIVE_REQUIRED.to_owned());
+    }
+    if !errors.is_empty() {
+        return failures(FORTUNA_STATUS_BAD_REQUEST, errors);
+    }
+    if content.len() > limit {
+        return failure(FORTUNA_STATUS_PAYLOAD_TOO_LARGE, archive_too_large(limit));
+    }
+    match core.store.get_profile(user_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return failure(FORTUNA_STATUS_NOT_FOUND, "The user was not found."),
+        Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+    let replace = mode == IMPORT_REPLACE;
+    let restore = if replace {
+        persistence::RestoreMode::Replace
+    } else {
+        persistence::RestoreMode::Empty
+    };
+    match core.store.holds_records(user_id) {
+        Ok(true) if !replace => {
+            return failure(FORTUNA_STATUS_CONFLICT, persistence::ACCOUNT_NOT_EMPTY);
+        }
+        Ok(_) => {}
+        Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    }
+    // Replace deletes the owner's other jobs; one still running would write into the
+    // restored account. The restore checks again in its own transaction.
+    if replace {
+        match core.store.runs_jobs(user_id) {
+            Ok(true) => return failure(FORTUNA_STATUS_CONFLICT, persistence::JOBS_RUNNING),
+            Ok(false) => {}
+            Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+        }
+    }
+    let job = match core.store.create_job(
+        user_id,
+        persistence::DATA_IMPORT,
+        &serde_json::json!({"mode": mode}),
+        timestamp,
+    ) {
+        Ok(job) => job,
+        Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    };
+    let Some(job_id) = job["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+        return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR);
+    };
+    let store = core.store.clone();
+    core.spawn_worker(move || run_data_import(&store, user_id, job_id, restore, content));
+    success(
+        FORTUNA_STATUS_ACCEPTED,
+        serde_json::json!({"jobId": job_id, "mode": mode, "status": 1}),
+        "The personal data archive import was queued successfully.",
+    )
+}
+
+pub(crate) fn archive_too_large(limit: usize) -> String {
+    format!("The archive exceeds the configured size limit of {limit} bytes.")
+}
+
+/// `PersonalDataImportJobHandler`: reads and checks the archive, then restores it in one
+/// transaction, or fails the import with the reason. A finished import is readable for as
+/// long as a personal-data archive is. A local copy's start (`mode` `Replica`) that fails is
+/// undone instead: the core is left as it was before the start, and its job is gone.
+pub(crate) fn run_data_import(
+    store: &persistence::NativeStore,
+    user_id: Uuid,
+    job_id: Uuid,
+    mode: persistence::RestoreMode,
+    content: Vec<u8>,
+) {
+    let replica = mode == persistence::RestoreMode::Replica;
+    let now = || wire_timestamp(Utc::now());
+    let expiry = || wire_timestamp(Utc::now() + Duration::hours(24));
+    let fail = |reason: &str| {
+        if replica {
+            // Undone if the store still can be written; otherwise the next initialization
+            // undoes it as unfinished.
+            let _ = store.discard_replica_start(user_id);
+        } else {
+            let _ = store.fail_data_import(user_id, job_id, reason, &now(), &expiry());
+        }
+    };
+    if store.begin_data_import(user_id, job_id, &now()).is_err() {
+        // Failed if the store still can be written; otherwise the next start fails it as
+        // interrupted, with its expiry.
+        fail(IMPORT_RESTORE_FAILED);
+        return;
+    }
+    let read_mode = if replica {
+        archive_import::ReadMode::Replica
+    } else {
+        archive_import::ReadMode::Account
+    };
+    let plan = archive_import::read(&content, &archive_import::ReadLimits::DEFAULT, read_mode);
+    drop(content);
+    let reason = match plan {
+        Err(reason) => reason,
+        Ok(plan) => match store.restore_archive(user_id, job_id, plan, mode, &now(), &expiry()) {
+            Ok(persistence::RestoreOutcome::Restored) => return,
+            Ok(persistence::RestoreOutcome::Refused(reason)) => reason,
+            Err(_) => IMPORT_RESTORE_FAILED.to_owned(),
+        },
+    };
+    fail(&reason);
+}
+
+/// Answers `GET /api/me/data-import/{jobId}` as `GetPersonalDataImportQueryHandler` does: another
+/// user's, an unknown and an expired import are not found.
+fn get_data_import(core: &Core, request: &OperationRequest, user_id: Uuid) -> (c_int, String) {
+    let Some(job_id) = route_uuid(request, "jobId") else {
+        return failure(FORTUNA_STATUS_NOT_FOUND, IMPORT_NOT_FOUND);
+    };
+    let job = match core.store.get_job(user_id, job_id) {
+        Ok(Some(job)) if job["kind"] == persistence::DATA_IMPORT => job,
+        Ok(_) => return failure(FORTUNA_STATUS_NOT_FOUND, IMPORT_NOT_FOUND),
+        Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+    };
+    let expires_at = job["request"]["expiresAt"].as_str();
+    if expires_at
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .is_some_and(|at| at <= Utc::now())
+    {
+        return failure(
+            FORTUNA_STATUS_NOT_FOUND,
+            "The personal data archive import has expired.",
+        );
+    }
+    let status = job["status"].as_i64().unwrap_or(1);
+    success(
+        FORTUNA_STATUS_OK,
+        serde_json::json!({
+            "jobId": job_id,
+            "mode": job["request"]["mode"],
+            "status": status,
+            "counts": if status == 3 { job["request"]["counts"].clone() } else { Value::Null },
+            "reason": if status == 4 { job["failureReason"].clone() } else { Value::Null },
+            "createdAt": job["createdAt"],
+            "updatedAt": job["updatedAt"],
+            "expiresAt": expires_at,
+        }),
+        "The personal data archive import was retrieved successfully.",
+    )
 }
 
 /// Whether a local account exists, asked before sign-in, as the HTTP host answers it: no name,
@@ -743,7 +1054,7 @@ fn execute_record_operation(
                 if resource == "transactions" {
                     statement::assign(records, &mut body)?;
                 }
-                records.insert(resource, body)
+                records.insert(Role::Id, resource, body)
             })
         } else {
             core.store.create_record(user_id, resource, body, timestamp)
@@ -772,11 +1083,26 @@ fn execute_record_operation(
                     .transpose()
             });
         return match found {
-            Ok(Some(record)) => success(
-                FORTUNA_STATUS_OK,
-                project_payload(operation.response_schema, &record),
-                format!("{} retrieved successfully.", operation.area),
-            ),
+            Ok(Some(record)) => {
+                // A local copy holds an attachment's file only once it was downloaded.
+                if resource == "attachments" && record.get("content").is_none_or(Value::is_null) {
+                    match core.store.replica_marker() {
+                        Ok(Some(_)) => {
+                            return crate::replica::refusal(
+                                FORTUNA_STATUS_NOT_FOUND,
+                                crate::replica::ATTACHMENT_NOT_DOWNLOADED,
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
+                    }
+                }
+                success(
+                    FORTUNA_STATUS_OK,
+                    project_payload(operation.response_schema, &record),
+                    format!("{} retrieved successfully.", operation.area),
+                )
+            }
             Ok(None) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
@@ -810,20 +1136,6 @@ fn execute_record_operation(
                 Ok(Some(error)) => return failure(FORTUNA_STATUS_BAD_REQUEST, error),
                 Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
             }
-            let plan = core.store.write(user_id, timestamp, |records| {
-                statement::plan_update(records, id, &body)
-            });
-            match plan {
-                Ok(UpdatePlan::Keep) => {}
-                Ok(UpdatePlan::Frozen) => {
-                    return failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN);
-                }
-                Ok(UpdatePlan::Assign(statement_id, late)) => {
-                    body["statementId"] = Value::String(statement_id.to_string());
-                    body["isLateArriving"] = Value::Bool(late);
-                }
-                Err(_) => return failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
-            }
         }
         if resource == "counterparties" {
             return rename_counterparty(core, operation, &body, user_id, id, timestamp);
@@ -834,36 +1146,50 @@ fn execute_record_operation(
                 Err((status, error)) => return failure(status, error),
             };
             core.store.write(user_id, timestamp, |records| {
+                // A transaction's statement plan commits with its update, or neither does.
+                if resource == "transactions" {
+                    match statement::plan_update(records, id, &body)? {
+                        UpdatePlan::Keep => {}
+                        UpdatePlan::Frozen => return Ok(Err(statement::TRANSACTION_FROZEN)),
+                        UpdatePlan::Assign(statement_id, late) => {
+                            body["statementId"] = Value::String(statement_id.to_string());
+                            body["isLateArriving"] = Value::Bool(late);
+                        }
+                    }
+                }
                 // Nothing, not even a counterparty, is created for a record that is not live.
                 if matches!(link, CounterpartyLink::Unchanged) {
-                    return records.update_with(resource, id, |_| body);
+                    return records.update_with(resource, id, |_| body).map(Ok);
                 }
                 let live = records
                     .records(resource, false)?
                     .iter()
                     .any(|record| persistence::record_id(record) == Some(id));
                 if !live {
-                    return Ok(None);
+                    return Ok(Ok(None));
                 }
                 classification::apply_counterparty_link(records, &mut body, link)?;
-                records.update_with(resource, id, |_| body)
+                records.update_with(resource, id, |_| body).map(Ok)
             })
         } else {
             core.store
                 .update_record(user_id, resource, id, body, timestamp)
+                .map(Ok)
         };
-        let updated = updated.and_then(|record| {
-            record
-                .map(|record| named(core, user_id, resource, record))
-                .transpose()
+        let updated = updated.and_then(|updated| match updated {
+            Ok(Some(record)) => {
+                named(core, user_id, resource, record).map(|record| Ok(Some(record)))
+            }
+            other => Ok(other),
         });
         return match updated {
-            Ok(Some(record)) => success(
+            Ok(Ok(Some(record))) => success(
                 FORTUNA_STATUS_OK,
                 project_payload(operation.response_schema, &record),
                 format!("{} updated successfully.", operation.area),
             ),
-            Ok(None) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(Ok(None)) => failure(FORTUNA_STATUS_NOT_FOUND, NOT_FOUND),
+            Ok(Err(frozen)) => failure(FORTUNA_STATUS_CONFLICT, frozen),
             Err(_) => failure(FORTUNA_STATUS_BAD_REQUEST, INVALID_REQUEST),
         };
     }
@@ -890,6 +1216,9 @@ fn execute_record_operation(
             Ok(DeletionOutcome::Frozen) => {
                 failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN)
             }
+            Ok(DeletionOutcome::Referenced(refusal)) => {
+                failure(FORTUNA_STATUS_CONFLICT, still_referenced(resource, refusal))
+            }
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
     }
@@ -907,6 +1236,9 @@ fn execute_record_operation(
             ),
             Ok(DeletionOutcome::Frozen) => {
                 failure(FORTUNA_STATUS_CONFLICT, statement::TRANSACTION_FROZEN)
+            }
+            Ok(DeletionOutcome::Referenced(refusal)) => {
+                failure(FORTUNA_STATUS_CONFLICT, still_referenced(resource, refusal))
             }
             Err(_) => failure(FORTUNA_STATUS_INTERNAL_ERROR, INTERNAL_ERROR),
         };
@@ -946,13 +1278,17 @@ fn lifecycle(
             return Ok(outcome);
         }
     }
-    let (deleted, hard) = match step {
-        LegStep::Delete => (true, false),
-        LegStep::Restore => (false, false),
-        LegStep::HardDelete => (true, true),
+    let deleted = match step {
+        LegStep::Delete => true,
+        LegStep::Restore => false,
+        LegStep::HardDelete => {
+            return core.store.write(user_id, timestamp, |records| {
+                hard_delete::hard_delete(records, resource, id)
+            });
+        }
     };
     core.store
-        .set_deleted(user_id, resource, id, deleted, hard, timestamp)
+        .set_deleted(user_id, resource, id, deleted, timestamp)
 }
 
 fn nested_operation(
@@ -980,15 +1316,14 @@ fn nested_operation(
         _ => {}
     }
     // The HTTP host validates a file before it looks for the transaction it is for.
-    let attachment_body =
-        if operation.method == "POST" && operation.path == "/api/transactions/{id}/attachments" {
-            match attachment_upload(request_body(request)) {
-                Ok(body) => Some(body),
-                Err(errors) => return failures(FORTUNA_STATUS_BAD_REQUEST, errors),
-            }
-        } else {
-            None
-        };
+    let attachment_body = if operation.method == "POST" && operation.path == ATTACHMENTS {
+        match attachment_upload(request_body(request)) {
+            Ok(body) => Some(body),
+            Err(errors) => return failures(FORTUNA_STATUS_BAD_REQUEST, errors),
+        }
+    } else {
+        None
+    };
     let parent_resource = resource_for(operation.path);
     let Ok(Some(parent)) = core
         .store
@@ -1767,6 +2102,45 @@ fn soft_deletion_required(resource: &str, step: SoftDeletionStep) -> &'static st
     }
 }
 
+/// The `409` a hard delete gets while other records need the record, in the HTTP host's words
+/// for `resource` (its `*Messages.HardDeleteHasLiveTransactions`, `HardDeleteHasLiveGoal` and
+/// `HardDeleteHasDependents`).
+fn still_referenced(resource: &str, refusal: Refusal) -> &'static str {
+    let live_transactions = refusal == Refusal::LiveTransactions;
+    match resource {
+        "categories" if live_transactions => {
+            "The category cannot be permanently deleted while live transactions reference it. \
+             Reassign them first."
+        }
+        "categories" => {
+            "The category cannot be permanently deleted while budgets, live transfers, \
+             installment plans or statement settlements still reference it."
+        }
+        "accounts" if live_transactions => {
+            "Financial account cannot be permanently deleted while live transactions reference it."
+        }
+        "accounts" => {
+            "Financial account cannot be permanently deleted while goals, recurring transactions, \
+             connections, live transfers or statement settlements still reference it."
+        }
+        "credit-cards" if live_transactions => {
+            "Credit card cannot be permanently deleted while live transactions reference it."
+        }
+        "credit-cards" => {
+            "Credit card cannot be permanently deleted while recurring transactions, connections, \
+             live transfers or installment plans still reference it."
+        }
+        "investments" if refusal == Refusal::LiveGoal => {
+            "Investment cannot be permanently deleted while a live goal references it."
+        }
+        "investments" => {
+            "Investment cannot be permanently deleted while deleted goals or live transfers still \
+             reference it."
+        }
+        _ => "The record cannot be permanently deleted while other records still reference it.",
+    }
+}
+
 fn resource_for(path: &str) -> &str {
     path.trim_start_matches("/api/")
         .split('/')
@@ -1815,6 +2189,10 @@ pub(crate) fn value_decimal(value: &Value) -> Option<Decimal> {
 pub(crate) fn decimal_number(value: Decimal) -> Number {
     Number::from_str(&value.normalize().to_string()).expect("decimal is a JSON number")
 }
+
+/// The currency the core falls back to where nothing names one: the display currency archived
+/// for a profile without one, and a card's when an imported statement summary is checked.
+pub(crate) const DEFAULT_CURRENCY: &str = "BRL";
 
 pub(crate) fn currency_supported(code: &str) -> bool {
     supported_currencies()

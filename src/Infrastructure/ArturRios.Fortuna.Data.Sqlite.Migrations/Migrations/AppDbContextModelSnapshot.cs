@@ -15,7 +15,7 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder.HasAnnotation("ProductVersion", "10.0.11");
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.16");
 
             modelBuilder.Entity("ArturRios.Fortuna.Domain.Accounts.FinancialAccount", b =>
                 {
@@ -255,6 +255,193 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                         .HasDatabaseName("ix_audit_subject_user_id");
 
                     b.ToTable("audit_subject", (string)null);
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Billing.BillingEvent", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("id");
+
+                    b.Property<bool>("Applied")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("applied");
+
+                    b.Property<string>("EventType")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("event_type");
+
+                    b.Property<long>("OccurredAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("occurred_at");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(50)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("provider");
+
+                    b.Property<string>("ProviderEventId")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("provider_event_id");
+
+                    b.Property<long>("ReceivedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("received_at");
+
+                    b.Property<long?>("UserId")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_billing_event");
+
+                    b.HasIndex("UserId")
+                        .HasDatabaseName("ix_billing_event_user_id");
+
+                    b.HasIndex("Provider", "ProviderEventId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_billing_event_provider_provider_event_id");
+
+                    b.ToTable("billing_event", (string)null);
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Billing.PluggyItemDeletion", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("id");
+
+                    b.Property<int>("Attempts")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("attempts");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("completed_at");
+
+                    b.Property<string>("ExternalReference")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("external_reference");
+
+                    b.Property<long>("RequestedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("requested_at");
+
+                    b.HasKey("Id")
+                        .HasName("pk_pluggy_item_deletion");
+
+                    b.HasIndex("CompletedAt")
+                        .HasDatabaseName("ix_pluggy_item_deletion_completed_at");
+
+                    b.ToTable("pluggy_item_deletion", (string)null);
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Billing.Subscription", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("id");
+
+                    b.Property<bool>("CancelsAtPeriodEnd")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("cancels_at_period_end");
+
+                    b.Property<DateTimeOffset?>("CurrentPeriodEndsAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("current_period_ends_at");
+
+                    b.Property<DateTimeOffset?>("DataDeletedAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("data_deleted_at");
+
+                    b.Property<DateTimeOffset?>("DataDeletesAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("data_deletes_at");
+
+                    b.Property<DateTimeOffset?>("EndEmailSentAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("end_email_sent_at");
+
+                    b.Property<DateTimeOffset?>("EndedAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("ended_at");
+
+                    b.Property<DateTimeOffset?>("LastEventAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("last_event_at");
+
+                    b.Property<short?>("Period")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("period");
+
+                    b.Property<short>("Plan")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("plan");
+
+                    b.Property<string>("ProviderCustomerId")
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("provider_customer_id");
+
+                    b.Property<string>("ProviderSubscriptionId")
+                        .HasMaxLength(200)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("provider_subscription_id");
+
+                    b.Property<DateTimeOffset?>("ScheduledAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("scheduled_at");
+
+                    b.Property<short?>("ScheduledPeriod")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("scheduled_period");
+
+                    b.Property<short?>("ScheduledPlan")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("scheduled_plan");
+
+                    b.Property<short>("Source")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("source");
+
+                    b.Property<short>("State")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("state");
+
+                    b.Property<long>("UpdatedAt")
+                        .IsConcurrencyToken()
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("updated_at");
+
+                    b.Property<long>("UserId")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("user_id");
+
+                    b.Property<DateTimeOffset?>("WarningEmailSentAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("warning_email_sent_at");
+
+                    b.HasKey("Id")
+                        .HasName("pk_subscription");
+
+                    b.HasIndex("ProviderSubscriptionId")
+                        .HasDatabaseName("ix_subscription_provider_subscription_id");
+
+                    b.HasIndex("UserId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_subscription_user_id");
+
+                    b.ToTable("subscription", (string)null);
                 });
 
             modelBuilder.Entity("ArturRios.Fortuna.Domain.Cards.CreditCard", b =>
@@ -869,6 +1056,92 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                             t.HasCheckConstraint("ck_data_export_row_count", "row_count IS NULL OR row_count >= 0");
 
                             t.HasCheckConstraint("ck_data_export_status", "status BETWEEN 1 AND 4");
+                        });
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Exports.DataImport", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("id");
+
+                    b.Property<int>("Attempts")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("attempts");
+
+                    b.Property<Guid>("BackgroundJobId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("background_job_id");
+
+                    b.Property<bool>("Billed")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("billed");
+
+                    b.Property<string>("CountsJson")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("counts_json");
+
+                    b.Property<long>("CreatedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("created_at");
+
+                    b.Property<DateTimeOffset?>("ExpiresAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("expires_at");
+
+                    b.Property<short>("Mode")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("mode");
+
+                    b.Property<Guid>("PublicId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("public_id");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("reason");
+
+                    b.Property<short>("Status")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("status");
+
+                    b.Property<string>("StorageKey")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("storage_key");
+
+                    b.Property<long>("UpdatedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("updated_at");
+
+                    b.Property<long>("UserId")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_data_import");
+
+                    b.HasIndex("BackgroundJobId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_data_import_background_job_id");
+
+                    b.HasIndex("PublicId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_data_import_public_id");
+
+                    b.HasIndex("UserId", "CreatedAt")
+                        .HasDatabaseName("ix_data_import_user_id_created_at");
+
+                    b.ToTable("data_import", null, t =>
+                        {
+                            t.HasCheckConstraint("ck_data_import_attempts", "attempts >= 0");
+
+                            t.HasCheckConstraint("ck_data_import_mode", "mode BETWEEN 1 AND 2");
+
+                            t.HasCheckConstraint("ck_data_import_status", "status BETWEEN 1 AND 4");
                         });
                 });
 
@@ -1545,6 +1818,186 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                         });
                 });
 
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.ReplayReceipt", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("id");
+
+                    b.Property<byte[]>("Body")
+                        .HasColumnType("bytea")
+                        .HasColumnName("body");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("completed_at");
+
+                    b.Property<long>("CreatedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("HeadersJson")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("headers_json");
+
+                    b.Property<string>("ReplayId")
+                        .IsRequired()
+                        .HasMaxLength(36)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("replay_id");
+
+                    b.Property<int?>("Status")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("status");
+
+                    b.Property<long>("UserId")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_replay_receipt");
+
+                    b.HasIndex("CreatedAt")
+                        .HasDatabaseName("ix_replay_receipt_created_at");
+
+                    b.HasIndex("UserId", "ReplayId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_replay_receipt_user_id_replay_id");
+
+                    b.ToTable("replay_receipt", (string)null);
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.SyncAccount", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("id");
+
+                    b.Property<long>("LastSequence")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("last_sequence");
+
+                    b.Property<long>("RemovedThrough")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("removed_through");
+
+                    b.Property<long?>("UserId")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_sync_account");
+
+                    b.HasIndex("UserId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_sync_account_user_id")
+                        .HasAnnotation("Npgsql:NullsDistinct", false);
+
+                    b.ToTable("sync_account", (string)null);
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.SyncChange", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("id");
+
+                    b.Property<long>("ChangedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("changed_at");
+
+                    b.Property<short>("Kind")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("kind");
+
+                    b.Property<Guid>("PublicId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("public_id");
+
+                    b.Property<string>("ReplayId")
+                        .HasMaxLength(36)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("replay_id");
+
+                    b.Property<string>("Resource")
+                        .IsRequired()
+                        .HasMaxLength(50)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("resource");
+
+                    b.Property<long>("Sequence")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("sequence");
+
+                    b.Property<long?>("UserId")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_sync_change");
+
+                    b.HasIndex("Kind", "ChangedAt")
+                        .HasDatabaseName("ix_sync_change_kind_changed_at");
+
+                    b.HasIndex("UserId", "ReplayId")
+                        .HasDatabaseName("ix_sync_change_user_id_replay_id");
+
+                    b.HasIndex("UserId", "Sequence")
+                        .HasDatabaseName("ix_sync_change_user_id_sequence");
+
+                    b.HasIndex("UserId", "Resource", "PublicId")
+                        .IsUnique()
+                        .HasDatabaseName("ux_sync_change_record")
+                        .HasAnnotation("Npgsql:NullsDistinct", false);
+
+                    b.ToTable("sync_change", (string)null);
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.SyncSuperseded", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("id");
+
+                    b.Property<long>("CreatedAt")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("created_at");
+
+                    b.Property<Guid>("DeviceId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("device_id");
+
+                    b.Property<string>("ReplayId")
+                        .IsRequired()
+                        .HasMaxLength(36)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("replay_id");
+
+                    b.Property<Guid>("ServerId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("server_id");
+
+                    b.Property<long>("UserId")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id")
+                        .HasName("pk_sync_superseded");
+
+                    b.HasIndex("CreatedAt")
+                        .HasDatabaseName("ix_sync_superseded_created_at");
+
+                    b.HasIndex("UserId", "ReplayId", "DeviceId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_sync_superseded_user_id_replay_id_device_id");
+
+                    b.ToTable("sync_superseded", (string)null);
+                });
+
             modelBuilder.Entity("ArturRios.Fortuna.Domain.Transactions.FinancialTransaction", b =>
                 {
                     b.Property<long>("Id")
@@ -2184,6 +2637,11 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                         .HasColumnType("TEXT")
                         .HasColumnName("display_name");
 
+                    b.Property<string>("Email")
+                        .HasMaxLength(320)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("email");
+
                     b.Property<string>("ExternalSubject")
                         .HasColumnType("text")
                         .HasColumnName("external_subject");
@@ -2364,6 +2822,25 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                     b.Navigation("User");
                 });
 
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Billing.BillingEvent", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.SetNull)
+                        .HasConstraintName("fk_billing_event_user_profiles_user_id");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Billing.Subscription", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", null)
+                        .WithOne()
+                        .HasForeignKey("ArturRios.Fortuna.Domain.Billing.Subscription", "UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_subscription_user_profiles_user_id");
+                });
+
             modelBuilder.Entity("ArturRios.Fortuna.Domain.Cards.CreditCard", b =>
                 {
                     b.HasOne("ArturRios.Fortuna.Domain.Currencies.Currency", "Currency")
@@ -2485,6 +2962,27 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired()
                         .HasConstraintName("fk_data_export_user_profiles_user_id");
+
+                    b.Navigation("BackgroundJob");
+
+                    b.Navigation("User");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Exports.DataImport", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Jobs.BackgroundJob", "BackgroundJob")
+                        .WithOne()
+                        .HasForeignKey("ArturRios.Fortuna.Domain.Exports.DataImport", "BackgroundJobId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired()
+                        .HasConstraintName("fk_data_import_background_job_background_job_id");
+
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired()
+                        .HasConstraintName("fk_data_import_user_profiles_user_id");
 
                     b.Navigation("BackgroundJob");
 
@@ -2648,6 +3146,44 @@ namespace ArturRios.Fortuna.Data.Sqlite.Migrations.Migrations
                     b.Navigation("Currency");
 
                     b.Navigation("User");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.ReplayReceipt", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired()
+                        .HasConstraintName("fk_replay_receipt_user_profiles_user_id");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.SyncAccount", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("fk_sync_account_user_profiles_user_id");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.SyncChange", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("fk_sync_change_user_profiles_user_id");
+                });
+
+            modelBuilder.Entity("ArturRios.Fortuna.Domain.Sync.SyncSuperseded", b =>
+                {
+                    b.HasOne("ArturRios.Fortuna.Domain.Users.UserProfile", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired()
+                        .HasConstraintName("fk_sync_superseded_user_profiles_user_id");
                 });
 
             modelBuilder.Entity("ArturRios.Fortuna.Domain.Transactions.FinancialTransaction", b =>

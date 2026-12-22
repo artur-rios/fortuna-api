@@ -7,6 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="ArturRios.Billing" />
     <PackageReference Include="ArturRios.Data.Relational.Core" />
     <PackageReference Include="ArturRios.Util" />
   </ItemGroup>

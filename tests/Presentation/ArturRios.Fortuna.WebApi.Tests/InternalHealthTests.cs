@@ -1194,6 +1194,11 @@ public sealed class InternalHealthTests
             return Task.FromResult(new UserProfileSnapshot(
                 Guid.NewGuid(), externalSubject, displayName, "BRL", false, now, now));
         }
+
+
+        public Task RecordEmailAsync(Guid subject, string email, CancellationToken cancellationToken) => Task.CompletedTask;
+
+        public Task<bool> HasEmailAsync(Guid subject, CancellationToken cancellationToken) => Task.FromResult(false);
     }
 
     private sealed record LogEntry(LogLevel Level, string Message, Exception? Exception);
