@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [4.6.1] - 2026-12-22
+
 ### Fixed
 
 - The Docker image's compose file now hands the container the local copy and billing settings
@@ -836,7 +838,8 @@ holders sign in again.
 - A public liveness check that reports the API contract version, an administrator-only detailed health check, and
   Prometheus metrics on a private port.
 
-[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.6.0...HEAD
+[Unreleased]: https://github.com/artur-rios/fortuna-api/compare/v4.6.1...HEAD
+[4.6.1]: https://github.com/artur-rios/fortuna-api/compare/v4.6.0...v4.6.1
 [4.6.0]: https://github.com/artur-rios/fortuna-api/compare/v4.5.1...v4.6.0
 [4.5.1]: https://github.com/artur-rios/fortuna-api/compare/v4.5.0...v4.5.1
 [4.5.0]: https://github.com/artur-rios/fortuna-api/compare/v4.4.1...v4.5.0
