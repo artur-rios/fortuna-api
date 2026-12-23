@@ -34,6 +34,23 @@ public sealed partial class DockerComposeSettingsTests
         Assert.True(missing.Count == 0, "docker-compose.yml does not forward: " + string.Join(", ", missing));
     }
 
+    /// <summary>
+    ///     yggdrasil sets <c>FORTUNA_DATA_CONNECTIONSTRING</c> whole. A <c>${NAME:?}</c> anywhere in the file makes
+    ///     <c>ygg setup</c> ask for NAME, so the fallback assembled from the <c>DB_*</c> variables must require none.
+    /// </summary>
+    [UnitFact]
+    public void GivenTheComposeFile_WhenItsConnectionStringFallbackIsRead_ThenItRequiresNoDbVariable()
+    {
+        var compose = File.ReadAllText(Path.Combine(CommittedOpenApiDocument.RepositoryRoot(), "docker-compose.yml"));
+
+        var required = RequiredDbVariable().Matches(compose).Select(match => match.Groups[1].Value).ToList();
+
+        Assert.True(required.Count == 0, "docker-compose.yml requires: " + string.Join(", ", required));
+    }
+
+    [GeneratedRegex(@"\$\{(DB_[A-Z0-9_]+):\?")]
+    private static partial Regex RequiredDbVariable();
+
     [GeneratedRegex(@"^\s+(FORTUNA_[A-Z0-9_]+):", RegexOptions.Multiline)]
     private static partial Regex ForwardedSetting();
 

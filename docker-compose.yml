@@ -24,9 +24,10 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: ${ASPNETCORE_ENVIRONMENT:-Production}
       # Prefer a complete FORTUNA_DATA_CONNECTIONSTRING in the env file. When it is not set, the
-      # connection string is still assembled from the DB_* variables as before (DB_USER and
-      # DB_PASSWORD are then required).
-      FORTUNA_DATA_CONNECTIONSTRING: "${FORTUNA_DATA_CONNECTIONSTRING:-Host=${DB_HOST:-host.docker.internal};Port=${DB_PORT:-5432};Database=${DB_NAME:-fortuna};Username=${DB_USER:?set FORTUNA_DATA_CONNECTIONSTRING or DB_USER in the env file};Password=${DB_PASSWORD:?set FORTUNA_DATA_CONNECTIONSTRING or DB_PASSWORD in the env file};Search Path=${DB_SEARCH_PATH:-fortuna};${DB_CONNECTION_EXTRA:-}}"
+      # connection string is still assembled from the DB_* variables as before: set DB_USER and
+      # DB_PASSWORD then. Not marked required (:?), which would make ygg setup ask for them where the
+      # connection string is set; without them PostgreSQL refuses the connection the API opens.
+      FORTUNA_DATA_CONNECTIONSTRING: "${FORTUNA_DATA_CONNECTIONSTRING:-Host=${DB_HOST:-host.docker.internal};Port=${DB_PORT:-5432};Database=${DB_NAME:-fortuna};Username=${DB_USER:-};Password=${DB_PASSWORD:-};Search Path=${DB_SEARCH_PATH:-fortuna};${DB_CONNECTION_EXTRA:-}}"
       FORTUNA_DATA_DATABASETYPE: PostgreSql
       FORTUNA_RUN_MIGRATIONS: ${FORTUNA_RUN_MIGRATIONS:-true}
       FORTUNA_STORAGE_PROVIDER: ${FORTUNA_STORAGE_PROVIDER:-Filesystem}
