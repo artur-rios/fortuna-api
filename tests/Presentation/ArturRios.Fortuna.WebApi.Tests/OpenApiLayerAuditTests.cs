@@ -21,7 +21,7 @@ public sealed partial class OpenApiLayerAuditTests
     private static readonly string[] Pipeline =
     [
         "UseExceptionHandler", // 500 (ErrorSource.Exception); 400, 408, 413 for a refused body (RequestBody)
-        "UseForwardedHeaders", // nothing
+        "UseFortunaForwardedHeaders", // nothing: behind Cloudflare it also reduces X-Forwarded-For to the visitor
         "UsePrometheusMetrics", // nothing on the API's port: /metrics is on its own port
         "UseMiddleware<TraceActivityMiddleware>", // nothing
         "UseSwagger", // nothing: the document itself, outside Production

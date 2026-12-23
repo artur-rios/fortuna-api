@@ -54,6 +54,11 @@ public static class FortunaWebApiServiceCollectionExtensions
         services.AddSyncProtocol();
         services.Configure<ForwardedHeadersOptions>(forwarded =>
             ForwardedHeadersSetup.Configure(forwarded, options));
+        if (options.BehindCloudflare)
+        {
+            Log.Information("Behind Cloudflare ({Variable}): callers are read from the entry before the edge",
+                "FORTUNA_CLOUDFLARE_PROXIED");
+        }
         // Both are the library's defaults, set explicitly because writing the client IP address to
         // the logs, and tagging it on traces as client.address, is a decision about personal data
         // that the documentation declares rather than a technicality to inherit silently.

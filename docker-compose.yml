@@ -81,6 +81,8 @@ services:
       # Reverse proxies trusted to report the client address (CIDR networks / IP addresses).
       FORTUNA_FORWARDED_KNOWN_NETWORKS: ${FORTUNA_FORWARDED_KNOWN_NETWORKS:-}
       FORTUNA_FORWARDED_KNOWN_PROXIES: ${FORTUNA_FORWARDED_KNOWN_PROXIES:-}
+      # true when Cloudflare is in front of the proxy: the caller is the visitor it reports, not its edge.
+      FORTUNA_CLOUDFLARE_PROXIED: ${FORTUNA_CLOUDFLARE_PROXIED:-}
       # Local copies, off by default; the two day counts are read only with sync on.
       FORTUNA_SYNC_ENABLED: ${FORTUNA_SYNC_ENABLED:-}
       FORTUNA_SYNC_TOMBSTONE_DAYS: ${FORTUNA_SYNC_TOMBSTONE_DAYS:-}

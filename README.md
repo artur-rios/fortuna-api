@@ -133,7 +133,8 @@ Logs are structured JSON, written to the console and to daily files under
 which is personal data under the GDPR and the LGPD, and the address is tagged on the request's trace
 as `client.address`. Behind a reverse proxy, list the proxy in `FORTUNA_FORWARDED_KNOWN_NETWORKS` or
 `FORTUNA_FORWARDED_KNOWN_PROXIES` so the logs and the rate limiter see the real caller rather than the
-proxy — see the
+proxy, and behind Cloudflare also set `FORTUNA_CLOUDFLARE_PROXIED=true` so the caller is the visitor rather than
+Cloudflare's edge — see the
 [Operations & Infrastructure Document](docs/requirements/Operations%20%26%20Infrastructure%20Document.md#41-client-ip-addresses).
 
 For desktop offline mode, keep the same application configuration and select the local provider:
