@@ -125,6 +125,13 @@ public sealed record FortunaOptions
     public IReadOnlyCollection<IPAddress> ForwardedKnownProxies { get; init; } = [];
 
     /// <summary>
+    /// Whether Cloudflare is in front of the trusted proxy (<c>FORTUNA_CLOUDFLARE_PROXIED</c>): the caller is then the
+    /// visitor Cloudflare reports, the <c>X-Forwarded-For</c> entry before Cloudflare's own address, rather than the
+    /// edge address unrelated visitors share. See <see cref="Security.ForwardedHeadersSetup" />.
+    /// </summary>
+    public bool BehindCloudflare { get; init; }
+
+    /// <summary>
     /// The ports Kestrel serves the API on, read from <c>ASPNETCORE_HTTP_PORTS</c> and
     /// <c>ASPNETCORE_HTTPS_PORTS</c> only to check they do not collide with the metrics port.
     /// </summary>
@@ -208,6 +215,7 @@ public sealed record FortunaOptions
             MetricsPort = settings.Port("FORTUNA_METRICS_PORT", DefaultMetricsPort),
             ForwardedKnownNetworks = settings.Networks("FORTUNA_FORWARDED_KNOWN_NETWORKS"),
             ForwardedKnownProxies = settings.Addresses("FORTUNA_FORWARDED_KNOWN_PROXIES"),
+            BehindCloudflare = settings.Boolean("FORTUNA_CLOUDFLARE_PROXIED", false),
             Billing = new BillingOptions(
                 paymentsEnabled,
                 // Like Hermes', the retention settings are read only with payments on: off, nothing ends.

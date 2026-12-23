@@ -207,6 +207,7 @@ process at startup rather than surfacing as a failure later (IR-08).
 | Reconciliation | `FORTUNA_RECONCILIATION_AMOUNT_TOLERANCE`, `FORTUNA_RECONCILIATION_DATE_TOLERANCE_DAYS` | Differences beyond these non-negative amount and day tolerances are accepted but flagged. Defaults to `0.01` and `1`. |
 | Metrics | `FORTUNA_METRICS_PORT` | Local port whose listener serves `GET /metrics` (IR-27) and `GET /internal/health` (FR-HC-13). Defaults to `9464`; `0` disables the exporter. The container entrypoint opens this port next to `8080`; outside the container it must also be one Kestrel listens on (`ASPNETCORE_HTTP_PORTS`). |
 | Reverse proxy | `FORTUNA_FORWARDED_KNOWN_NETWORKS`, `FORTUNA_FORWARDED_KNOWN_PROXIES` | Comma-separated CIDR networks and IP addresses whose `X-Forwarded-For` / `X-Forwarded-Proto` are believed, one hop deep; loopback is always trusted. Set the proxy's network in production, or every caller is the proxy — see [4.1](#41-client-ip-addresses). |
+| Cloudflare | `FORTUNA_CLOUDFLARE_PROXIED` | `true` when Cloudflare is in front of the trusted proxy: the caller is the visitor Cloudflare reports, the `X-Forwarded-For` entry before its edge, rather than the edge address unrelated visitors share. Default `false` — see [4.1](#41-client-ip-addresses). |
 | CORS | `FORTUNA_CORS_ALLOWED_ORIGINS` | Empty by default, which refuses every cross-origin request; a browser client does not reach the API until its origin is listed. |
 | Payments | `FORTUNA_PAYMENTS_ENABLED` | `false` by default: no plans, no limits, no Moneta setting read (FR-BL-01). `true` only on Fortuna's own hosted instance ([6.2](#62-payments-through-moneta)). |
 | Moneta | `FORTUNA_MONETA_BASE_URL`, `FORTUNA_MONETA_API_KEY`, `FORTUNA_MONETA_WEBHOOK_SECRET`, `FORTUNA_MONETA_PRICE_IDS`, `FORTUNA_MONETA_SUCCESS_URL`, `FORTUNA_MONETA_CANCEL_URL`, `FORTUNA_MONETA_RETURN_URL` | Read only with payments on, all required then. The price ids are `code:monthlyId:yearlyId` for the codes `sync` and `sync-open-finance`. The key and the webhook secret are **secret**. |
@@ -268,6 +269,8 @@ are applied first in the pipeline, and only from the networks and addresses in
 | The proxy is listed | The caller's — the rightmost `X-Forwarded-For` entry, the one hop the proxy vouches for; an earlier entry a caller forged is ignored |
 | The proxy is not listed | The proxy's, which identifies nobody — and every caller shares one rate-limit partition |
 | A connection from outside the listed ranges sends `X-Forwarded-For` | The connection's own address; the header is ignored |
+| Cloudflare is in front of the listed proxy, with `FORTUNA_CLOUDFLARE_PROXIED=true` | The visitor's — the entry Cloudflare appended, before its edge's; entries further left, which the visitor sent, are dropped |
+| Cloudflare is in front, without `FORTUNA_CLOUDFLARE_PROXIED` | The Cloudflare edge's, which unrelated visitors share: they share its rate-limit partition, and Heimdall counts them together with the caller key |
 
 Never list a range a caller can originate from: anything trusted here can claim any address it likes.
 

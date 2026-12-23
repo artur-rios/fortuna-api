@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `FORTUNA_CLOUDFLARE_PROXIED`: behind Cloudflare, the caller is the visitor Cloudflare reports, the entry of
+  `X-Forwarded-For` before Cloudflare's own address, as heimdall-api, moneta-api and mosaic-api read it. Before, every
+  visitor was counted as the Cloudflare address that served them, which unrelated visitors share, by the rate limits,
+  in the request log, and in the address named to Heimdall with the caller key.
+
 ## [4.6.1] - 2026-12-22
 
 ### Fixed

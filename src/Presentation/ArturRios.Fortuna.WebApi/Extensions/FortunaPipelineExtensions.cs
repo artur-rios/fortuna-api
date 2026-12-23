@@ -31,7 +31,7 @@ public static class FortunaPipelineExtensions
             });
         }
 
-        app.UseForwardedHeaders();
+        app.UseFortunaForwardedHeaders(options);
         app.UsePrometheusMetrics(options.MetricsPort);
         // Logs the start of every API request with its trace id and client IP address, and tags the
         // address on the request's activity as client.address (see AddFortunaWebApi). After forwarded
