@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- The Compose file no longer marks `DB_USER` and `DB_PASSWORD` as required in the fallback it assembles when
+  `FORTUNA_DATA_CONNECTIONSTRING` is not set, so yggdrasil's `ygg setup` stops listing them as missing where the
+  connection string is set. Set them when the connection string is not.
+
 ## [4.7.0] - 2026-12-23
 
 ### Added
