@@ -43,8 +43,8 @@ RUSTUP_VERSION=1.29.4
 RUSTUP_INIT_SHA256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
 RUST_TOOLCHAIN=1.99.1
 
-# wasm-bindgen-cli: the exact version of the wasm-bindgen crate in Cargo.toml ("=0.2.130").
-WASM_BINDGEN_VERSION=0.2.130
+# wasm-bindgen-cli: the exact version of the wasm-bindgen crate in Cargo.toml ("=0.2.131").
+WASM_BINDGEN_VERSION=0.2.131
 
 # binaryen, pinned: the release's x86_64 Linux tarball, checked against the SHA-256 the release publishes beside it
 # (binaryen-version_134.a-x86_64-linux.tar.gz.sha256). Version 134 is the wasm-opt the web-core spike measured.
