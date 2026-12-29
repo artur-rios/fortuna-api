@@ -42,7 +42,7 @@ The `native-android` check runs it in the same Rust image as `native-build` and 
 
 ### Web
 
-In the browser the core is WebAssembly (`wasm32-unknown-unknown`, through `wasm-bindgen` 0.2.130) running in a
+In the browser the core is WebAssembly (`wasm32-unknown-unknown`, through `wasm-bindgen` 0.2.131) running in a
 dedicated module worker, with its SQLite database in the origin's private file system (OPFS, through the `sahpool`
 VFS of `sqlite-wasm-vfs`). It is the same core: `rusqlite` and every route are unchanged, the store keeps one
 connection and runs jobs inline (single-connection mode), and no threads, `SharedArrayBuffer` or cross-origin
