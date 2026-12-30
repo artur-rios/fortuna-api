@@ -79,7 +79,7 @@ as a coherent set (§1.1).
 | **Microsoft.EntityFrameworkCore** (+ `.Relational`, `.Abstractions`, `.Analyzers`, `.Design`) | latest stable at implementation time | Data | The ORM and its design-time tooling. The three packages nothing references directly are declared anyway, because they are exactly the transitive dependencies that would otherwise lag a patch behind and split the build. |
 | **EFCore.NamingConventions** | latest stable at implementation time | Data | Maps entities to `snake_case`, singular table and column names. |
 | **FluentValidation** | latest stable at implementation time | Command, Query | `IValidator<T>` implementations for command and query inputs, registered in DI and invoked inside the handlers. |
-| **OpenTelemetry.Extensions.Hosting** (+ `.Instrumentation.AspNetCore`, `.Instrumentation.Http`, `.Exporter.Prometheus.AspNetCore`) | 1.19.1 (the instrumentation packages 1.19.0); the exporter 1.19.1-beta.1 | WebApi | Metrics for the hosted API, scraped by Prometheus on a private port. The Prometheus exporter has only ever shipped as a beta; it is pinned to the build matching the stable SDK. No trace exporter is configured. |
+| **OpenTelemetry.Extensions.Hosting** (+ `.Instrumentation.AspNetCore`, `.Instrumentation.Http`, `.Exporter.Prometheus.AspNetCore`) | 1.22.0 (the instrumentation packages 1.22.0); the exporter 1.20.1-beta.1 | WebApi | Metrics for the hosted API, scraped by Prometheus on a private port. The Prometheus exporter has only ever shipped as a beta; it is pinned to the build matching the stable SDK. No trace exporter is configured. |
 | **Serilog** (+ `Serilog.AspNetCore`, `Serilog.Sinks.Map`) | latest stable at implementation time | WebApi | Structured logging through `Host.UseSerilog()`, JSON-formatted, with a configurable log directory. |
 | **Swashbuckle.AspNetCore** | latest stable at implementation time | WebApi | The OpenAPI document and Swagger UI, with JWT auth support. |
 | **UglyToad.PdfPig** | latest stable at implementation time | Data (PDF import adapter) | Text and word-position extraction from PDF statements. Chosen over the alternatives because it exposes each word's bounding box, which is what makes column and section detection possible in a statement layout — and because it is MIT-licensed, which the AGPL PDF libraries are not. |
@@ -96,7 +96,7 @@ Cargo resolves and locks native dependencies in `native/fortuna-core/Cargo.lock`
 | --- | --- | --- |
 | **rusqlite** | `0.44.0` | SQLite persistence with SQLite compiled into the library for identical Windows, Linux and Android packaging. |
 | **argon2** | `0.6.0` | Argon2id local-secret hashing and constant-work credential verification. |
-| **serde / serde_json** | `1.0.229` / `1.0.151` | HTTP-compatible camel-case JSON envelopes; schema-driven normalization publishes exact decimals as strings and accepts legacy numeric input without floating-point conversion. |
+| **serde / serde_json** | `1.0.230` / `1.0.157` | HTTP-compatible camel-case JSON envelopes; schema-driven normalization publishes exact decimals as strings and accepts legacy numeric input without floating-point conversion. |
 | **chrono / uuid / sha2 / zeroize** | versions pinned by `Cargo.lock` | UTC wire timestamps, public identifiers, hashed session tokens and clearing credential-bearing memory. |
 | **cbindgen** | `0.29.4` | Generates the committed public C header directly from exported Rust functions. |
 
@@ -106,10 +106,10 @@ For the web target (`wasm32-unknown-unknown`), the same crate gains these, compi
 | Crate or tool | Version selected | Role |
 | --- | --- | --- |
 | **wasm-bindgen** | `0.2.131`, pinned exactly (`=0.2.131`) so the CLI matches | The JavaScript glue: `installOpfs()` and the one `call(symbol, json)`, which dispatches by C ABI symbol. |
-| **wasm-bindgen-futures / js-sys** | `0.4.80` / `0.3.107` | `installOpfs()` as a promise; the panic hook that stores the message in `globalThis.fortunaPanic`. |
+| **wasm-bindgen-futures / js-sys** | `0.4.81` / `0.3.108` | `installOpfs()` as a promise; the panic hook that stores the message in `globalThis.fortunaPanic`. |
 | **rusqlite** `wasm-bindgen` feature | `0.44.0` | Builds SQLite for the browser through `sqlite-wasm-rs` `0.7.1` (`libsqlite3-sys` `0.41.0`), with no change to the SQL or persistence code. |
 | **sqlite-wasm-vfs** | `0.3.1`, `sahpool` | A Rust port of SQLite's `opfs-sahpool` VFS: the database lives in OPFS and each commit is flushed before the call returns. |
-| **chrono / getrandom / uuid** | `0.4.46` `wasmbind` / `0.4.3` `wasm_js` / `1.29.3` `js` | The browser's clock and randomness (without them `Utc::now()` and random generation fail on this target). |
+| **chrono / getrandom / uuid** | `0.4.46` `wasmbind` / `0.4.4` `wasm_js` / `1.30.0` `js` | The browser's clock and randomness (without them `Utc::now()` and random generation fail on this target). |
 | **clang, lld, llvm** | the distribution's packages (Debian bookworm's in the Rust image), installed by `ci/native-web.sh` when missing | Compile SQLite's C for wasm32 (`CC_wasm32_unknown_unknown=clang`). |
 | **wasm-bindgen-cli** | `0.2.131`, `cargo install --locked` | Generates `fortuna_core.js` (`--target web`); it must be the crate's version. |
 | **wasm-opt** (binaryen) | `version_134.a`, the release tarball pinned by its SHA-256 in `ci/native-web.sh` | Shrinks the `.wasm` (`-Oz`, with the WebAssembly features rustc enables listed explicitly, never `--all-features`) to fit the 2.5 MB gzip budget. |
