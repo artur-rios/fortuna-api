@@ -78,7 +78,7 @@ checks:
     archive: "native/fortuna-core/target/android/jniLibs/**"   # what the app's Android build packages
 
   # The image is Playwright's, for its browsers (Chromium, Firefox, WebKit) and Node; ci/native-web.sh installs the
-  # pinned rustup and Rust 1.99.1 (native-build's toolchain), clang, wasm-bindgen-cli and binaryen in it. Its tag is the
+  # pinned rustup and Rust 1.101.0 (native-build's toolchain), clang, wasm-bindgen-cli and binaryen in it. Its tag is the
   # Playwright version native/fortuna-core/web/smoke/package-lock.json pins: they move together, so renovate.json keeps
   # Renovate from moving this tag on its own (digest updates still come).
   native-web:                            # the core for browsers (wasm32-unknown-unknown + OPFS), smoke-tested in three engines

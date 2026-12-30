@@ -21,7 +21,7 @@
 # It runs the same in the Rust image of the native checks and in an image without Rust (Playwright's): what is missing
 # is installed, each tool at a pinned version.
 #   Rust          rustup from its pinned, checksummed installer, with the toolchain of the native-build check
-#                 (rust:1.99.1), into CARGO_HOME and RUSTUP_HOME; then the wasm32-unknown-unknown target.
+#                 (rust:1.101.0), into CARGO_HOME and RUSTUP_HOME; then the wasm32-unknown-unknown target.
 #   clang         Debian's/Ubuntu's clang, lld and llvm packages (apt, as root): sqlite-wasm-rs compiles SQLite's C
 #                 with it (CC_wasm32_unknown_unknown=clang).
 #   wasm-bindgen  wasm-bindgen-cli, the version Cargo.toml pins the wasm-bindgen crate to (they must match), through
@@ -38,10 +38,10 @@ root=$PWD
 
 # rustup-init, pinned: the release's x86_64 Linux installer, checked against the SHA-256 it publishes
 # (https://static.rust-lang.org/rustup/archive/<version>/x86_64-unknown-linux-gnu/rustup-init.sha256). The toolchain is
-# the native-build check's image (rust:1.99.1-bookworm).
+# the native-build check's image (rust:1.101.0-bookworm).
 RUSTUP_VERSION=1.29.4
 RUSTUP_INIT_SHA256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
-RUST_TOOLCHAIN=1.99.1
+RUST_TOOLCHAIN=1.101.0
 
 # wasm-bindgen-cli: the exact version of the wasm-bindgen crate in Cargo.toml ("=0.2.131").
 WASM_BINDGEN_VERSION=0.2.131
