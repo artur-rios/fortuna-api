@@ -58,7 +58,7 @@ The web app serves three files under `core/`, and fetches them only in local mod
 | `core/fortuna_core_bg.wasm` | The core, shrunk by `wasm-opt -Oz`: at most 2.5 MiB gzip -9 (NFR-29) |
 
 Build them with `ci/native-web.sh build <out-dir>`. It installs what is missing, each tool at a pinned version: rustup
-and Rust 1.99.1 where there is no rustup (its installer checked against its SHA-256), the `wasm32-unknown-unknown`
+and Rust 1.101.0 where there is no rustup (its installer checked against its SHA-256), the `wasm32-unknown-unknown`
 target, clang, lld and llvm through apt (which needs root), `wasm-bindgen-cli` and binaryen's `wasm-opt`. The Rust
 image of the native checks has all it needs to run it:
 
