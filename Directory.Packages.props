@@ -45,11 +45,13 @@
     <!--
       The Prometheus exporter has never shipped a stable release: upstream keeps it in beta until the
       OpenTelemetry Prometheus specification is stable. It is pinned to the beta that matches the
-      stable 1.20.1 SDK that OpenTelemetry.Extensions.Hosting above brings in (the exporter requires
-      OpenTelemetry 1.20.1 or later), and only serves the private scrape endpoint. The 1.21 line is
-      not taken: OpenTelemetry.Api 1.21.0 requires System.Diagnostics.DiagnosticSource 11.0.0.
+      stable 1.22.0 SDK that OpenTelemetry.Extensions.Hosting above brings in (the exporter requires
+      OpenTelemetry 1.22.0 or later), and only serves the private scrape endpoint. Renovate does not
+      move a pre-release to the next line, so move it by hand when the three above move. Since 1.21
+      OpenTelemetry.Api depends on System.Diagnostics.DiagnosticSource 11.0.0; that package ships for
+      net10.0 too, so the API stays on .NET 10 with it.
     -->
-    <PackageVersion Include="OpenTelemetry.Exporter.Prometheus.AspNetCore" Version="1.20.1-beta.1" />
+    <PackageVersion Include="OpenTelemetry.Exporter.Prometheus.AspNetCore" Version="1.22.0-beta.1" />
   </ItemGroup>
   <ItemGroup>
     <PackageVersion Include="Bogus" Version="35.6.5" />
