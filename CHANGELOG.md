@@ -13,6 +13,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `FORTUNA_DATA_CONNECTIONSTRING` is not set, so yggdrasil's `ygg setup` stops listing them as missing where the
   connection string is set. Set them when the connection string is not.
 
+### Fixed
+
+- CONTRIBUTING.md and the README describe how a release is made now: Jenkins deploys the `release/x.y.z → main` pull
+  request to production once its checks pass and the owner clicks **Deploy**, then merges it, tags it and publishes the
+  release on the git server with that version's changelog section as its notes. They said that Jenkins waited for
+  GitHub checks, created a GitHub release and deleted the release branch, and named GitHub rulesets and
+  `github/rulesets.py` for the branch rules, which yggdrasil's `scripts/rules.py` applies on the git server.
+- The README names 4.7.0 as the latest release, where it said that 1.0.0 was released, and its roadmap links the
+  milestones on the git server, with `M-02` at its 17 closed issues. It no longer lists native routes that answer
+  `501`: the native core implements every route it exports.
+- The Operations & Infrastructure Document counts four native checks (`native-msrv`, `native-build`, `native-android`
+  and `native-web`), where it said three and left `native-android` out of the table. The stages of `test`,
+  `native-build` and `native-web` follow their scripts under `ci/`: every test runs once, each test project in a
+  process of its own, where the document described a unit pass before a functional one.
+
 ## [4.7.0] - 2026-12-23
 
 ### Added

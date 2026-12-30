@@ -6,7 +6,8 @@ views, drillable charts and forward projections. **This repository is the back e
 API that owns the domain, the data and the integrations. The Flutter application that runs on
 Windows, Linux, the browser and mobile is a separate repository and a separate consumer of this API.
 
-> **Status:** version 1.0.0 is released, and every issue in the backlog below is closed.
+> **Status:** the latest release is 4.7.0, of 2026-12-23 ([CHANGELOG.md](./CHANGELOG.md) lists every release), and
+> every issue in the backlog below is closed.
 
 ## What it does
 
@@ -91,7 +92,7 @@ One compose file serves all four environments, differing only in the environment
 | `local` | The developer's Windows machine, Docker Desktop | By hand, with the command below, or with yggdrasil's `scripts/deploy.sh local fortuna-api …` | `Development` | `http://localhost:8083` | `fortuna_local`, on the PostgreSQL installed on Windows |
 | `development` | The VPS, on demand (started only when used) | Jenkins, on every push to `develop` | `Development` | `https://fortuna-api-dev.example.com` | `fortuna_development`, on the VPS's PostgreSQL |
 | `homologation` | The VPS, on demand | Jenkins, on every push of a `release/x.y.z` branch | `Production` | `https://fortuna-api-hml.example.com` | `fortuna_homologation` |
-| `production` | The VPS, always on | Jenkins, on a green `release/x.y.z → main` pull request | `Production` | `https://fortuna-api.example.com` | `fortuna` |
+| `production` | The VPS, always on | Jenkins, on a green `release/x.y.z → main` pull request, once the owner clicks **Deploy** | `Production` | `https://fortuna-api.example.com` | `fortuna` |
 
 Locally:
 
@@ -150,31 +151,31 @@ the domain model; changing providers requires no application-code change.
 
 The desktop client can instead embed the native core without starting the HTTP host or opening a
 listening socket. It ships `fortuna_core.dll` on Windows or `libfortuna_core.so` on Linux together
-with the generated C header. It has 118 generated offline route exports. Capability discovery
-lists the ones the native core implements, the ones it exports but does not implement yet (file
-imports, data-set exports, reports, projections, transfers, installment plans, statements and a few
-computed views, which answer `501`), and the network-dependent routes that remain HTTP-only. The
-native core owns its Rust domain/persistence implementation and SQLite schema; see
-[`native/README.md`](native/README.md) for the ABI, ownership and build contract.
+with the generated C header; the same core is built for Android (arm64-v8a and x86_64) and, as
+WebAssembly, for browsers. It has 118 generated offline route exports, and the native core
+implements every one of them: none answers `501`. Capability discovery lists them, and the
+network-dependent routes that remain HTTP-only. The native core owns its Rust domain/persistence
+implementation and SQLite schema; see [`native/README.md`](native/README.md) for the ABI, ownership
+and build contract.
 
 ## Roadmap
 
 Seven milestones, in dependency order. Every milestone after `M-01` depends on it.
-Closed counts are as of the 1.0.0 release — the [milestones page](https://github.com/artur-rios/fortuna-api/milestones)
-and the [project board](https://github.com/users/artur-rios/projects/12) are the live view. The board's
-`Status` field carries the lifecycle the
+Closed counts are as of 2026-12-30 — the [milestones page](https://git.techcraftsmen.net/artur-rios/fortuna-api/milestones)
+on the git server is the live view. The [project board](https://github.com/users/artur-rios/projects/12)
+dates from when the project was on GitHub; its `Status` field carries the lifecycle the
 [Development Workflow Document](docs/requirements/Development%20Workflow%20Document.md) defines:
 **Todo → In Progress → Testing → Done**.
 
 | Milestone | Delivers | Depends on | Issues | Status |
 |---|---|---|---|---|
-| [M-01 — Foundation](https://github.com/artur-rios/fortuna-api/milestone/1) | The project scaffold, data layer, job runner and CI every use case is built on | — | 6 | 6 / 6 closed |
-| [M-02 — Access and cross-cutting mechanisms](https://github.com/artur-rios/fortuna-api/milestone/2) | Token validation, profile provisioning, the desktop local account, currencies and exchange rates, lifecycle, account erasure and the audit trail | M-01 | 16 | 16 / 16 closed |
-| [M-03 — Holdings](https://github.com/artur-rios/fortuna-api/milestone/3) | Financial accounts, credit cards with billing cycles and statements, and investments | M-02 | 20 | 20 / 20 closed |
-| [M-04 — Money movement](https://github.com/artur-rios/fortuna-api/milestone/4) | Transactions, transfers, installment plans, recurring commitments and reconciliation | M-03 | 12 | 12 / 12 closed |
-| [M-05 — Organization and planning](https://github.com/artur-rios/fortuna-api/milestone/5) | Categories, tags, counterparties, budgets and goals | M-04 | 11 | 11 / 11 closed |
-| [M-06 — Ingestion](https://github.com/artur-rios/fortuna-api/milestone/6) | The source contract, Pluggy connections and synchronization, Excel and Nubank PDF imports, and job monitoring | M-04 | 11 | 11 / 11 closed |
-| [M-07 — Insight and output](https://github.com/artur-rios/fortuna-api/milestone/7) | Attachments, tables, chart aggregations with drill-down, net position, projections, export and the health check | M-05, M-06 | 15 | 15 / 15 closed |
+| [M-01 — Foundation](https://git.techcraftsmen.net/artur-rios/fortuna-api/milestone/44) | The project scaffold, data layer, job runner and CI every use case is built on | — | 6 | 6 / 6 closed |
+| [M-02 — Access and cross-cutting mechanisms](https://git.techcraftsmen.net/artur-rios/fortuna-api/milestone/45) | Token validation, profile provisioning, the desktop local account, currencies and exchange rates, lifecycle, account erasure and the audit trail | M-01 | 17 | 17 / 17 closed |
+| [M-03 — Holdings](https://git.techcraftsmen.net/artur-rios/fortuna-api/milestone/46) | Financial accounts, credit cards with billing cycles and statements, and investments | M-02 | 20 | 20 / 20 closed |
+| [M-04 — Money movement](https://git.techcraftsmen.net/artur-rios/fortuna-api/milestone/47) | Transactions, transfers, installment plans, recurring commitments and reconciliation | M-03 | 12 | 12 / 12 closed |
+| [M-05 — Organization and planning](https://git.techcraftsmen.net/artur-rios/fortuna-api/milestone/48) | Categories, tags, counterparties, budgets and goals | M-04 | 11 | 11 / 11 closed |
+| [M-06 — Ingestion](https://git.techcraftsmen.net/artur-rios/fortuna-api/milestone/49) | The source contract, Pluggy connections and synchronization, Excel and Nubank PDF imports, and job monitoring | M-04 | 11 | 11 / 11 closed |
+| [M-07 — Insight and output](https://git.techcraftsmen.net/artur-rios/fortuna-api/milestone/50) | Attachments, tables, chart aggregations with drill-down, net position, projections, export and the health check | M-05, M-06 | 15 | 15 / 15 closed |
 
 ## Backlog
 
@@ -213,7 +214,7 @@ one use case = one branch = one issue = one pull request.
 | [#158](https://github.com/artur-rios/fortuna-api/issues/158) | ✅ UC-78: Erase a User Account | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
 | [#175](https://github.com/artur-rios/fortuna-api/issues/175) | ✅ Resend an emailed second-factor code for an outstanding challenge | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
 | [#208](https://github.com/artur-rios/fortuna-api/issues/208) | ✅ UC-81: Register through the Fortuna API | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
-| [#279](https://github.com/artur-rios/fortuna-api/issues/279) | ✅ UC-82: Sign Up by Invitation through the Fortuna API | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
+| [#279](https://git.techcraftsmen.net/artur-rios/fortuna-api/issues/279) | ✅ UC-82: Sign Up by Invitation through the Fortuna API | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
 |  | ✅ UC-83: Read the Plans and Prices | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
 |  | ✅ UC-84: Subscribe through Moneta's Checkout | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |
 |  | ✅ UC-85: Read the Subscription | [Use Case Specification](docs/requirements/Use%20Case%20Specification%20Document.md) |

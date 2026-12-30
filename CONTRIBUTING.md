@@ -77,10 +77,18 @@ python3 scripts/openapi.py --check                       # docs/openapi/fortuna.
 `git config blame.ignoreRevsFile .git-blame-ignore-revs` makes `git blame` skip the commit that
 formatted the whole solution, listed in [.git-blame-ignore-revs](./.git-blame-ignore-revs).
 
-When the native core or the OpenAPI document changes, CI also runs `cargo fmt --check`,
-`cargo clippy -- -D warnings`, the tests on the declared minimum Rust version, and checks that the
-generated C header is committed. The `audit` check scans the native core's dependencies against the
-RustSec advisory database on every pull request.
+When the native core or the OpenAPI document changes, CI also runs four native checks.
+`native-build` runs `cargo fmt --check`, `cargo clippy -- -D warnings` and the tests, builds the
+release library and checks that the generated C header is committed; `native-msrv` runs the tests on
+the declared minimum Rust version; `native-android` builds the core for Android (arm64-v8a and
+x86_64); and `native-web` builds it for browsers and smoke-tests it in Chromium, Firefox and WebKit.
+The `audit` check scans the native core's dependencies against the RustSec advisory database on
+every pull request.
+
+Jenkins runs these checks from [`yggdrasil.yml`](./yggdrasil.yml), each one a script under `ci/`. One
+GitHub Actions workflow remains, [`native-core.yml`](.github/workflows/native-core.yml): it checks
+the formatting of the native core, lints, tests and builds it on Windows when the core or the
+OpenAPI document changes, and it is never a required check.
 
 ## OpenAPI document
 
@@ -186,9 +194,13 @@ Releasing:
    — Jenkins deploys the branch to **homologation**. Turn homologation on first to try the release
    there (`https://fortuna-api-hml.example.com`, `example.com` standing for the real domain).
 3. Open a pull request `release/1.4.0 → main`.
-4. When every GitHub check on the pull request passes, Jenkins deploys to **production**. On
-   success it sets the `deploy/production` status, merges the pull request with a merge commit,
-   creates the tag and GitHub release `v1.4.0`, and deletes the release branch.
+4. When every check on the pull request passes, Jenkins waits for the owner to click **Deploy** on
+   the build's page, then deploys to **production**. On success it sets the `deploy/production`
+   status, merges the pull request with a merge commit, creates the tag `v1.4.0` and publishes the
+   release of that name on the git server, with that version's section of
+   [CHANGELOG.md](./CHANGELOG.md) as its notes, and a copy of it on the GitHub mirror. The release
+   branch stays on the git server, protected by its `release/*` rule, until the owner prunes the old
+   ones (yggdrasil's `scripts/prune_release_branches.py`).
 5. If the production deploy fails, Jenkins rolls back to the previous image and the pull request
    stays open. Fix on `develop`, then cut a new release.
 
@@ -204,9 +216,9 @@ The repository owner can bypass these rules. That is for emergencies, not for ro
 Deployment is managed by [yggdrasil](https://github.com/artur-rios/yggdrasil). This repository is
 the application `fortuna-api` in its `catalog.yaml`, which is what gives it:
 - its Jenkins deploy job
-- its GitHub rulesets and required checks (the catalog's `checks`)
+- its branch rules on the git server and their required checks (the catalog's `checks`)
 - its Prometheus scraping
 - its place in the console
 
-If a required check is renamed or added here, update the catalog entry, then run
-`python github/rulesets.py fortuna-api` in yggdrasil.
+If a required check is renamed or added here, in [`yggdrasil.yml`](./yggdrasil.yml), update the
+catalog entry, then run `python3 scripts/rules.py fortuna-api` in yggdrasil.

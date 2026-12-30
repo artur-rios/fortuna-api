@@ -55,8 +55,8 @@ flowchart TD
 
 ## 3. Issue status lifecycle
 
-Each use case is tracked by its GitHub issue on the project board. The `Status` field moves through
-these columns, in order:
+Each use case is tracked by its issue on the git server and on the project board. The `Status`
+field moves through these columns, in order:
 
 | Order | Status | Set when |
 | --- | --- | --- |
