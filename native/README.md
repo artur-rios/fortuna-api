@@ -63,7 +63,7 @@ target, clang, lld and llvm through apt (which needs root), `wasm-bindgen-cli` a
 image of the native checks has all it needs to run it:
 
 ```bash
-docker run --rm --cpus 4 --memory 6g -v "$PWD:/src" -w /src rust:1.99.1-bookworm ci/native-web.sh build target/web
+docker run --rm --cpus 4 --memory 6g -v "$PWD:/src" -w /src rust:1.101.0-bookworm ci/native-web.sh build target/web
 ls target/web    # worker.js fortuna_core.js fortuna_core_bg.wasm
 ```
 
