@@ -503,7 +503,7 @@ real domain.
 | **Local** | The developer's Windows machine, Docker Desktop | By hand (`docker compose --env-file docker/local.env up -d --build`), or yggdrasil's `scripts/deploy.sh local fortuna-api …` | `http://localhost:8083` | `fortuna_local`, on the PostgreSQL installed on Windows | Runs as `Development`: Swagger served, developer exception page on, EF logs parameter values. Reaches the host's PostgreSQL through `host.docker.internal`, which Docker Desktop defines. Attachment storage is the filesystem. Signs in with the local account (`FORTUNA_LOCAL_AUTH_ENABLED`), since the local Heimdall is plain HTTP; external services unconfigured, so their sources list as unavailable. |
 | **Development** | The VPS, on demand (started only when used) | Jenkins, on every push to `develop`; a stopped development stays stopped, and `scripts/ygg.sh env start development` on the VPS turns it on | `fortuna-api-dev.example.com` | `fortuna_development`, on the VPS's PostgreSQL | Also runs as `Development`. `host.docker.internal` is **not** defined by the plain Docker engine, so the compose file maps it to the bridge gateway — which is what lets one `DB_HOST` value work on both machines. Validates tokens from development's Heimdall (`heimdall-api-dev.example.com`). |
 | **Homologation** | The VPS, on demand | Jenkins, on every push of a `release/x.y.z` branch | `fortuna-api-hml.example.com` | `fortuna_homologation` | Configured like production, with its own secrets, bucket and Heimdall (`heimdall-api-hml.example.com`). Runs as `Production`, because any other ASP.NET environment serves the OpenAPI UI and detailed errors. |
-| **Production** | The VPS, always on | Jenkins, on a green `release/x.y.z → main` pull request, which it then merges and tags | `fortuna-api.example.com` | `fortuna` | Runs as `Production`: Swagger off, developer page off, EF diagnostics off. Attachment storage is the S3-compatible store. Every secret supplied by the environment file, none defaulted. |
+| **Production** | The VPS, always on | Jenkins, on a green `release/x.y.z → main` pull request, once the owner clicks **Deploy**; it then merges and tags | `fortuna-api.example.com` | `fortuna` | Runs as `Production`: Swagger off, developer page off, EF diagnostics off. Attachment storage is the S3-compatible store. Every secret supplied by the environment file, none defaulted. |
 
 On the VPS, Traefik routes each environment's public host to its container over the shared `edge`
 network, and also serves the API under its web UI's host at `/api/` (`fortuna-dev.example.com/api/`,
@@ -643,39 +643,43 @@ The development, homologation and production instances on the VPS are deployed b
 [yggdrasil](https://github.com/artur-rios/yggdrasil)'s Jenkins pipeline (this repository's `yggdrasil.yml` names its checks), which runs
 this same `docker-compose.yml`, with `/etc/yggdrasil/<environment>/fortuna-api.env` as the
 environment file, when `develop` is pushed (development), when a `release/x.y.z` branch is pushed
-(homologation) and when its pull request into `main` passes every check (production); the release
-process is described in [CONTRIBUTING.md](../../CONTRIBUTING.md#releasing).
+(homologation) and when its pull request into `main` passes every check and the owner clicks
+**Deploy** (production); the release process is described in
+[CONTRIBUTING.md](../../CONTRIBUTING.md#releasing).
 
 **Continuous integration** (IR-17). Jenkins (yggdrasil's pipeline) runs the checks of `yggdrasil.yml`
 on every pull request into `develop` and `main` and on every commit to either branch; each check is a
-script under `ci/` that also runs on a developer machine. The checks that report required results run
-with no path filters — a filter would let a change to an unlisted path merge without evidence that
-anything still passes. Two kinds are path-filtered, and Jenkins reports a skipped one as passed: the
-three native checks, which run only when the native core or the OpenAPI document it is generated from
+script under `ci/` that also runs on a developer machine. Every check is required on `develop` and
+`main`. `test` and `audit` run with no path filters — a filter would let a change to an unlisted path
+merge without evidence that anything still passes. Two kinds are path-filtered, and Jenkins reports a
+skipped one as passed: the four native checks (`native-msrv`, `native-build`, `native-android` and
+`native-web`), which run only when the native core or the OpenAPI document it is generated from
 changes, and `docker`, which runs only when what the image build reads besides the sources changes (the
 Dockerfile, its context, the project and package files): `test` compiles every source change in the
 same Release configuration, and the deploy to development builds the image.
 
 | Check | `ci/` script | Stages |
 | --- | --- | --- |
-| `test` | `test.sh` | Test the helper scripts → check for a blank line above every `return`, `break` and `yield` → restore → scan for vulnerable dependencies → check formatting (`dotnet format --verify-no-changes`) → build once in Release → regenerate the OpenAPI document from the code and fail if the committed one differs (IR-14) → unit suite (`Category=Unit`) → functional suite (`Category=Functional`, on a Testcontainers PostgreSQL) → merge the coverage reports and fail below the floor (the report is kept with the build) |
+| `test` | `test.sh` | Test the helper scripts → check for a blank line above every `return`, `break` and `yield` → restore → scan for vulnerable dependencies → check formatting (`dotnet format --verify-no-changes`) → build once in Release → regenerate the OpenAPI document from the code and fail if the committed one differs (IR-14) → fail if any test carries neither category (`Unit`, `Functional`) → run every test once, each test project in a process of its own and side by side, the Web API tests in three processes (the functional tests on a Testcontainers PostgreSQL) → merge the coverage reports and fail below the floor (the report is kept with the build) |
 | `docker` | `docker.sh` | Build the container image |
 | `native-msrv` | `native-msrv.sh` | Test the native core on the declared minimum Rust version (IR-21 … IR-25) |
-| `native-build` | `native-build.sh` | Format-check, lint and test the Rust boundary on Linux → build the release dynamic library → reject generated-header drift → compile the C and C++ header consumers (IR-21 … IR-25) |
-| `native-web` | `native-web.sh` | Build the core for `wasm32-unknown-unknown` and generate its JavaScript glue → check the `.wasm`, after `wasm-opt -Oz`, against its 2.5 MB gzip budget → run the core in a Web Worker with OPFS in Chromium, Firefox and WebKit, in the Playwright image (NFR-29) |
+| `native-build` | `native-build.sh` | Format-check, lint and test the Rust boundary on Linux → test it again in single-connection mode, as the web core runs → build the release dynamic library → reject generated-header drift → compile the C and C++ header consumers (IR-21 … IR-25) |
+| `native-android` | `native-android.sh` | Build the core for Android (arm64-v8a and x86_64) with the pinned NDK r27c → check that each library exports `fortuna_capabilities` and that its `LOAD` segments are aligned to 16 KB (the libraries are kept with the build) (IR-25) |
+| `native-web` | `native-web.sh` | Run the worker's protocol tests → build the core for `wasm32-unknown-unknown` with its JavaScript glue and run it in a Web Worker with OPFS in Chromium, Firefox and WebKit, in the Playwright image → build it again as it is shipped and check the `.wasm`, after `wasm-opt -Oz`, against its 2.5 MB gzip budget (NFR-29) |
 | `audit` | `audit.sh` | Check the native core's Cargo dependencies against the RustSec advisory database — on every pull request, so a newly published advisory fails it without any change here |
 
 The branching model, described in [CONTRIBUTING.md](../../CONTRIBUTING.md#branching-model), is enforced
 by Jenkins' `branch-policy` check on pull requests into `develop` and `main`. The native core's Windows
-build stays a GitHub Actions workflow (`native-core.yml`) on the mirror: it runs on the same path filter, is
-waited for when it runs, and is never required.
+build stays a GitHub Actions workflow (`native-core.yml`) on the mirror: it runs when the native core, the
+OpenAPI document or the workflow itself changes, is waited for when it runs, and is never required.
 
-The unit suite runs before the functional one on purpose: it costs seconds, so a broken handler is
-reported before the runner spends minutes pulling and starting a database container. The vulnerability
+The tests run once, unit and functional together, each test project in a process of its own and all of
+them side by side. The Web API tests run as three processes, each with its own PostgreSQL container,
+because they configure the API through process-wide environment variables. The vulnerability
 scan runs straight after restore, because it needs the resolved graph and nothing else — and because
 a dependency does not have to change to become vulnerable.
 
-The coverage threshold lives in `scripts/coverage.py` rather than in the workflow, so that a local run
+The coverage threshold lives in `scripts/coverage.py` rather than in the check's script, so that a local run
 and a continuous integration run answer the same question, and so that raising it is one edit.
 
 ---
